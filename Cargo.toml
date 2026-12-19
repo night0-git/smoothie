@@ -9,3 +9,4 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
+authors = ["night0"]
