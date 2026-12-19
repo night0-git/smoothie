@@ -1,0 +1,1132 @@
+//! Local IPC server, command router, and background delta library sync coordination.
+
+mod handler;
+mod server;
+mod sync_library;
+
+use std::future::Future;
+
+use protocol::{IpcError, PlaylistId};
+
+use crate::builder::BuilderError;
+use crate::net::{NetClient, NetError, NetTelemetrySnapshot, SpotifyNetClient};
+use crate::playback::PlaybackError;
+use crate::store::StoreError;
+use crate::sync::{SyncConfig, SyncError};
+
+pub use server::run_daemon_server;
+
+/// Default bounded capacity for the daemon's broadcast event fan-out channel.
+pub const EVENT_BROADCAST_CAPACITY: usize = 256;
+
+/// Default local loopback redirect URI for interactive Spotify OAuth PKCE login.
+pub const DEFAULT_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
+
+/// Runtime configuration passed into `run_daemon_server`.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub sync: SyncConfig,
+    pub oauth_client_id: Option<String>,
+    pub oauth_redirect_uri: String,
+    pub auto_sync_on_start: bool,
+    pub broadcast_capacity: usize,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            sync: SyncConfig::default(),
+            oauth_client_id: std::env::var("SPOTIFY_CLIENT_ID").ok(),
+            oauth_redirect_uri: std::env::var("SPOTIFY_REDIRECT_URI")
+                .unwrap_or_else(|_| DEFAULT_OAUTH_REDIRECT_URI.to_owned()),
+            auto_sync_on_start: true,
+            broadcast_capacity: EVENT_BROADCAST_CAPACITY,
+        }
+    }
+}
+
+/// Runtime telemetry and interactive OAuth hooks paired with `NetClient`.
+pub trait NetRuntime: NetClient + Clone + Send + Sync + 'static {
+    /// Returns true when a valid OAuth token set is currently loaded.
+    fn is_authenticated(&self) -> impl Future<Output = bool> + Send;
+
+    /// Returns a point-in-time snapshot of HTTP egress telemetry counters.
+    fn telemetry_snapshot(&self) -> NetTelemetrySnapshot;
+
+    /// Starts an interactive loopback PKCE login flow and returns the authorization URL plus a
+    /// handle completing once Spotify's redirect callback finishes.
+    fn start_oauth_login(
+        &self,
+        client_id: String,
+        redirect_uri: String,
+    ) -> impl Future<
+        Output = Result<(String, tokio::task::JoinHandle<Result<(), NetError>>), NetError>,
+    > + Send;
+}
+
+impl NetRuntime for SpotifyNetClient {
+    async fn is_authenticated(&self) -> bool {
+        self.auth().is_authenticated().await
+    }
+
+    fn telemetry_snapshot(&self) -> NetTelemetrySnapshot {
+        SpotifyNetClient::telemetry_snapshot(self)
+    }
+
+    async fn start_oauth_login(
+        &self,
+        client_id: String,
+        redirect_uri: String,
+    ) -> Result<(String, tokio::task::JoinHandle<Result<(), NetError>>), NetError> {
+        self.begin_pkce_login(client_id, redirect_uri).await
+    }
+}
+
+pub(crate) fn map_store_err(err: StoreError) -> IpcError {
+    match err {
+        StoreError::PlaylistLocked { playlist_id } => IpcError::PlaylistLocked {
+            playlist_id: PlaylistId::from(playlist_id),
+        },
+        StoreError::NotFound(detail) => IpcError::NotFound { detail },
+        other => IpcError::Internal {
+            detail: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn map_builder_err(err: BuilderError) -> IpcError {
+    match err {
+        BuilderError::PlaylistLocked { playlist_id } => IpcError::PlaylistLocked {
+            playlist_id: PlaylistId::from(playlist_id),
+        },
+        BuilderError::ExternalQueueImmutable => IpcError::ExternalQueueImmutable,
+        BuilderError::StageNotFound { stage_id } => IpcError::NotFound {
+            detail: format!("playlist stage {stage_id}"),
+        },
+        other => IpcError::InvalidArgument {
+            detail: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn map_net_err(err: NetError) -> IpcError {
+    match err {
+        NetError::NotAuthenticated => IpcError::NotAuthenticated,
+        NetError::RateLimited { retry_after_secs } => IpcError::RateLimited { retry_after_secs },
+        NetError::InvalidConfig(detail) => IpcError::InvalidArgument { detail },
+        NetError::Api {
+            status: 404,
+            message,
+        } => IpcError::NotFound { detail: message },
+        other => IpcError::BackendUnavailable {
+            detail: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn map_playback_err(err: PlaybackError) -> IpcError {
+    match err {
+        PlaybackError::Expired => IpcError::SoloistExpired,
+        other => IpcError::BackendUnavailable {
+            detail: other.to_string(),
+        },
+    }
+}
+
+pub(crate) fn map_sync_err(err: SyncError) -> IpcError {
+    match err {
+        SyncError::TransferInFlight => IpcError::TransferInFlight,
+        SyncError::InvalidArgument(detail) => IpcError::InvalidArgument { detail },
+        SyncError::LocalDeviceUnavailable => IpcError::BackendUnavailable {
+            detail: "local playback backend is not ready yet".to_owned(),
+        },
+        SyncError::NotLocalActive => IpcError::InvalidArgument {
+            detail: "operation requires local playback backend to be active".to_owned(),
+        },
+        SyncError::Playback(e) => map_playback_err(e),
+        SyncError::Net(e) => map_net_err(e),
+        SyncError::Builder(e) => map_builder_err(e),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use protocol::{
+        AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, ClientFrame, Command,
+        ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Endpoint, Event, IpcError,
+        IpcListener, IpcStream, LibrarySyncPhase, PROTOCOL_VERSION, PlaybackStatus, PlaylistId,
+        PositionAnchor, QueueLayer, RepeatMode, ResponseData, ServerFrame, TrackSummary, TrackUri,
+        read_frame, write_frame,
+    };
+    use tokio::sync::{broadcast, watch};
+
+    use super::*;
+    use crate::builder::WritePlan;
+    use crate::net::{PriorityLane, RemotePlayback, RemotePlaylistMeta, RemoteQueue};
+    use crate::playback::{
+        BackendEvent, BackendPlaybackSnapshot, BackendQueueSnapshot, DeferredBackend,
+        PlaybackBackend,
+    };
+    use crate::store::{PlaylistWriteMeta, Store, StoredPlaylistTrack};
+
+    static TEST_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_endpoint(tag: &str) -> Endpoint {
+        let n = TEST_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "smoothied-ipc-test-{}-{n}-{tag}",
+            std::process::id()
+        ));
+        Endpoint::UnixSocket(dir.join("smoothied.sock"))
+    }
+
+    fn mk_track(id: &str, name: &str, artist_id: &str, artist_name: &str) -> TrackSummary {
+        TrackSummary {
+            uri: TrackUri::from(format!("spotify:track:{id}")),
+            linked_from_uri: None,
+            isrc: None,
+            name: name.to_owned(),
+            artists: vec![ArtistRef {
+                id: Some(ArtistId::from(artist_id)),
+                name: artist_name.to_owned(),
+            }],
+            album: AlbumRef {
+                id: Some(AlbumId::from("alb_1")),
+                name: "Album One".to_owned(),
+            },
+            duration_ms: 180_000,
+            explicit: false,
+            release_year: Some(2025),
+            cover_url: None,
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockBackend {
+        device_id: Option<DeviceId>,
+        event_tx: broadcast::Sender<BackendEvent>,
+    }
+
+    impl MockBackend {
+        fn new(device_id: &str) -> Self {
+            let (event_tx, _) = broadcast::channel(64);
+            Self {
+                device_id: Some(DeviceId::from(device_id)),
+                event_tx,
+            }
+        }
+    }
+
+    impl PlaybackBackend for MockBackend {
+        fn device_id(&self) -> Option<DeviceId> {
+            self.device_id.clone()
+        }
+
+        fn expires_in_days(&self) -> Option<i32> {
+            Some(60)
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
+            self.event_tx.subscribe()
+        }
+
+        async fn activate(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn deactivate(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn resume(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn pause(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn skip_next(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn skip_prev(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn seek(&self, _position_ms: u64) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn set_volume(&self, _pct: u8) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn set_shuffle(&self, _enabled: bool) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn set_repeat(&self, _mode: RepeatMode) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn request_state(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn fetch_queue(&self, _limit: usize) -> Result<BackendQueueSnapshot, PlaybackError> {
+            Ok(BackendQueueSnapshot::default())
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    #[derive(Default)]
+    struct MockNetState {
+        playlists: Vec<RemotePlaylistMeta>,
+        playlist_tracks: std::collections::HashMap<PlaylistId, Vec<StoredPlaylistTrack>>,
+        liked: Vec<StoredPlaylistTrack>,
+        fetch_items_calls: usize,
+        write_plan_calls: usize,
+        play_context_calls: Vec<(ContextUri, Option<usize>, u64)>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockNet {
+        state: Arc<Mutex<MockNetState>>,
+        req_count: Arc<AtomicU64>,
+        write_seq: Arc<AtomicUsize>,
+    }
+
+    impl NetClient for MockNet {
+        async fn list_devices(&self) -> Result<Vec<DeviceInfo>, NetError> {
+            self.req_count.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![
+                DeviceInfo {
+                    id: DeviceId::from("local-dev"),
+                    name: "Smoothie".to_owned(),
+                    device_type: "Computer".to_owned(),
+                    is_active: true,
+                    is_local: false,
+                    is_restricted: false,
+                    volume_pct: Some(50),
+                },
+                DeviceInfo {
+                    id: DeviceId::from("phone-dev"),
+                    name: "Phone".to_owned(),
+                    device_type: "Smartphone".to_owned(),
+                    is_active: false,
+                    is_local: false,
+                    is_restricted: false,
+                    volume_pct: Some(70),
+                },
+            ])
+        }
+
+        async fn get_playback_state(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<Option<RemotePlayback>, NetError> {
+            Ok(None)
+        }
+
+        async fn get_player_queue(&self, _lane: PriorityLane) -> Result<RemoteQueue, NetError> {
+            Ok(RemoteQueue {
+                currently_playing: None,
+                queue: Vec::new(),
+            })
+        }
+
+        async fn transfer_playback(
+            &self,
+            _device_id: &DeviceId,
+            _play: bool,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn play_uris(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _uris: &[TrackUri],
+            _offset: usize,
+            _position_ms: u64,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn play_context(
+            &self,
+            _device_id: Option<&DeviceId>,
+            context_uri: &ContextUri,
+            offset: Option<usize>,
+            position_ms: u64,
+        ) -> Result<(), NetError> {
+            self.state.lock().unwrap().play_context_calls.push((
+                context_uri.clone(),
+                offset,
+                position_ms,
+            ));
+            Ok(())
+        }
+
+        async fn pause(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn resume(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn next_track(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn prev_track(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn seek(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _position_ms: u64,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn set_volume(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _pct: u8,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn set_shuffle(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _enabled: bool,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn set_repeat(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _mode: RepeatMode,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn get_recently_played(&self, _limit: usize) -> Result<Vec<TrackSummary>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_track(
+            &self,
+            track_id: &str,
+            _lane: PriorityLane,
+        ) -> Result<TrackSummary, NetError> {
+            Ok(mk_track(
+                track_id,
+                &format!("Remote {track_id}"),
+                "art_r",
+                "Remote Artist",
+            ))
+        }
+
+        async fn fetch_album_tracks(
+            &self,
+            _album_id: &AlbumId,
+            _lane: PriorityLane,
+        ) -> Result<Vec<TrackSummary>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn list_user_playlists(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<Vec<RemotePlaylistMeta>, NetError> {
+            self.req_count.fetch_add(1, Ordering::Relaxed);
+            Ok(self.state.lock().unwrap().playlists.clone())
+        }
+
+        async fn fetch_playlist_items(
+            &self,
+            playlist_id: &PlaylistId,
+            _lane: PriorityLane,
+        ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
+            self.req_count.fetch_add(1, Ordering::Relaxed);
+            let mut st = self.state.lock().unwrap();
+            st.fetch_items_calls += 1;
+            Ok(st
+                .playlist_tracks
+                .get(playlist_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn fetch_liked_tracks(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
+            self.req_count.fetch_add(1, Ordering::Relaxed);
+            Ok(self.state.lock().unwrap().liked.clone())
+        }
+
+        async fn create_playlist(
+            &self,
+            name: &str,
+            _description: &str,
+            public: bool,
+        ) -> Result<PlaylistWriteMeta, NetError> {
+            Ok(PlaylistWriteMeta {
+                id: PlaylistId::from("pl_created"),
+                name: name.to_owned(),
+                owner_name: "owner-1".to_owned(),
+                snapshot_id: "snap-init".to_owned(),
+                public: Some(public),
+                collaborative: false,
+                cover_url: None,
+            })
+        }
+
+        async fn apply_playlist_write_plan(
+            &self,
+            _playlist_id: &PlaylistId,
+            _initial_snapshot_id: Option<&str>,
+            _plan: &WritePlan,
+        ) -> Result<String, NetError> {
+            self.state.lock().unwrap().write_plan_calls += 1;
+            let n = self.write_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("snap-commit-{n}"))
+        }
+
+        async fn update_playlist_details(
+            &self,
+            _playlist_id: &PlaylistId,
+            _name: Option<&str>,
+            _description: Option<&str>,
+            _public: Option<bool>,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn save_to_library(&self, _uris: &[String]) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn remove_from_library(&self, _uris: &[String]) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn check_library_contains(&self, uris: &[String]) -> Result<Vec<bool>, NetError> {
+            Ok(vec![false; uris.len()])
+        }
+
+        async fn search_tracks(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> Result<Vec<TrackSummary>, NetError> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl NetRuntime for MockNet {
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+
+        fn telemetry_snapshot(&self) -> NetTelemetrySnapshot {
+            NetTelemetrySnapshot {
+                http_requests_total: self.req_count.load(Ordering::Relaxed),
+                http_bytes_rx: 0,
+                http_429_count: 0,
+                background_in_flight: 0,
+            }
+        }
+
+        async fn start_oauth_login(
+            &self,
+            _client_id: String,
+            _redirect_uri: String,
+        ) -> Result<(String, tokio::task::JoinHandle<Result<(), NetError>>), NetError> {
+            let handle = tokio::spawn(async { Ok(()) });
+            Ok((
+                "https://accounts.example.invalid/authorize".to_owned(),
+                handle,
+            ))
+        }
+    }
+
+    async fn connect_and_hello(endpoint: &Endpoint, name: &str) -> (IpcStream, u64) {
+        let mut stream = IpcStream::connect(endpoint).await.unwrap();
+        write_frame(
+            &mut stream,
+            &ClientFrame::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: name.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let reply: ServerFrame = read_frame(&mut stream).await.unwrap().unwrap();
+        match reply {
+            ServerFrame::Welcome {
+                protocol_version,
+                seq,
+                ..
+            } => {
+                assert_eq!(protocol_version, PROTOCOL_VERSION);
+                (stream, seq)
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    }
+
+    async fn send_cmd(
+        stream: &mut IpcStream,
+        id: u64,
+        cmd: Command,
+    ) -> (u64, Result<ResponseData, IpcError>) {
+        write_frame(stream, &ClientFrame::Request { id, cmd })
+            .await
+            .unwrap();
+        loop {
+            let frame: ServerFrame = read_frame(stream).await.unwrap().unwrap();
+            if let ServerFrame::Response {
+                id: resp_id,
+                seq,
+                result,
+            } = frame
+            {
+                assert_eq!(resp_id, id);
+                return (seq, result);
+            }
+        }
+    }
+
+    fn cleanup_endpoint(endpoint: &Endpoint) {
+        if let Endpoint::UnixSocket(path) = endpoint
+            && let Some(dir) = path.parent()
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_client_handshake_probes_queue_broadcasts_and_shutdown() {
+        let endpoint = temp_endpoint("multi");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        // 1. Immediate zero-byte probe disconnect is benign.
+        {
+            let _probe = IpcStream::connect(&endpoint).await.unwrap();
+        }
+
+        // 2. Protocol version mismatch returns structured IpcError.
+        {
+            let mut bad = IpcStream::connect(&endpoint).await.unwrap();
+            write_frame(
+                &mut bad,
+                &ClientFrame::Hello {
+                    protocol_version: PROTOCOL_VERSION + 99,
+                    client_name: "bad-client".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+            let reply: ServerFrame = read_frame(&mut bad).await.unwrap().unwrap();
+            assert!(matches!(
+                reply,
+                ServerFrame::Response {
+                    result: Err(IpcError::ProtocolVersionMismatch { .. }),
+                    ..
+                }
+            ));
+        }
+
+        // 3. Two concurrent clients attach; client A mutates queue, client B observes event.
+        let (mut client_a, seq_a) = connect_and_hello(&endpoint, "client-a").await;
+        let (mut client_b, seq_b) = connect_and_hello(&endpoint, "client-b").await;
+        assert_eq!(seq_a, 0);
+        assert_eq!(seq_b, 0);
+
+        let (reply_seq, res) = send_cmd(
+            &mut client_a,
+            1,
+            Command::QueueInsertNext {
+                uris: vec![TrackUri::from("spotify:track:m1")],
+            },
+        )
+        .await;
+        assert!(matches!(res, Ok(ResponseData::QueueSummary(q)) if q.manual_len == 1));
+        assert!(reply_seq >= 1);
+
+        let ev_frame = tokio::time::timeout(Duration::from_secs(2), async {
+            read_frame::<_, ServerFrame>(&mut client_b)
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        match ev_frame {
+            ServerFrame::Event {
+                seq,
+                event: Event::QueueChanged(q),
+            } => {
+                assert_eq!(seq, reply_seq);
+                assert_eq!(q.manual_len, 1);
+            }
+            other => panic!("expected QueueChanged event, got {other:?}"),
+        }
+
+        // 4. ListDevices marks the local backend device with `is_local = true`.
+        let (_, dev_res) = send_cmd(&mut client_a, 2, Command::ListDevices).await;
+        match dev_res.unwrap() {
+            ResponseData::Devices(devs) => {
+                assert!(
+                    devs.iter()
+                        .any(|d| d.id.as_str() == "local-dev" && d.is_local)
+                );
+                assert!(
+                    devs.iter()
+                        .any(|d| d.id.as_str() == "phone-dev" && !d.is_local)
+                );
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+
+        // 5. ShutdownDaemon replies Ack cleanly and shuts down the daemon.
+        let (_, shut_res) = send_cmd(&mut client_a, 3, Command::ShutdownDaemon).await;
+        assert_eq!(shut_res, Ok(ResponseData::Ack));
+
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn delta_library_sync_playlist_lock_staging_and_context_resume() {
+        let endpoint = temp_endpoint("library");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let pid = PlaylistId::from("pl_focus");
+
+        {
+            let mut st = net.state.lock().unwrap();
+            st.playlists.push(RemotePlaylistMeta {
+                meta: PlaylistWriteMeta {
+                    id: pid.clone(),
+                    name: "Focus List".to_owned(),
+                    owner_name: "owner-1".to_owned(),
+                    snapshot_id: "snap-1".to_owned(),
+                    public: Some(false),
+                    collaborative: false,
+                    cover_url: None,
+                },
+                track_count: 2,
+            });
+            st.playlist_tracks.insert(
+                pid.clone(),
+                vec![
+                    StoredPlaylistTrack {
+                        track: mk_track("t1", "Morning Mist", "art_a", "Artist Alpha"),
+                        added_at: None,
+                    },
+                    StoredPlaylistTrack {
+                        track: mk_track("t2", "Evening Glow", "art_b", "Artist Beta"),
+                        added_at: None,
+                    },
+                ],
+            );
+        }
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let (shutdown_tx, _) = watch::channel(false);
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx.clone(),
+        ));
+
+        let (mut client, _) = connect_and_hello(&endpoint, "lib-client").await;
+
+        // First sync fetches the changed playlist once.
+        let (_, ack) = send_cmd(
+            &mut client,
+            1,
+            Command::TriggerLibrarySync { force_full: false },
+        )
+        .await;
+        assert_eq!(ack, Ok(ResponseData::Ack));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame: ServerFrame = read_frame(&mut client).await.unwrap().unwrap();
+                if let ServerFrame::Event {
+                    event: Event::LibrarySyncProgress(st),
+                    ..
+                } = frame
+                    && st.phase == LibrarySyncPhase::Idle
+                    && st.last_completed_ms.is_some()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(net.state.lock().unwrap().fetch_items_calls, 1);
+
+        // Local FTS5 search succeeds immediately with zero extra network calls.
+        let (_, hits) = send_cmd(
+            &mut client,
+            2,
+            Command::SearchLibrary {
+                query: "morning".to_owned(),
+                limit: 10,
+            },
+        )
+        .await;
+        match hits.unwrap() {
+            ResponseData::Tracks(tracks) => {
+                assert_eq!(tracks.len(), 1);
+                assert_eq!(tracks[0].uri.as_str(), "spotify:track:t1");
+            }
+            other => panic!("expected Tracks, got {other:?}"),
+        }
+
+        // Second delta sync skips unchanged snapshot_id (0 additional fetch_playlist_items calls).
+        send_cmd(
+            &mut client,
+            3,
+            Command::TriggerLibrarySync { force_full: false },
+        )
+        .await
+        .1
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame: ServerFrame = read_frame(&mut client).await.unwrap().unwrap();
+                if let ServerFrame::Event {
+                    event: Event::LibrarySyncProgress(st),
+                    ..
+                } = frame
+                    && st.phase == LibrarySyncPhase::Idle
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(net.state.lock().unwrap().fetch_items_calls, 1);
+
+        // Lock playlist, open stage, transform, and verify commit is blocked until unlocked.
+        send_cmd(
+            &mut client,
+            4,
+            Command::SetPlaylistLocked {
+                playlist_id: pid.clone(),
+                locked: true,
+            },
+        )
+        .await
+        .1
+        .unwrap();
+
+        let stage_id = match send_cmd(
+            &mut client,
+            5,
+            Command::StageOpen {
+                playlist_id: pid.clone(),
+            },
+        )
+        .await
+        .1
+        .unwrap()
+        {
+            ResponseData::Stage(s) => {
+                assert!(s.locked);
+                s.stage_id
+            }
+            other => panic!("expected Stage, got {other:?}"),
+        };
+
+        send_cmd(
+            &mut client,
+            6,
+            Command::StageTransform {
+                stage_id,
+                ops: vec![BuilderOp::DropArtist {
+                    artist: ArtistRef {
+                        id: Some(ArtistId::from("art_b")),
+                        name: "Artist Beta".to_owned(),
+                    },
+                }],
+            },
+        )
+        .await
+        .1
+        .unwrap();
+
+        let locked_err = send_cmd(&mut client, 7, Command::StageCommit { stage_id })
+            .await
+            .1
+            .unwrap_err();
+        assert_eq!(
+            locked_err,
+            IpcError::PlaylistLocked {
+                playlist_id: pid.clone()
+            }
+        );
+        assert_eq!(net.state.lock().unwrap().write_plan_calls, 0);
+
+        // Unlock and commit -> authoritative local store reflects the 1 remaining track.
+        send_cmd(
+            &mut client,
+            8,
+            Command::SetPlaylistLocked {
+                playlist_id: pid.clone(),
+                locked: false,
+            },
+        )
+        .await
+        .1
+        .unwrap();
+        send_cmd(&mut client, 9, Command::StageCommit { stage_id })
+            .await
+            .1
+            .unwrap();
+        assert_eq!(net.state.lock().unwrap().write_plan_calls, 1);
+
+        let after_tracks = match send_cmd(
+            &mut client,
+            10,
+            Command::GetPlaylistTracks {
+                playlist_id: pid.clone(),
+            },
+        )
+        .await
+        .1
+        .unwrap()
+        {
+            ResponseData::Tracks(t) => t,
+            other => panic!("expected Tracks, got {other:?}"),
+        };
+        assert_eq!(after_tracks.len(), 1);
+        assert_eq!(after_tracks[0].uri.as_str(), "spotify:track:t1");
+
+        // Save per-context resume prefs and verify PlayContext { resume_saved: true } uses them.
+        let ctx_uri = ContextUri::from("spotify:playlist:pl_focus");
+        send_cmd(
+            &mut client,
+            11,
+            Command::SetContextPrefs {
+                context_uri: ctx_uri.clone(),
+                prefs: ContextPlaybackPrefs {
+                    shuffle: true,
+                    repeat: RepeatMode::Context,
+                    last_track_uri: Some(TrackUri::from("spotify:track:t1")),
+                    last_position_ms: 34_000,
+                    has_saved_queue: false,
+                },
+            },
+        )
+        .await
+        .1
+        .unwrap();
+
+        send_cmd(
+            &mut client,
+            12,
+            Command::PlayContext {
+                context_uri: ctx_uri.clone(),
+                offset: None,
+                position_ms: 0,
+                resume_saved: true,
+                apply_saved_prefs: true,
+            },
+        )
+        .await
+        .1
+        .unwrap();
+
+        let calls = net.state.lock().unwrap().play_context_calls.clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], (ctx_uri, Some(0), 34_000));
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn deferred_backend_attaches_live_and_streams_events_after_cold_start() {
+        let endpoint = temp_endpoint("deferred");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let deferred = DeferredBackend::<MockBackend>::new();
+        let net = MockNet::default();
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            deferred.clone(),
+            net,
+            cfg,
+            shutdown_tx.clone(),
+        ));
+
+        // 1. Before backend attaches, IPC is immediately live and reports soloist_connected = false.
+        let (mut client, _) = connect_and_hello(&endpoint, "cold-start").await;
+
+        match send_cmd(&mut client, 1, Command::GetHealthAndTelemetry)
+            .await
+            .1
+            .unwrap()
+        {
+            ResponseData::Health(h) => assert!(!h.soloist_connected),
+            other => panic!("expected Health, got {other:?}"),
+        }
+
+        // 2. Attach real backend dynamically and emit a playback snapshot.
+        let real = MockBackend::new("late-dev");
+        deferred.attach(real.clone()).await;
+        let _ = real
+            .event_tx
+            .send(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: None,
+                item: Some(mk_track("live1", "Live Song", "art_1", "Artist One")),
+                position: Some(PositionAnchor {
+                    position_ms: 1_500,
+                    timestamp_ms: 0,
+                    speed: 0.0,
+                }),
+                volume_pct: 55,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }));
+
+        let saw_live = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame: ServerFrame = read_frame(&mut client).await.unwrap().unwrap();
+                if let ServerFrame::Event {
+                    event: Event::PlaybackChanged(pb),
+                    ..
+                } = frame
+                    && pb.is_local_active
+                    && pb.item.as_ref().map(|t| t.uri.as_str()) == Some("spotify:track:live1")
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_live);
+
+        // 3. Health now reports the late-attached backend as connected.
+        match send_cmd(&mut client, 2, Command::GetHealthAndTelemetry)
+            .await
+            .1
+            .unwrap()
+        {
+            ResponseData::Health(h) => {
+                assert!(h.soloist_connected);
+                assert_eq!(
+                    h.soloist_device_id.as_ref().map(DeviceId::as_str),
+                    Some("late-dev")
+                );
+            }
+            other => panic!("expected Health, got {other:?}"),
+        }
+
+        // 4. Queue append + slice works seamlessly alongside live playback.
+        for i in 0..3u64 {
+            send_cmd(
+                &mut client,
+                10 + i,
+                Command::QueueAppend {
+                    uris: vec![TrackUri::from(format!("spotify:track:q{i}"))],
+                },
+            )
+            .await
+            .1
+            .unwrap();
+        }
+        match send_cmd(
+            &mut client,
+            101,
+            Command::GetQueueSlice {
+                offset: 0,
+                limit: 20,
+            },
+        )
+        .await
+        .1
+        .unwrap()
+        {
+            ResponseData::QueueSlice(slice) => {
+                assert_eq!(slice.total_len, 3);
+                assert_eq!(slice.entries[0].layer, QueueLayer::Manual);
+            }
+            other => panic!("expected QueueSlice, got {other:?}"),
+        }
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+}

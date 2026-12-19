@@ -1,0 +1,141 @@
+//! Background `snapshot_id` delta library synchronization worker.
+//!
+//! Fetches playlist metadata, only downloads track lists whose `snapshot_id` changed
+//! (or all playlists when `force_full` is true), enforces the background concurrency cap,
+//! and streams completed batches back to the single-owner daemon actor for SQLite commits.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use protocol::PlaylistId;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+
+use crate::net::{BACKGROUND_MAX_CONCURRENCY, NetClient, PriorityLane, RemotePlaylistMeta};
+use crate::store::{PlaylistWriteMeta, StoredPlaylistTrack};
+use crate::sync::now_epoch_ms;
+
+/// Incremental progress messages sent from the background library sync task to `DaemonCore`.
+pub(crate) enum LibrarySyncMsg {
+    Discovered {
+        total_playlists: u32,
+        unchanged: Vec<RemotePlaylistMeta>,
+        live_ids: Vec<PlaylistId>,
+    },
+    PlaylistFetched {
+        meta: PlaylistWriteMeta,
+        items: Vec<StoredPlaylistTrack>,
+    },
+    PlaylistFailed {
+        playlist_id: PlaylistId,
+        error: String,
+    },
+    LikedTracksFetched {
+        items: Vec<StoredPlaylistTrack>,
+    },
+    Finished {
+        completed_ms: i64,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+/// Spawns one background delta library synchronization pass on `PriorityLane::Background`.
+pub(crate) fn spawn_library_sync<N>(
+    net: N,
+    existing_snapshots: HashMap<PlaylistId, String>,
+    force_full: bool,
+    tx: mpsc::UnboundedSender<LibrarySyncMsg>,
+) -> tokio::task::JoinHandle<()>
+where
+    N: NetClient + Clone + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let remote = match net.list_user_playlists(PriorityLane::Background).await {
+            Ok(list) => list,
+            Err(err) => {
+                let _ = tx.send(LibrarySyncMsg::Failed {
+                    error: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        let total_playlists = remote.len() as u32;
+        let live_ids: Vec<PlaylistId> = remote.iter().map(|p| p.meta.id.clone()).collect();
+
+        let mut unchanged = Vec::new();
+        let mut to_fetch = Vec::new();
+        for pl in remote {
+            let is_same = !force_full
+                && existing_snapshots.get(&pl.meta.id).map(String::as_str)
+                    == Some(pl.meta.snapshot_id.as_str());
+            if is_same {
+                unchanged.push(pl);
+            } else {
+                to_fetch.push(pl);
+            }
+        }
+
+        if tx
+            .send(LibrarySyncMsg::Discovered {
+                total_playlists,
+                unchanged,
+                live_ids,
+            })
+            .is_err()
+        {
+            return;
+        }
+
+        let sem = Arc::new(Semaphore::new(BACKGROUND_MAX_CONCURRENCY));
+        let mut tasks = JoinSet::new();
+
+        for pl in to_fetch {
+            let net_c = net.clone();
+            let sem_c = Arc::clone(&sem);
+            let tx_c = tx.clone();
+            tasks.spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return;
+                };
+                match net_c
+                    .fetch_playlist_items(&pl.meta.id, PriorityLane::Background)
+                    .await
+                {
+                    Ok(items) => {
+                        let _ = tx_c.send(LibrarySyncMsg::PlaylistFetched {
+                            meta: pl.meta,
+                            items,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx_c.send(LibrarySyncMsg::PlaylistFailed {
+                            playlist_id: pl.meta.id,
+                            error: err.to_string(),
+                        });
+                    }
+                }
+            });
+        }
+
+        while tasks.join_next().await.is_some() {}
+
+        match net.fetch_liked_tracks(PriorityLane::Background).await {
+            Ok(items) => {
+                let _ = tx.send(LibrarySyncMsg::LikedTracksFetched { items });
+            }
+            Err(err) => {
+                let _ = tx.send(LibrarySyncMsg::Failed {
+                    error: format!("failed to sync liked tracks: {err}"),
+                });
+                return;
+            }
+        }
+
+        let _ = tx.send(LibrarySyncMsg::Finished {
+            completed_ms: now_epoch_ms(),
+        });
+    })
+}

@@ -1,0 +1,819 @@
+//! Spotify Soloist process supervisor and persistent WebSocket playback backend.
+//!
+//! Reference: <https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api>.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use protocol::{
+    AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, PlaybackStatus, PositionAnchor,
+    RepeatMode, TrackSummary, TrackUri,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::playback::PlaybackError;
+use crate::playback::backend::{
+    BackendEvent, BackendPlaybackSnapshot, BackendQueueItem, BackendQueueSnapshot,
+    BackendQueueSource, PlaybackBackend,
+};
+
+/// Process exit code emitted by Soloist when its time-limited build has expired.
+pub const SOLOIST_EXPIRED_EXIT_CODE: i32 = 10;
+
+const LISTENING_LINE: &str = "websocket server listening on ";
+const EVENT_BROADCAST_CAPACITY: usize = 256;
+const FETCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configuration for launching a managed Soloist child process.
+#[derive(Debug, Clone)]
+pub struct SoloistConfig {
+    pub soloist_bin: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub device_name: String,
+    pub api_key: Option<String>,
+    pub initial_volume: u8,
+    pub cache_size_mb: u32,
+    pub startup_timeout: Duration,
+}
+
+impl SoloistConfig {
+    /// Creates a configuration with standard defaults for a given state root directory.
+    pub fn with_dirs(data_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            soloist_bin: None,
+            data_dir: data_dir.into(),
+            cache_dir: cache_dir.into(),
+            device_name: "Smoothie".to_owned(),
+            api_key: std::env::var("SPOTIFY_SOLOIST_KEY").ok(),
+            initial_volume: 50,
+            cache_size_mb: 512,
+            startup_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+struct SoloistRuntime {
+    device_id: RwLock<Option<DeviceId>>,
+    expires_in_days: RwLock<Option<i32>>,
+    connected: AtomicBool,
+    cmd_tx: mpsc::UnboundedSender<Value>,
+    event_tx: broadcast::Sender<BackendEvent>,
+    child: Mutex<Option<Child>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// Primary playback backend managing a Soloist child process over one persistent WebSocket.
+#[derive(Clone)]
+pub struct SoloistBackend {
+    rt: Arc<SoloistRuntime>,
+}
+
+impl SoloistBackend {
+    /// Spawns Soloist, discovers its local WS port and stderr `device_id`, and connects the
+    /// persistent multiplexed WebSocket stream.
+    pub async fn start(cfg: SoloistConfig) -> Result<Self, PlaybackError> {
+        let bin = resolve_soloist_bin(cfg.soloist_bin.as_deref())?;
+        fs::create_dir_all(&cfg.data_dir)?;
+        fs::create_dir_all(&cfg.cache_dir)?;
+
+        for stale in ["ws.port", "ws.addr"] {
+            let _ = fs::remove_file(cfg.data_dir.join(stale));
+        }
+
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            "--device-name",
+            &cfg.device_name,
+            "--ws",
+            "127.0.0.1:0",
+            "--cache-size",
+            &cfg.cache_size_mb.to_string(),
+            "--initial-volume",
+            &cfg.initial_volume.min(100).to_string(),
+            "--verbose",
+        ])
+        .arg("--data-dir")
+        .arg(&cfg.data_dir)
+        .arg("--cache-dir")
+        .arg(&cfg.cache_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        if let Some(key) = &cfg.api_key {
+            cmd.args(["--api-key", key]);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| PlaybackError::SpawnFailed(format!("{}: {e}", bin.display())))?;
+
+        let listening = Arc::new(Notify::new());
+        let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Value>();
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let rt = Arc::new(SoloistRuntime {
+            device_id: RwLock::new(None),
+            expires_in_days: RwLock::new(None),
+            connected: AtomicBool::new(false),
+            cmd_tx,
+            event_tx,
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        });
+
+        let mut spawned_tasks = Vec::new();
+        if let Some(out) = stdout {
+            spawned_tasks.push(tokio::spawn(drain_stdio(
+                out,
+                Arc::clone(&rt),
+                Arc::clone(&listening),
+            )));
+        }
+        if let Some(err) = stderr {
+            spawned_tasks.push(tokio::spawn(drain_stdio(
+                err,
+                Arc::clone(&rt),
+                Arc::clone(&listening),
+            )));
+        }
+
+        let port = match wait_for_ws_port(
+            &mut child,
+            &cfg.data_dir,
+            &listening,
+            cfg.startup_timeout,
+        )
+        .await
+        {
+            Ok(port) => port,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                for t in spawned_tasks {
+                    t.abort();
+                }
+                return Err(err);
+            }
+        };
+
+        let ws_url = format!("ws://127.0.0.1:{port}");
+        let ws_task = match spawn_ws_loop(&ws_url, Arc::clone(&rt), cmd_rx).await {
+            Ok(task) => task,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                for t in spawned_tasks {
+                    t.abort();
+                }
+                return Err(err);
+            }
+        };
+        spawned_tasks.push(ws_task);
+
+        *rt.child.lock().await = Some(child);
+        *rt.tasks.lock().await = spawned_tasks;
+
+        let backend = Self { rt };
+        // Query auth and full state once on connect; subsequent updates arrive via pushes.
+        backend.send_raw(json!({ "command": "get_auth_state" }))?;
+        backend.send_raw(json!({ "command": "get_state" }))?;
+        Ok(backend)
+    }
+
+    /// Connects directly to an existing Soloist-compatible WebSocket endpoint without spawning a
+    /// child process (used in offline mock-WebSocket unit tests).
+    pub async fn connect_existing_ws(
+        ws_url: &str,
+        device_id: Option<DeviceId>,
+        expires_in_days: Option<i32>,
+    ) -> Result<Self, PlaybackError> {
+        let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Value>();
+        let rt = Arc::new(SoloistRuntime {
+            device_id: RwLock::new(device_id),
+            expires_in_days: RwLock::new(expires_in_days),
+            connected: AtomicBool::new(false),
+            cmd_tx,
+            event_tx,
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        });
+
+        let ws_task = spawn_ws_loop(ws_url, Arc::clone(&rt), cmd_rx).await?;
+        rt.tasks.lock().await.push(ws_task);
+
+        let backend = Self { rt };
+        backend.send_raw(json!({ "command": "get_auth_state" }))?;
+        backend.send_raw(json!({ "command": "get_state" }))?;
+        Ok(backend)
+    }
+
+    fn send_raw(&self, cmd: Value) -> Result<(), PlaybackError> {
+        if !self.rt.connected.load(Ordering::Acquire) {
+            return Err(PlaybackError::Disconnected);
+        }
+        self.rt
+            .cmd_tx
+            .send(cmd)
+            .map_err(|_| PlaybackError::Disconnected)
+    }
+}
+
+impl PlaybackBackend for SoloistBackend {
+    fn device_id(&self) -> Option<DeviceId> {
+        self.rt.device_id.read().ok().and_then(|g| g.clone())
+    }
+
+    fn expires_in_days(&self) -> Option<i32> {
+        self.rt.expires_in_days.read().ok().and_then(|g| *g)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.rt.connected.load(Ordering::Acquire)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
+        self.rt.event_tx.subscribe()
+    }
+
+    async fn activate(&self) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "activate" }))
+    }
+
+    async fn deactivate(&self) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "deactivate" }))
+    }
+
+    async fn resume(&self) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "play" }))
+    }
+
+    async fn pause(&self) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "pause" }))
+    }
+
+    async fn skip_next(&self) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "skip_next" }))
+    }
+
+    async fn skip_prev(&self) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "skip_prev" }))
+    }
+
+    async fn seek(&self, position_ms: u64) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "seek", "position_ms": position_ms }))
+    }
+
+    async fn set_volume(&self, pct: u8) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "set_volume", "volume": pct.min(100) }))
+    }
+
+    async fn set_shuffle(&self, enabled: bool) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "set_shuffle", "enabled": enabled }))
+    }
+
+    async fn set_repeat(&self, mode: RepeatMode) -> Result<(), PlaybackError> {
+        // Soloist maps repeat onto two boolean commands in a specific transition order.
+        match mode {
+            RepeatMode::Off => {
+                self.send_raw(json!({ "command": "set_repeat_track", "enabled": false }))?;
+                self.send_raw(json!({ "command": "set_repeat_context", "enabled": false }))
+            }
+            RepeatMode::Context => {
+                self.send_raw(json!({ "command": "set_repeat_track", "enabled": false }))?;
+                self.send_raw(json!({ "command": "set_repeat_context", "enabled": true }))
+            }
+            RepeatMode::Track => {
+                self.send_raw(json!({ "command": "set_repeat_context", "enabled": false }))?;
+                self.send_raw(json!({ "command": "set_repeat_track", "enabled": true }))
+            }
+        }
+    }
+
+    async fn request_state(&self) -> Result<(), PlaybackError> {
+        self.send_raw(json!({ "command": "get_state" }))
+    }
+
+    async fn fetch_queue(&self, limit: usize) -> Result<BackendQueueSnapshot, PlaybackError> {
+        // Subscribe before sending so a fast reply cannot race ahead of the receiver.
+        let mut rx = self.rt.event_tx.subscribe();
+        self.send_raw(json!({ "command": "get_queue", "limit": limit }))?;
+
+        tokio::time::timeout(FETCH_QUEUE_TIMEOUT, async {
+            loop {
+                match rx.recv().await {
+                    Ok(BackendEvent::QueueChanged(snap)) => return Ok(snap),
+                    Ok(BackendEvent::Expired) => return Err(PlaybackError::Expired),
+                    Ok(BackendEvent::Disconnected { .. }) => {
+                        return Err(PlaybackError::Disconnected);
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(PlaybackError::Disconnected);
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| PlaybackError::Timeout("waiting for Soloist queue_changed".to_owned()))?
+    }
+
+    async fn shutdown(&self) {
+        self.rt.connected.store(false, Ordering::Release);
+        if let Some(mut child) = self.rt.child.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let tasks = std::mem::take(&mut *self.rt.tasks.lock().await);
+        for task in tasks {
+            task.abort();
+        }
+    }
+}
+
+/// Locates an installed Soloist binary using explicit path, `SOLOIST_BIN`, `PATH`, or known local
+/// state directories.
+pub fn resolve_soloist_bin(explicit: Option<&Path>) -> Result<PathBuf, PlaybackError> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(PlaybackError::BinaryNotFound(path.display().to_string()));
+    }
+
+    if let Ok(env_path) = std::env::var("SOLOIST_BIN") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    let exe_name = if cfg!(windows) {
+        "soloist.exe"
+    } else {
+        "soloist"
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if let Ok(home) = std::env::var("HOME") {
+        let builds_dir = PathBuf::from(home).join(".local/state/spotifast/soloist/builds");
+        if let Ok(entries) = fs::read_dir(&builds_dir) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("soloist"))
+                .filter(|p| p.is_file())
+                .collect();
+            candidates.sort();
+            if let Some(found) = candidates.pop() {
+                return Ok(found);
+            }
+        }
+    }
+
+    Err(PlaybackError::BinaryNotFound(
+        "set SOLOIST_BIN or install soloist on PATH".to_owned(),
+    ))
+}
+
+async fn wait_for_ws_port(
+    child: &mut Child,
+    data_dir: &Path,
+    listening: &Notify,
+    timeout: Duration,
+) -> Result<u16, PlaybackError> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                if exit.code() == Some(SOLOIST_EXPIRED_EXIT_CODE) {
+                    return Err(PlaybackError::Expired);
+                }
+                return Err(PlaybackError::ExitedEarly(exit.to_string()));
+            }
+            if let Ok(text) = tokio::fs::read_to_string(data_dir.join("ws.port")).await
+                && let Ok(port) = text.trim().parse::<u16>()
+                && port != 0
+            {
+                return Ok(port);
+            }
+            tokio::select! {
+                _ = listening.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| PlaybackError::Timeout("waiting for Soloist ws.port".to_owned()))?
+}
+
+async fn drain_stdio<R: AsyncRead + Unpin>(
+    stream: R,
+    rt: Arc<SoloistRuntime>,
+    listening: Arc<Notify>,
+) {
+    let mut lines = BufReader::new(stream).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.contains(LISTENING_LINE) {
+            listening.notify_waiters();
+        }
+        let mut ready_updated = false;
+        if let Some(days) = parse_expires_in_days(&line)
+            && let Ok(mut g) = rt.expires_in_days.write()
+        {
+            *g = Some(days);
+            ready_updated = true;
+        }
+        if let Some(id) = parse_ready_device_id(&line)
+            && let Ok(mut g) = rt.device_id.write()
+        {
+            *g = Some(id);
+            ready_updated = true;
+        }
+        if ready_updated {
+            let device_id = rt.device_id.read().ok().and_then(|g| g.clone());
+            let expires_in_days = rt.expires_in_days.read().ok().and_then(|g| *g);
+            let _ = rt.event_tx.send(BackendEvent::Ready {
+                device_id,
+                expires_in_days,
+            });
+        }
+    }
+}
+
+async fn spawn_ws_loop(
+    ws_url: &str,
+    rt: Arc<SoloistRuntime>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Value>,
+) -> Result<tokio::task::JoinHandle<()>, PlaybackError> {
+    let (ws, _) = connect_async(ws_url)
+        .await
+        .map_err(|e| PlaybackError::WebSocket(e.to_string()))?;
+    rt.connected.store(true, Ordering::Release);
+
+    let (mut write, mut read) = ws.split();
+    let task = tokio::spawn(async move {
+        let disconnect_reason = loop {
+            tokio::select! {
+                Some(mut cmd) = cmd_rx.recv() => {
+                    cmd["type"] = json!("command");
+                    if let Err(err) = write.send(Message::Text(cmd.to_string().into())).await {
+                        break format!("websocket send error: {err}");
+                    }
+                }
+                incoming = read.next() => {
+                    match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(payload) = serde_json::from_str::<Value>(&text)
+                                && let Some(event) = parse_ws_event(&payload)
+                            {
+                                let _ = rt.event_tx.send(event);
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None => {
+                            break "websocket closed".to_owned();
+                        }
+                        Some(Err(err)) => {
+                            break format!("websocket read error: {err}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        rt.connected.store(false, Ordering::Release);
+        // Check whether the child process exited with the expiry code before reporting disconnect.
+        let expired = if let Some(child) = rt.child.lock().await.as_mut() {
+            matches!(
+                child.try_wait().ok().flatten().and_then(|s| s.code()),
+                Some(SOLOIST_EXPIRED_EXIT_CODE)
+            )
+        } else {
+            false
+        };
+        if expired {
+            let _ = rt.event_tx.send(BackendEvent::Expired);
+        } else {
+            let _ = rt.event_tx.send(BackendEvent::Disconnected {
+                reason: disconnect_reason,
+            });
+        }
+    });
+
+    Ok(task)
+}
+
+/// Extracts `device_id=<id>` from Soloist's startup stderr `ready, ...` line.
+pub(crate) fn parse_ready_device_id(line: &str) -> Option<DeviceId> {
+    if !line.contains("ready,") {
+        return None;
+    }
+    let idx = line.find("device_id=")?;
+    let tail = &line[idx + "device_id=".len()..];
+    let id = tail.split_whitespace().next()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(DeviceId::from(id))
+    }
+}
+
+/// Extracts remaining lifetime days from Soloist's `client expires in <N> days` log line.
+pub(crate) fn parse_expires_in_days(line: &str) -> Option<i32> {
+    let idx = line.find("client expires in ")?;
+    let tail = &line[idx + "client expires in ".len()..];
+    let num = tail.split_whitespace().next()?;
+    num.parse::<i32>().ok()
+}
+
+/// Parses an incoming Soloist WebSocket JSON frame into a `BackendEvent`.
+pub(crate) fn parse_ws_event(payload: &Value) -> Option<BackendEvent> {
+    let kind = payload.get("type")?.as_str()?;
+    match kind {
+        "auth_state" => Some(BackendEvent::AuthState {
+            logged_in: payload
+                .get("logged_in")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            is_active: payload
+                .get("is_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "device_changed" => Some(BackendEvent::DeviceChanged {
+            is_active: payload
+                .get("is_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "playback_state" => Some(BackendEvent::PlaybackState(parse_playback_state(payload))),
+        "playback_changed" => {
+            let status = parse_status(payload.get("status").and_then(Value::as_str));
+            Some(BackendEvent::PlaybackStatusChanged(status))
+        }
+        "track_changed" => {
+            let item = payload.get("item").and_then(parse_soloist_item);
+            Some(BackendEvent::TrackChanged(item))
+        }
+        "context_changed" => {
+            let uri = payload
+                .pointer("/context/uri")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ContextUri::from);
+            Some(BackendEvent::ContextChanged(uri))
+        }
+        "position_sync" => {
+            let anchor = parse_position_anchor(payload.get("position")?)?;
+            Some(BackendEvent::PositionSync(anchor))
+        }
+        "options_changed" => {
+            let opts = payload.get("options")?;
+            let shuffle = opts
+                .get("shuffle")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let repeat = opts
+                .get("repeat")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<RepeatMode>().ok())
+                .unwrap_or(RepeatMode::Off);
+            Some(BackendEvent::OptionsChanged { shuffle, repeat })
+        }
+        "volume_changed" => {
+            let vol = payload.get("volume").and_then(Value::as_u64)?.min(100) as u8;
+            Some(BackendEvent::VolumeChanged(vol))
+        }
+        "queue_changed" => Some(BackendEvent::QueueChanged(parse_queue_snapshot(payload))),
+        "command_result" => {
+            let error = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let command = payload
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            Some(BackendEvent::CommandFailed {
+                command,
+                message: error.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_playback_state(payload: &Value) -> BackendPlaybackSnapshot {
+    let status = parse_status(payload.get("status").and_then(Value::as_str));
+    let is_active = payload
+        .get("is_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let context_uri = payload
+        .pointer("/context/uri")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ContextUri::from);
+    let item = payload.get("item").and_then(parse_soloist_item);
+    let position = payload.get("position").and_then(parse_position_anchor);
+    let volume_pct = payload
+        .get("volume")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(100) as u8;
+    let shuffle = payload
+        .pointer("/options/shuffle")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let repeat = payload
+        .pointer("/options/repeat")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<RepeatMode>().ok())
+        .unwrap_or(RepeatMode::Off);
+
+    BackendPlaybackSnapshot {
+        status,
+        is_active,
+        context_uri,
+        item,
+        position,
+        volume_pct,
+        shuffle,
+        repeat,
+    }
+}
+
+fn parse_status(raw: Option<&str>) -> PlaybackStatus {
+    match raw {
+        Some("playing") => PlaybackStatus::Playing,
+        Some("paused") => PlaybackStatus::Paused,
+        Some("buffering") => PlaybackStatus::Buffering,
+        _ => PlaybackStatus::Idle,
+    }
+}
+
+fn parse_position_anchor(pos: &Value) -> Option<PositionAnchor> {
+    let position_ms = pos.get("position_ms")?.as_u64()?;
+    let timestamp_ms = pos.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0);
+    let speed = pos
+        .get("speed")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 4.0) as f32;
+    Some(PositionAnchor {
+        position_ms,
+        timestamp_ms,
+        speed,
+    })
+}
+
+fn parse_queue_snapshot(payload: &Value) -> BackendQueueSnapshot {
+    let parse_entries = |key: &str| -> Vec<BackendQueueItem> {
+        payload
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        let track = entry.get("item").and_then(parse_soloist_item)?;
+                        let uid = entry
+                            .get("uid")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let source = BackendQueueSource::parse(
+                            entry
+                                .get("source")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown"),
+                        );
+                        Some(BackendQueueItem { uid, source, track })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    BackendQueueSnapshot {
+        previous: parse_entries("previous"),
+        upcoming: parse_entries("upcoming"),
+    }
+}
+
+fn parse_soloist_item(item: &Value) -> Option<TrackSummary> {
+    let uri = item.get("uri")?.as_str()?;
+    if !uri.starts_with("spotify:track:") {
+        return None;
+    }
+
+    let name = item
+        .pointer("/decorations/identity/name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let artists = item
+        .pointer("/decorations/creators")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|creator| {
+                    let entity = creator.get("entity")?;
+                    let artist_name = entity
+                        .pointer("/decorations/identity/name")
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    let id = entity
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .and_then(|u| u.strip_prefix("spotify:artist:"))
+                        .filter(|s| !s.is_empty())
+                        .map(ArtistId::from);
+                    Some(ArtistRef {
+                        id,
+                        name: artist_name,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let parent_entity = item.pointer("/decorations/parent/entity");
+    let album = AlbumRef {
+        id: parent_entity
+            .and_then(|e| e.get("uri"))
+            .and_then(Value::as_str)
+            .and_then(|u| u.strip_prefix("spotify:album:"))
+            .filter(|s| !s.is_empty())
+            .map(AlbumId::from),
+        name: parent_entity
+            .and_then(|e| e.pointer("/decorations/identity/name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    };
+
+    let duration_ms = item
+        .pointer("/decorations/playback/duration_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let explicit = item
+        .pointer("/decorations/playback/content_ratings")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|r| r.eq_ignore_ascii_case("explicit"))
+        });
+
+    let cover_url = item
+        .pointer("/decorations/visual_identity/cover")
+        .and_then(Value::as_array)
+        .and_then(|covers| {
+            covers
+                .iter()
+                .find(|c| c.get("size").and_then(Value::as_str) == Some("default"))
+                .or_else(|| covers.first())
+                .and_then(|c| c.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+
+    Some(TrackSummary {
+        uri: TrackUri::from(uri),
+        linked_from_uri: None,
+        isrc: None,
+        name,
+        artists,
+        album,
+        duration_ms,
+        explicit,
+        release_year: None,
+        cover_url,
+    })
+}

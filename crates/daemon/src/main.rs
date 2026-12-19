@@ -1,0 +1,317 @@
+//! Entrypoint for the `smoothied` background daemon binary.
+//!
+//! Follows a decoupled cold-start boot: open SQLite and bind the local IPC listener
+//! immediately so library browsing, search, and queue editing work right away while
+//! Soloist startup and background delta library sync run asynchronously in parallel.
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use daemon::ipc::{DEFAULT_OAUTH_REDIRECT_URI, DaemonConfig, run_daemon_server};
+use daemon::net::{AuthManager, SpotifyNetClient};
+use daemon::playback::{DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig};
+use daemon::store::Store;
+use protocol::{Endpoint, IpcListener, default_endpoint};
+use tokio::sync::watch;
+
+struct CliArgs {
+    endpoint: Endpoint,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    soloist_bin: Option<PathBuf>,
+    device_name: String,
+    oauth_client_id: Option<String>,
+    oauth_redirect_uri: String,
+    enable_soloist: bool,
+    auto_sync_on_start: bool,
+    show_help: bool,
+}
+
+impl CliArgs {
+    fn parse() -> Result<Self, String> {
+        let mut endpoint = default_endpoint();
+        let mut data_dir = default_data_dir();
+        let mut cache_dir = default_cache_dir();
+        let mut soloist_bin = None;
+        let mut device_name = "Smoothie".to_owned();
+        let mut oauth_client_id = env::var("SPOTIFY_CLIENT_ID").ok();
+        let mut oauth_redirect_uri = env::var("SPOTIFY_REDIRECT_URI")
+            .unwrap_or_else(|_| DEFAULT_OAUTH_REDIRECT_URI.to_owned());
+        let mut enable_soloist = true;
+        let mut auto_sync_on_start = true;
+        let mut show_help = false;
+
+        let mut args = env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    show_help = true;
+                }
+                "--socket" => {
+                    let val = next_value(&mut args, "--socket")?;
+                    endpoint = Endpoint::UnixSocket(PathBuf::from(val));
+                }
+                "--pipe" => {
+                    let val = next_value(&mut args, "--pipe")?;
+                    endpoint = Endpoint::NamedPipe(val);
+                }
+                "--data-dir" => {
+                    data_dir = PathBuf::from(next_value(&mut args, "--data-dir")?);
+                }
+                "--cache-dir" => {
+                    cache_dir = PathBuf::from(next_value(&mut args, "--cache-dir")?);
+                }
+                "--soloist-bin" => {
+                    soloist_bin = Some(PathBuf::from(next_value(&mut args, "--soloist-bin")?));
+                }
+                "--device-name" => {
+                    device_name = next_value(&mut args, "--device-name")?;
+                }
+                "--client-id" => {
+                    oauth_client_id = Some(next_value(&mut args, "--client-id")?);
+                }
+                "--redirect-uri" => {
+                    oauth_redirect_uri = next_value(&mut args, "--redirect-uri")?;
+                }
+                "--no-soloist" => {
+                    enable_soloist = false;
+                }
+                "--no-auto-sync" => {
+                    auto_sync_on_start = false;
+                }
+                other => {
+                    return Err(format!("unknown argument: {other}"));
+                }
+            }
+        }
+
+        Ok(Self {
+            endpoint,
+            data_dir,
+            cache_dir,
+            soloist_bin,
+            device_name,
+            oauth_client_id,
+            oauth_redirect_uri,
+            enable_soloist,
+            auto_sync_on_start,
+            show_help,
+        })
+    }
+}
+
+fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn print_usage() {
+    println!(
+        "smoothied - headless Smoothie Spotify daemon\n\n\
+         USAGE:\n\
+         \tsmoothied [OPTIONS]\n\n\
+         OPTIONS:\n\
+         \t--socket <PATH>        Override Unix domain socket path\n\
+         \t--pipe <NAME>          Override Windows named pipe name\n\
+         \t--data-dir <PATH>      Data directory for SQLite DB, OAuth token, and Soloist state\n\
+         \t--cache-dir <PATH>     Cache directory for Soloist audio cache\n\
+         \t--soloist-bin <PATH>   Explicit path to the Soloist executable\n\
+         \t--device-name <NAME>   Spotify Connect device name (default: Smoothie)\n\
+         \t--client-id <ID>       Spotify OAuth client ID (fallback: SPOTIFY_CLIENT_ID)\n\
+         \t--redirect-uri <URI>   OAuth redirect URI (fallback: SPOTIFY_REDIRECT_URI)\n\
+         \t--no-soloist           Start without launching a local Soloist playback process\n\
+         \t--no-auto-sync         Skip automatic background library delta sync on startup\n\
+         \t-h, --help             Show this help message"
+    );
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = match CliArgs::parse() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("smoothied: {err}\nRun `smoothied --help` for usage.");
+            return ExitCode::from(2);
+        }
+    };
+
+    if cli.show_help {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("smoothied: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: CliArgs) -> Result<(), String> {
+    // 1. Cold-start local storage and OAuth state before touching the network.
+    let db_path = cli.data_dir.join("library.db");
+    let token_path = cli.data_dir.join("webapi-token.json");
+
+    let store = Store::open(&db_path)
+        .map_err(|e| format!("failed to open SQLite store at {}: {e}", db_path.display()))?;
+    let auth = AuthManager::open(&token_path).map_err(|e| {
+        format!(
+            "failed to load OAuth token file at {}: {e}",
+            token_path.display()
+        )
+    })?;
+    let oauth_client_id = match cli.oauth_client_id {
+        Some(id) => Some(id),
+        None => auth.client_id().await,
+    };
+    let net = SpotifyNetClient::new(auth)
+        .map_err(|e| format!("failed to initialize HTTP/2 client: {e}"))?;
+
+    // 2. Bind local IPC immediately so clients can browse/search SQLite and edit queues right away.
+    let listener = IpcListener::bind(&cli.endpoint)
+        .map_err(|e| format!("failed to bind IPC endpoint {:?}: {e}", cli.endpoint))?;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    spawn_signal_watcher(shutdown_tx.clone());
+
+    // 3. Bring up Soloist asynchronously in parallel while the IPC server is already live.
+    let backend = DeferredBackend::<SoloistBackend>::new();
+    let soloist_boot = if cli.enable_soloist {
+        let mut soloist_cfg = SoloistConfig::with_dirs(
+            cli.data_dir.join("soloist-data"),
+            cli.cache_dir.join("soloist-cache"),
+        );
+        soloist_cfg.soloist_bin = cli.soloist_bin;
+        soloist_cfg.device_name = cli.device_name;
+
+        let backend_c = backend.clone();
+        let mut boot_shutdown = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = wait_shutdown(&mut boot_shutdown) => {}
+                res = SoloistBackend::start(soloist_cfg) => {
+                    match res {
+                        Ok(soloist) => {
+                            if *boot_shutdown.borrow() {
+                                soloist.shutdown().await;
+                            } else {
+                                backend_c.attach(soloist).await;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("smoothied: local playback backend unavailable: {err}");
+                            backend_c.emit_startup_failure(&err);
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let daemon_cfg = DaemonConfig {
+        oauth_client_id,
+        oauth_redirect_uri: cli.oauth_redirect_uri,
+        auto_sync_on_start: cli.auto_sync_on_start,
+        ..DaemonConfig::default()
+    };
+
+    run_daemon_server(listener, store, backend, net, daemon_cfg, shutdown_tx).await;
+
+    if let Some(boot) = soloist_boot {
+        boot.abort();
+        let _ = boot.await;
+    }
+
+    Ok(())
+}
+
+fn spawn_signal_watcher(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let ctrl_c = tokio::signal::ctrl_c();
+            match &mut sigterm {
+                Some(term) => {
+                    tokio::select! {
+                        _ = ctrl_c => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                None => {
+                    let _ = ctrl_c.await;
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+
+        let _ = shutdown_tx.send(true);
+    });
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("smoothie");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("smoothie");
+        }
+        env::temp_dir().join("smoothie-data")
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app).join("smoothie");
+        }
+        env::temp_dir().join("smoothie-data")
+    }
+}
+
+fn default_cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("smoothie");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".cache").join("smoothie");
+        }
+        env::temp_dir().join("smoothie-cache")
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app).join("smoothie").join("cache");
+        }
+        env::temp_dir().join("smoothie-cache")
+    }
+}

@@ -1,0 +1,555 @@
+//! Command-line argument definitions and `BuilderOp` parsers for `smoothie-ctl`.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use protocol::{
+    AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, Endpoint, PlaylistSetOp, RepeatMode,
+    SortField, default_endpoint,
+};
+
+/// Thin CLI client for the `smoothied` daemon.
+#[derive(Debug, Parser)]
+#[command(
+    name = "smoothie-ctl",
+    about = "Thin CLI client for smoothied over local IPC"
+)]
+pub struct Cli {
+    /// Override Unix domain socket path.
+    #[arg(long, global = true, conflicts_with = "pipe")]
+    pub socket: Option<PathBuf>,
+
+    /// Override Windows named pipe name.
+    #[arg(long, global = true)]
+    pub pipe: Option<String>,
+
+    /// Emit machine-readable JSON output (NDJSON for `watch`).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Do not auto-spawn `smoothied` when no daemon is listening.
+    #[arg(long, global = true)]
+    pub no_spawn: bool,
+
+    /// Explicit path to the `smoothied` executable used for auto-spawning.
+    #[arg(long, global = true)]
+    pub daemon_bin: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: CliCommand,
+}
+
+impl Cli {
+    /// Resolves the target IPC endpoint and whether it was explicitly overridden.
+    pub fn resolve_endpoint(&self) -> (Endpoint, bool) {
+        if let Some(path) = &self.socket {
+            (Endpoint::UnixSocket(path.clone()), true)
+        } else if let Some(name) = &self.pipe {
+            (Endpoint::NamedPipe(name.clone()), true)
+        } else {
+            (default_endpoint(), false)
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Show the current daemon playback, sync, queue, and library snapshot.
+    Status,
+
+    /// Show backend connectivity and HTTP egress telemetry counters.
+    Health,
+
+    /// Stream live daemon events (`--json` prints one JSON object per line).
+    Watch,
+
+    /// Start interactive Spotify OAuth 2.0 PKCE login and print the authorization URL.
+    Auth,
+
+    /// Gracefully shut down the running `smoothied` daemon.
+    Shutdown,
+
+    /// Start playing track URIs or a Spotify context URI (`--context`).
+    Play {
+        /// Spotify context URI (`spotify:playlist:...`, `spotify:album:...`, etc.).
+        #[arg(long)]
+        context: Option<String>,
+
+        /// Explicit track URIs to play when `--context` is not provided.
+        uris: Vec<String>,
+
+        /// Zero-based starting track offset.
+        #[arg(long)]
+        offset: Option<usize>,
+
+        /// Starting playback position in milliseconds.
+        #[arg(long, default_value_t = 0)]
+        position_ms: u64,
+
+        /// Restore the saved track, position, and queue for `--context` when available.
+        #[arg(long)]
+        resume_saved: bool,
+
+        /// Skip applying saved per-context shuffle/repeat preferences.
+        #[arg(long)]
+        no_saved_prefs: bool,
+    },
+
+    /// Pause playback.
+    Pause,
+
+    /// Resume playback.
+    Resume,
+
+    /// Toggle between playing and paused.
+    Toggle,
+
+    /// Skip to the next track.
+    Next,
+
+    /// Step to the previous track.
+    Prev,
+
+    /// Seek to an absolute position in milliseconds.
+    Seek { position_ms: u64 },
+
+    /// Set playback volume (`0..=100`).
+    Volume { pct: u8 },
+
+    /// Enable or disable shuffle (`on` / `off`).
+    Shuffle { state: ToggleArg },
+
+    /// Set repeat mode (`off` / `context` / `track`).
+    Repeat { mode: RepeatArg },
+
+    /// List visible Spotify Connect devices.
+    Devices,
+
+    /// Claim active Spotify Connect playback onto the local backend.
+    Claim,
+
+    /// Transfer active playback to another Connect device ID.
+    Transfer {
+        device_id: String,
+
+        /// Transfer without materializing local custom queue edits.
+        #[arg(long)]
+        no_handoff: bool,
+    },
+
+    /// Reconcile local state against Spotify Web API now.
+    Reconcile,
+
+    /// Inspect or resume saved local session snapshots.
+    Snapshots {
+        #[command(subcommand)]
+        action: SnapshotSubcommand,
+    },
+
+    /// Inspect or mutate the active layered queue.
+    Queue {
+        #[command(subcommand)]
+        action: QueueSubcommand,
+    },
+
+    /// Query, sync, lock, or configure local SQLite library state.
+    Library {
+        #[command(subcommand)]
+        action: LibrarySubcommand,
+    },
+
+    /// Open, edit, preview, and commit staged playlist buffers.
+    Stage {
+        #[command(subcommand)]
+        action: StageSubcommand,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ToggleArg {
+    On,
+    Off,
+}
+
+impl ToggleArg {
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RepeatArg {
+    Off,
+    Context,
+    Track,
+}
+
+impl From<RepeatArg> for RepeatMode {
+    fn from(value: RepeatArg) -> Self {
+        match value {
+            RepeatArg::Off => Self::Off,
+            RepeatArg::Context => Self::Context,
+            RepeatArg::Track => Self::Track,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SortArg {
+    Title,
+    Artist,
+    Album,
+    Duration,
+    Year,
+}
+
+impl From<SortArg> for SortField {
+    fn from(value: SortArg) -> Self {
+        match value {
+            SortArg::Title => Self::Title,
+            SortArg::Artist => Self::Artist,
+            SortArg::Album => Self::Album,
+            SortArg::Duration => Self::Duration,
+            SortArg::Year => Self::ReleaseYear,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SetOpArg {
+    Merge,
+    Intersect,
+    Subtract,
+}
+
+impl From<SetOpArg> for PlaylistSetOp {
+    fn from(value: SetOpArg) -> Self {
+        match value {
+            SetOpArg::Merge => Self::Merge,
+            SetOpArg::Intersect => Self::Intersect,
+            SetOpArg::Subtract => Self::Subtract,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotSubcommand {
+    /// List saved session snapshots newest-first.
+    List,
+    /// Resume playback from a saved snapshot ID.
+    Resume { id: i64 },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueueSubcommand {
+    /// List upcoming queue entries (`ExternalQueue -> Manual -> Context`).
+    List {
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Insert track URIs at the front of the manual queue.
+    Next {
+        #[arg(required = true)]
+        uris: Vec<String>,
+    },
+    /// Append track URIs to the end of the manual queue.
+    Append {
+        #[arg(required = true)]
+        uris: Vec<String>,
+    },
+    /// Remove upcoming queue items by zero-based index.
+    Remove {
+        #[arg(required = true)]
+        indices: Vec<usize>,
+    },
+    /// Move one upcoming queue item from `from` to `to`.
+    Move { from: usize, to: usize },
+    /// Apply deterministic filters, deduplication, sorting, or shuffling to the active queue.
+    Transform(Box<TransformArgs>),
+    /// Toggle loop-manual-only mode (`on` / `off`).
+    LoopManual { state: ToggleArg },
+    /// Drain immutable external Spotify queue entries and restore the active track.
+    ClearExternal,
+    /// Undo the last queue mutation.
+    Undo,
+    /// Redo an undone queue mutation.
+    Redo,
+    /// Save the active queue as a new Spotify playlist.
+    Save {
+        name: String,
+        #[arg(long)]
+        public: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LibrarySubcommand {
+    /// Full-text search local SQLite tracks (zero network calls).
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+    /// List cached playlists with lock state and saved playback preferences.
+    Playlists,
+    /// List cached tracks inside a playlist.
+    Tracks { playlist_id: String },
+    /// Trigger background delta library synchronization (`--full` forces full refresh).
+    Sync {
+        #[arg(long)]
+        full: bool,
+    },
+    /// Lock a playlist locally against commits.
+    Lock { playlist_id: String },
+    /// Unlock a playlist locally for commits.
+    Unlock { playlist_id: String },
+    /// Show saved per-context shuffle/repeat preferences and resume metadata.
+    Prefs { context_uri: String },
+    /// Save per-context shuffle/repeat preferences.
+    SetPrefs {
+        context_uri: String,
+        #[arg(long)]
+        shuffle: ToggleArg,
+        #[arg(long)]
+        repeat: RepeatArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StageSubcommand {
+    /// Open a local staging buffer for a playlist.
+    Open { playlist_id: String },
+    /// View tracks inside an open staging buffer.
+    Tracks {
+        stage_id: u64,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Apply builder transforms to an open staging buffer.
+    Transform {
+        stage_id: u64,
+        #[command(flatten)]
+        ops: Box<TransformArgs>,
+    },
+    /// Combine an open staging buffer with another playlist (`merge`, `intersect`, `subtract`).
+    SetOp {
+        stage_id: u64,
+        op: SetOpArg,
+        other_playlist_id: String,
+    },
+    /// Undo the last staged edit.
+    Undo { stage_id: u64 },
+    /// Redo an undone staged edit.
+    Redo { stage_id: u64 },
+    /// Preview minimal-diff counts and estimated Spotify HTTP calls before committing.
+    Diff { stage_id: u64 },
+    /// Commit a staged buffer to Spotify and authoritatively update SQLite.
+    Commit { stage_id: u64 },
+    /// Discard an open staging buffer without writing.
+    Discard { stage_id: u64 },
+}
+
+/// Shared track-list transform flags accepted by both `queue transform` and `stage transform`.
+#[derive(Debug, Default, Args)]
+pub struct TransformArgs {
+    /// Keep only tracks matching this artist (`name` or `id:name`).
+    #[arg(long)]
+    pub keep_artist: Option<String>,
+
+    /// Drop tracks matching this artist (`name` or `id:name`).
+    #[arg(long)]
+    pub drop_artist: Option<String>,
+
+    /// Keep only tracks matching this album (`name` or `id:name`).
+    #[arg(long)]
+    pub keep_album: Option<String>,
+
+    /// Drop tracks matching this album (`name` or `id:name`).
+    #[arg(long)]
+    pub drop_album: Option<String>,
+
+    /// Keep only tracks matching all whitespace-separated text tokens.
+    #[arg(long)]
+    pub filter_text: Option<String>,
+
+    /// Drop tracks matching all whitespace-separated text tokens.
+    #[arg(long)]
+    pub drop_text: Option<String>,
+
+    /// Minimum track duration in milliseconds.
+    #[arg(long)]
+    pub min_ms: Option<u64>,
+
+    /// Maximum track duration in milliseconds.
+    #[arg(long)]
+    pub max_ms: Option<u64>,
+
+    /// Filter out explicit tracks.
+    #[arg(long)]
+    pub no_explicit: bool,
+
+    /// Deduplicate exact/relinked track URIs.
+    #[arg(long)]
+    pub dedupe_exact: bool,
+
+    /// Deduplicate by canonical ISRC / relink identity.
+    #[arg(long)]
+    pub dedupe_smart: bool,
+
+    /// Sort tracks by the given field.
+    #[arg(long)]
+    pub sort: Option<SortArg>,
+
+    /// Reverse sort direction when `--sort` is specified.
+    #[arg(long)]
+    pub desc: bool,
+
+    /// Reverse track order.
+    #[arg(long)]
+    pub reverse: bool,
+
+    /// Shuffle tracks deterministically (keeps `--preserve-prefix` tracks fixed at front).
+    #[arg(long)]
+    pub shuffle: bool,
+
+    /// Number of leading tracks preserved before shuffling.
+    #[arg(long, default_value_t = 0)]
+    pub preserve_prefix: usize,
+
+    /// Optional deterministic seed for `--shuffle`.
+    #[arg(long)]
+    pub seed: Option<u64>,
+
+    /// Spread tracks by the same artist evenly.
+    #[arg(long)]
+    pub interleave: bool,
+
+    /// Slice starting index.
+    #[arg(long)]
+    pub slice_start: Option<usize>,
+
+    /// Slice length (used with `--slice-start`).
+    #[arg(long)]
+    pub slice_len: Option<usize>,
+}
+
+impl TransformArgs {
+    /// Converts CLI transform flags into an ordered `Vec<BuilderOp>`.
+    pub fn to_ops(&self) -> Result<Vec<BuilderOp>, String> {
+        let mut ops = Vec::new();
+        if let Some(raw) = &self.keep_artist {
+            ops.push(BuilderOp::KeepArtist {
+                artist: parse_artist_ref(raw),
+            });
+        }
+        if let Some(raw) = &self.drop_artist {
+            ops.push(BuilderOp::DropArtist {
+                artist: parse_artist_ref(raw),
+            });
+        }
+        if let Some(raw) = &self.keep_album {
+            ops.push(BuilderOp::KeepAlbum {
+                album: parse_album_ref(raw),
+            });
+        }
+        if let Some(raw) = &self.drop_album {
+            ops.push(BuilderOp::DropAlbum {
+                album: parse_album_ref(raw),
+            });
+        }
+        if let Some(query) = &self.filter_text {
+            ops.push(BuilderOp::FilterText {
+                query: query.clone(),
+                keep: true,
+            });
+        }
+        if let Some(query) = &self.drop_text {
+            ops.push(BuilderOp::FilterText {
+                query: query.clone(),
+                keep: false,
+            });
+        }
+        if self.min_ms.is_some() || self.max_ms.is_some() {
+            ops.push(BuilderOp::FilterDuration {
+                min_ms: self.min_ms,
+                max_ms: self.max_ms,
+            });
+        }
+        if self.no_explicit {
+            ops.push(BuilderOp::FilterExplicit {
+                allow_explicit: false,
+            });
+        }
+        if self.dedupe_exact {
+            ops.push(BuilderOp::DedupeExact);
+        }
+        if self.dedupe_smart {
+            ops.push(BuilderOp::DedupeSmart);
+        }
+        if let Some(by) = self.sort {
+            ops.push(BuilderOp::Sort {
+                by: by.into(),
+                descending: self.desc,
+            });
+        }
+        if self.reverse {
+            ops.push(BuilderOp::Reverse);
+        }
+        if self.shuffle {
+            ops.push(BuilderOp::Shuffle {
+                preserve_prefix: self.preserve_prefix,
+                seed: self.seed,
+            });
+        }
+        if self.interleave {
+            ops.push(BuilderOp::InterleaveByArtist);
+        }
+        if let Some(start) = self.slice_start {
+            ops.push(BuilderOp::Slice {
+                start,
+                len: self.slice_len,
+            });
+        }
+
+        if ops.is_empty() {
+            return Err("transform requires at least one operation flag".to_owned());
+        }
+        Ok(ops)
+    }
+}
+
+fn parse_artist_ref(raw: &str) -> ArtistRef {
+    if let Some((id, name)) = raw.split_once(':')
+        && !id.is_empty()
+        && !name.is_empty()
+    {
+        return ArtistRef {
+            id: Some(ArtistId::from(id)),
+            name: name.to_owned(),
+        };
+    }
+    ArtistRef {
+        id: None,
+        name: raw.to_owned(),
+    }
+}
+
+fn parse_album_ref(raw: &str) -> AlbumRef {
+    if let Some((id, name)) = raw.split_once(':')
+        && !id.is_empty()
+        && !name.is_empty()
+    {
+        return AlbumRef {
+            id: Some(AlbumId::from(id)),
+            name: name.to_owned(),
+        };
+    }
+    AlbumRef {
+        id: None,
+        name: raw.to_owned(),
+    }
+}

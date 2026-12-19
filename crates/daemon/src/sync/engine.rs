@@ -1,0 +1,1123 @@
+//! Explicit Spotify Connect synchronization, transfer, and playback state machine.
+
+use std::time::Instant;
+
+use protocol::{
+    ContextPlaybackPrefs, ContextUri, DeviceId, Event, NoticeCode, NoticeLevel, PlaybackState,
+    PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer, RepeatMode, SyncState, TrackSummary,
+    TrackUri,
+};
+use tokio::sync::mpsc;
+
+use crate::builder::{
+    DIRECT_URI_PLAY_LIMIT, QueueBuilder, plan_naive_replace, track_matches_uri_or_relink,
+    tracks_match_isrc, tracks_match_relink,
+};
+use crate::net::{NetClient, PriorityLane};
+use crate::playback::{BackendEvent, BackendQueueSource, PlaybackBackend};
+use crate::store::{ContextResumeWrite, NewSessionSnapshot, PersistedQueueItem};
+use crate::sync::state::{
+    SyncConfig, SyncError, is_synthetic_webapi_context, now_epoch_ms, project_anchor_ms,
+};
+
+/// Expiry warning threshold in days for time-limited Soloist builds.
+const SOLOIST_EXPIRY_WARNING_DAYS: i32 = 14;
+
+/// Deterministic Connect sync engine coordinating `PlaybackBackend`, `NetClient`, and `QueueBuilder`.
+pub struct SyncEngine<B, N> {
+    backend: B,
+    net: N,
+    cfg: SyncConfig,
+    sync_state: SyncState,
+    playback: PlaybackState,
+    queue: QueueBuilder,
+    last_transfer_at: Option<Instant>,
+    /// Deterministically suppresses transient `SyncStateChanged`, `PlaybackChanged`,
+    /// `PositionCorrected`, and `QueueChanged` IPC broadcasts during multi-step backend
+    /// sequences (such as `clear_external_queue`), lifted unconditionally on completion or error.
+    suppressing_broadcasts: bool,
+    scratch_playlist_id: Option<PlaylistId>,
+    expiry_warning_emitted: bool,
+    event_tx: mpsc::UnboundedSender<Event>,
+}
+
+impl<B, N> SyncEngine<B, N>
+where
+    B: PlaybackBackend,
+    N: NetClient,
+{
+    /// Creates a new `SyncEngine` emitting outbound `protocol::Event` notifications onto `event_tx`.
+    pub fn new(
+        backend: B,
+        net: N,
+        cfg: SyncConfig,
+        scratch_playlist_id: Option<PlaylistId>,
+        event_tx: mpsc::UnboundedSender<Event>,
+    ) -> Self {
+        Self {
+            backend,
+            net,
+            cfg,
+            sync_state: SyncState::Detached,
+            playback: PlaybackState {
+                status: PlaybackStatus::Idle,
+                is_local_active: false,
+                active_device_id: None,
+                context_uri: None,
+                item: None,
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            },
+            queue: QueueBuilder::new(),
+            last_transfer_at: None,
+            suppressing_broadcasts: false,
+            scratch_playlist_id,
+            expiry_warning_emitted: false,
+            event_tx,
+        }
+    }
+
+    /// Returns the current deterministic sync FSM state.
+    pub fn sync_state(&self) -> SyncState {
+        self.sync_state
+    }
+
+    /// Returns the latest playback state model.
+    pub fn playback_state(&self) -> &PlaybackState {
+        &self.playback
+    }
+
+    /// Borrows the local layered queue engine immutably.
+    pub fn queue(&self) -> &QueueBuilder {
+        &self.queue
+    }
+
+    /// Borrows the local layered queue engine mutably.
+    pub fn queue_mut(&mut self) -> &mut QueueBuilder {
+        &mut self.queue
+    }
+
+    /// Returns the cached reusable scratch playlist ID, if one has been created.
+    pub fn scratch_playlist_id(&self) -> Option<&PlaylistId> {
+        self.scratch_playlist_id.as_ref()
+    }
+
+    /// Borrows the underlying playback backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Borrows the underlying Web API client.
+    pub fn net(&self) -> &N {
+        &self.net
+    }
+
+    /// Projects the current track playback position forward to `now_epoch_ms()`.
+    pub fn projected_position_ms(&self) -> u64 {
+        self.playback
+            .position
+            .map(|a| project_anchor_ms(a, now_epoch_ms()))
+            .unwrap_or(0)
+    }
+
+    /// Captures a `NewSessionSnapshot` representing the active session for SQLite persistence.
+    pub fn capture_session_snapshot(
+        &self,
+        label: String,
+        device_name: Option<String>,
+    ) -> Option<NewSessionSnapshot> {
+        let track = self.playback.item.clone()?;
+        let mut queue_items = Vec::new();
+        for tr in self.queue.external_queue() {
+            queue_items.push(PersistedQueueItem {
+                layer: QueueLayer::ExternalQueue,
+                uri: tr.uri.clone(),
+            });
+        }
+        for tr in self.queue.manual_queue() {
+            queue_items.push(PersistedQueueItem {
+                layer: QueueLayer::Manual,
+                uri: tr.uri.clone(),
+            });
+        }
+        for tr in self.queue.context_queue() {
+            queue_items.push(PersistedQueueItem {
+                layer: QueueLayer::Context,
+                uri: tr.uri.clone(),
+            });
+        }
+        Some(NewSessionSnapshot {
+            label,
+            device_name,
+            context_uri: self.playback.context_uri.clone(),
+            track,
+            position_ms: self.projected_position_ms(),
+            queue: queue_items,
+            shuffle: self.playback.shuffle,
+            repeat: self.playback.repeat,
+            loop_manual_only: self.queue.loop_manual_only(),
+            saved_at_ms: now_epoch_ms(),
+        })
+    }
+
+    /// Captures durable per-context resume state (shuffle, repeat, last track, position,
+    /// and upcoming queue) whenever playback is attached to a non-synthetic `ContextUri`.
+    pub fn capture_context_resume_state(&self) -> Option<(ContextUri, ContextResumeWrite)> {
+        let ctx = self.playback.context_uri.clone()?;
+        if is_synthetic_webapi_context(Some(&ctx)) {
+            return None;
+        }
+        let mut queue_items = Vec::new();
+        for tr in self.queue.manual_queue() {
+            queue_items.push(PersistedQueueItem {
+                layer: QueueLayer::Manual,
+                uri: tr.uri.clone(),
+            });
+        }
+        for tr in self.queue.context_queue() {
+            queue_items.push(PersistedQueueItem {
+                layer: QueueLayer::Context,
+                uri: tr.uri.clone(),
+            });
+        }
+        Some((
+            ctx,
+            ContextResumeWrite {
+                shuffle: self.playback.shuffle,
+                repeat: self.playback.repeat,
+                last_track_uri: self.playback.item.as_ref().map(|t| t.uri.clone()),
+                last_position_ms: self.projected_position_ms(),
+                queue: queue_items,
+                loop_manual_only: self.queue.loop_manual_only(),
+            },
+        ))
+    }
+
+    /// Processes an asynchronous event pushed by `PlaybackBackend`.
+    pub async fn on_backend_event(&mut self, event: BackendEvent) {
+        match event {
+            BackendEvent::Ready {
+                device_id,
+                expires_in_days,
+            } => {
+                if self.playback.is_local_active && device_id.is_some() {
+                    self.playback.active_device_id = device_id;
+                }
+                if let Some(days) = expires_in_days
+                    && days <= SOLOIST_EXPIRY_WARNING_DAYS
+                    && !self.expiry_warning_emitted
+                {
+                    self.expiry_warning_emitted = true;
+                    self.emit_always(Event::Notice {
+                        level: NoticeLevel::Warning,
+                        code: NoticeCode::SoloistExpiringSoon,
+                        message: format!("Soloist build expires in {days} days"),
+                        retry_after_secs: None,
+                    });
+                }
+            }
+            BackendEvent::AuthState {
+                logged_in,
+                is_active,
+            } => {
+                if !logged_in {
+                    self.emit_always(Event::Notice {
+                        level: NoticeLevel::Warning,
+                        code: NoticeCode::AuthRequired,
+                        message: "Soloist backend is not paired or logged in".to_owned(),
+                        retry_after_secs: None,
+                    });
+                }
+                if is_active {
+                    self.apply_local_active_confirmed();
+                }
+            }
+            BackendEvent::DeviceChanged { is_active } => {
+                if is_active {
+                    self.apply_local_active_confirmed();
+                } else {
+                    self.apply_local_deactivated();
+                }
+            }
+            BackendEvent::PlaybackState(snap) => {
+                self.playback.status = snap.status;
+                self.playback.is_local_active = snap.is_active;
+                self.playback.context_uri = snap.context_uri;
+                self.playback.item = snap.item;
+                self.playback.position = snap.position;
+                self.playback.volume_pct = snap.volume_pct;
+                self.playback.shuffle = snap.shuffle;
+                self.playback.repeat = snap.repeat;
+
+                if snap.is_active {
+                    self.playback.active_device_id = self.backend.device_id();
+                    if self.sync_state != SyncState::TransferringOut {
+                        self.set_sync_state(SyncState::LocalActive);
+                    }
+                } else {
+                    if self.playback.active_device_id == self.backend.device_id() {
+                        self.playback.active_device_id = None;
+                    }
+                    if self.sync_state != SyncState::ClaimingLocal {
+                        let next = if self.playback.item.is_some()
+                            || self.playback.status != PlaybackStatus::Idle
+                        {
+                            SyncState::RemoteActive
+                        } else {
+                            SyncState::Detached
+                        };
+                        self.set_sync_state(next);
+                    }
+                }
+                self.emit_playback_changed();
+            }
+            BackendEvent::PlaybackStatusChanged(status) => {
+                // Never promote ClaimingLocal -> LocalActive on status alone; wait for is_active.
+                self.playback.status = status;
+                self.emit_playback_changed();
+            }
+            BackendEvent::TrackChanged(item) => {
+                self.playback.item = item.clone();
+                self.emit_playback_changed();
+
+                if self.sync_state == SyncState::LocalActive
+                    && !self.suppressing_broadcasts
+                    && let Some(track) = &item
+                {
+                    if self.queue.is_dirty() {
+                        let _ = self.flush_dirty_queue_at_boundary(track).await;
+                    } else if self.queue.reconcile_backend_track(track) {
+                        self.emit_queue_changed();
+                    }
+                }
+            }
+            BackendEvent::ContextChanged(context_uri) => {
+                self.playback.context_uri = context_uri;
+                self.emit_playback_changed();
+            }
+            BackendEvent::PositionSync(anchor) => {
+                self.playback.position = Some(anchor);
+                if !self.suppressing_broadcasts {
+                    self.emit_always(Event::PositionCorrected(anchor));
+                }
+            }
+            BackendEvent::OptionsChanged { shuffle, repeat } => {
+                self.playback.shuffle = shuffle;
+                self.playback.repeat = repeat;
+                self.emit_playback_changed();
+            }
+            BackendEvent::VolumeChanged(vol) => {
+                self.playback.volume_pct = vol;
+                self.emit_playback_changed();
+            }
+            BackendEvent::QueueChanged(snap) => {
+                if self.sync_state == SyncState::RemoteActive && !self.queue.is_dirty() {
+                    let (ext, ctx) = split_backend_queue(snap.upcoming);
+                    self.queue.sync_from_remote(
+                        self.playback.context_uri.clone(),
+                        self.playback.item.clone(),
+                        ext,
+                        ctx,
+                    );
+                    self.emit_queue_changed();
+                }
+            }
+            BackendEvent::CommandFailed { command, message } => {
+                if self.sync_state == SyncState::ClaimingLocal {
+                    self.set_sync_state(SyncState::RemoteActive);
+                }
+                self.emit_always(Event::Notice {
+                    level: NoticeLevel::Warning,
+                    code: NoticeCode::TransferRejected,
+                    message: format!("backend command `{command}` failed: {message}"),
+                    retry_after_secs: None,
+                });
+            }
+            BackendEvent::Expired => {
+                self.playback.is_local_active = false;
+                self.set_sync_state(SyncState::Detached);
+                self.emit_always(Event::Notice {
+                    level: NoticeLevel::Error,
+                    code: NoticeCode::SoloistExpired,
+                    message: "Soloist build has expired and must be updated".to_owned(),
+                    retry_after_secs: None,
+                });
+            }
+            BackendEvent::Disconnected { reason } => {
+                self.playback.is_local_active = false;
+                self.set_sync_state(SyncState::Detached);
+                self.emit_always(Event::Notice {
+                    level: NoticeLevel::Warning,
+                    code: NoticeCode::TransferRejected,
+                    message: format!("local playback backend disconnected: {reason}"),
+                    retry_after_secs: None,
+                });
+            }
+        }
+    }
+
+    /// Claims active Spotify Connect playback onto the local backend.
+    ///
+    /// - Standard contexts use local WS `activate` (`0` HTTP calls).
+    /// - Synthetic `spotify:webapi:...` contexts bypass both WS `activate` and
+    ///   `PUT /me/player`, calling `PUT /me/player/play` directly with owned queue tracks
+    ///   or Soloist's mirrored `get_queue(0)` context window.
+    pub async fn claim_local(&mut self) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            return Ok(());
+        }
+        self.ensure_transfer_allowed()?;
+
+        let prev_state = self.sync_state;
+        self.set_sync_state(SyncState::ClaimingLocal);
+        self.last_transfer_at = Some(Instant::now());
+
+        let result = if is_synthetic_webapi_context(self.playback.context_uri.as_ref()) {
+            self.claim_synthetic_webapi_context().await
+        } else {
+            self.backend.activate().await.map_err(SyncError::from)
+        };
+
+        if let Err(err) = result {
+            self.set_sync_state(prev_state);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Transfers active playback to an external Connect `device_id`.
+    ///
+    /// When `handoff_queue` is true and local queue edits exist, materializes up to
+    /// `DIRECT_URI_PLAY_LIMIT` tracks in a single `PUT /me/player/play` call, falling back
+    /// to a single reusable private scratch playlist only for oversized queues.
+    pub async fn transfer_to(
+        &mut self,
+        target_device_id: &DeviceId,
+        handoff_queue: bool,
+    ) -> Result<Option<PlaylistId>, SyncError> {
+        if self.backend.device_id().as_ref() == Some(target_device_id) {
+            self.claim_local().await?;
+            return Ok(self.scratch_playlist_id.clone());
+        }
+        self.ensure_transfer_allowed()?;
+
+        let prev_state = self.sync_state;
+        let was_playing = self.playback.status == PlaybackStatus::Playing;
+        let position_ms = self.projected_position_ms();
+
+        self.set_sync_state(SyncState::TransferringOut);
+        self.last_transfer_at = Some(Instant::now());
+
+        let has_custom_queue = handoff_queue
+            && (self.queue.is_dirty()
+                || !self.queue.manual_queue().is_empty()
+                || self.queue.loop_manual_only());
+
+        let outcome: Result<(), SyncError> = async {
+            if !has_custom_queue {
+                self.net
+                    .transfer_playback(target_device_id, was_playing)
+                    .await?;
+                return Ok(());
+            }
+
+            let tracks = self.queue.materialized_tracks(usize::MAX, true);
+            if tracks.is_empty() {
+                self.net
+                    .transfer_playback(target_device_id, was_playing)
+                    .await?;
+                return Ok(());
+            }
+
+            let uris: Vec<TrackUri> = tracks.iter().map(|t| t.uri.clone()).collect();
+            if uris.len() <= DIRECT_URI_PLAY_LIMIT {
+                self.net
+                    .play_uris(Some(target_device_id), &uris, 0, position_ms)
+                    .await?;
+            } else {
+                let scratch_id = self.ensure_scratch_playlist().await?;
+                let plan = plan_naive_replace(&uris);
+                self.net
+                    .apply_playlist_write_plan(&scratch_id, None, &plan)
+                    .await?;
+
+                let anchor_offset = self
+                    .playback
+                    .item
+                    .as_ref()
+                    .and_then(|cur| {
+                        tracks
+                            .iter()
+                            .position(|t| tracks_match_relink(t, cur) || tracks_match_isrc(t, cur))
+                    })
+                    .unwrap_or(0);
+                let ctx_uri = ContextUri::from(format!("spotify:playlist:{}", scratch_id.as_str()));
+                self.net
+                    .play_context(
+                        Some(target_device_id),
+                        &ctx_uri,
+                        Some(anchor_offset),
+                        position_ms,
+                    )
+                    .await?;
+            }
+
+            if !was_playing {
+                self.net.pause(Some(target_device_id)).await?;
+            }
+            self.queue.mark_clean();
+            Ok(())
+        }
+        .await;
+
+        match outcome {
+            Ok(()) => {
+                self.playback.is_local_active = false;
+                self.playback.active_device_id = Some(target_device_id.clone());
+                self.set_sync_state(SyncState::RemoteActive);
+                self.emit_playback_changed();
+                Ok(self.scratch_playlist_id.clone())
+            }
+            Err(err) => {
+                self.set_sync_state(prev_state);
+                Err(err)
+            }
+        }
+    }
+
+    /// Performs a bounded Web API reconciliation against `GET /me/player` and updates local state.
+    pub async fn reconcile_now(&mut self) -> Result<(), SyncError> {
+        let prev_state = self.sync_state;
+        self.set_sync_state(SyncState::Reconciling);
+
+        let remote = match self.net.get_playback_state(PriorityLane::Reconcile).await {
+            Ok(state) => state,
+            Err(err) => {
+                self.set_sync_state(prev_state);
+                return Err(err.into());
+            }
+        };
+
+        match remote {
+            None => {
+                self.playback.status = PlaybackStatus::Idle;
+                self.playback.is_local_active = false;
+                self.playback.active_device_id = None;
+                self.set_sync_state(SyncState::Detached);
+            }
+            Some(r) => {
+                let local_id = self.backend.device_id();
+                let is_local = r
+                    .device
+                    .as_ref()
+                    .is_some_and(|d| local_id.as_ref() == Some(&d.id));
+                self.playback.status = if r.is_playing {
+                    PlaybackStatus::Playing
+                } else {
+                    PlaybackStatus::Paused
+                };
+                self.playback.is_local_active = is_local;
+                self.playback.active_device_id = r.device.as_ref().map(|d| d.id.clone());
+                self.playback.context_uri = r.context_uri;
+                self.playback.item = r.item;
+                self.playback.position = Some(PositionAnchor {
+                    position_ms: r.progress_ms,
+                    timestamp_ms: if r.timestamp_ms > 0 {
+                        r.timestamp_ms
+                    } else {
+                        now_epoch_ms()
+                    },
+                    speed: if r.is_playing { 1.0 } else { 0.0 },
+                });
+                self.playback.shuffle = r.shuffle;
+                self.playback.repeat = r.repeat;
+                if let Some(vol) = r.device.and_then(|d| d.volume_pct) {
+                    self.playback.volume_pct = vol;
+                }
+                self.set_sync_state(if is_local {
+                    SyncState::LocalActive
+                } else {
+                    SyncState::RemoteActive
+                });
+            }
+        }
+
+        self.emit_playback_changed();
+        Ok(())
+    }
+
+    /// Starts playback of explicit `tracks` at `offset` and `position_ms`, syncing `QueueBuilder`.
+    pub async fn play_tracks(
+        &mut self,
+        tracks: Vec<TrackSummary>,
+        offset: usize,
+        position_ms: u64,
+    ) -> Result<(), SyncError> {
+        if tracks.is_empty() {
+            return Err(SyncError::InvalidArgument(
+                "play_tracks requires at least one track".to_owned(),
+            ));
+        }
+        let clamped_offset = offset.min(tracks.len() - 1);
+        let uris: Vec<TrackUri> = tracks.iter().map(|t| t.uri.clone()).collect();
+        let target_dev = self.preferred_playback_device_id();
+
+        let send_len = uris.len().min(DIRECT_URI_PLAY_LIMIT);
+        let send_offset = clamped_offset.min(send_len.saturating_sub(1));
+        self.net
+            .play_uris(
+                target_dev.as_ref(),
+                &uris[..send_len],
+                send_offset,
+                position_ms,
+            )
+            .await?;
+
+        let current = tracks[clamped_offset].clone();
+        let upcoming = tracks[clamped_offset + 1..].to_vec();
+        self.queue
+            .load_context(None, Some(current.clone()), upcoming);
+        self.playback.item = Some(current);
+        self.playback.context_uri = None;
+        self.playback.status = PlaybackStatus::Playing;
+        self.emit_playback_changed();
+        self.emit_queue_changed();
+        Ok(())
+    }
+
+    /// Starts context playback (playlist/album/artist) and optionally applies saved
+    /// per-context shuffle/repeat preferences.
+    pub async fn play_context(
+        &mut self,
+        context_uri: ContextUri,
+        offset: Option<usize>,
+        position_ms: u64,
+        saved_prefs: Option<ContextPlaybackPrefs>,
+        context_tracks: Option<Vec<TrackSummary>>,
+    ) -> Result<(), SyncError> {
+        let target_dev = self.preferred_playback_device_id();
+        self.net
+            .play_context(target_dev.as_ref(), &context_uri, offset, position_ms)
+            .await?;
+
+        if let Some(prefs) = saved_prefs {
+            let _ = self.set_shuffle(prefs.shuffle).await;
+            let _ = self.set_repeat(prefs.repeat).await;
+        }
+
+        if let Some(tracks) = context_tracks
+            && !tracks.is_empty()
+        {
+            let idx = offset.unwrap_or(0).min(tracks.len() - 1);
+            let current = tracks[idx].clone();
+            let upcoming = tracks[idx + 1..].to_vec();
+            self.queue
+                .load_context(Some(context_uri.clone()), Some(current.clone()), upcoming);
+            self.playback.item = Some(current);
+            self.emit_queue_changed();
+        }
+        self.playback.context_uri = Some(context_uri);
+        self.playback.status = PlaybackStatus::Playing;
+        self.emit_playback_changed();
+        Ok(())
+    }
+
+    /// Pauses active playback (local WS when `LocalActive`, Web API when remote).
+    pub async fn pause(&mut self) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            self.backend.pause().await?;
+        } else {
+            self.net
+                .pause(self.playback.active_device_id.as_ref())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Resumes active playback (local WS when `LocalActive`, Web API when remote).
+    pub async fn resume(&mut self) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            self.backend.resume().await?;
+        } else {
+            self.net
+                .resume(self.playback.active_device_id.as_ref())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Toggles between playing and paused.
+    pub async fn toggle_play(&mut self) -> Result<(), SyncError> {
+        if self.playback.status == PlaybackStatus::Playing {
+            self.pause().await
+        } else {
+            self.resume().await
+        }
+    }
+
+    /// Skips to the next track, flushing pending local queue edits immediately if dirty.
+    pub async fn next(&mut self) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            if self.queue.is_dirty() && self.queue.advance_next().is_some() {
+                self.flush_local_queue(0).await?;
+                self.emit_queue_changed();
+                return Ok(());
+            }
+            self.backend.skip_next().await?;
+        } else {
+            self.net
+                .next_track(self.playback.active_device_id.as_ref())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Steps to the previous track.
+    pub async fn prev(&mut self) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            if self.queue.is_dirty() && self.queue.step_prev().is_some() {
+                self.flush_local_queue(0).await?;
+                self.emit_queue_changed();
+                return Ok(());
+            }
+            self.backend.skip_prev().await?;
+        } else {
+            self.net
+                .prev_track(self.playback.active_device_id.as_ref())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Seeks to `position_ms`.
+    pub async fn seek(&mut self, position_ms: u64) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            self.backend.seek(position_ms).await?;
+        } else {
+            self.net
+                .seek(self.playback.active_device_id.as_ref(), position_ms)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Sets volume percentage (`0..=100`).
+    pub async fn set_volume(&mut self, pct: u8) -> Result<(), SyncError> {
+        let clamped = pct.min(100);
+        if self.sync_state == SyncState::LocalActive {
+            self.backend.set_volume(clamped).await?;
+        } else {
+            self.net
+                .set_volume(self.playback.active_device_id.as_ref(), clamped)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Toggles shuffle mode.
+    pub async fn set_shuffle(&mut self, enabled: bool) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            self.backend.set_shuffle(enabled).await?;
+        } else {
+            self.net
+                .set_shuffle(self.playback.active_device_id.as_ref(), enabled)
+                .await?;
+        }
+        self.playback.shuffle = enabled;
+        self.emit_playback_changed();
+        Ok(())
+    }
+
+    /// Sets repeat mode (`Off`, `Context`, `Track`).
+    pub async fn set_repeat(&mut self, mode: RepeatMode) -> Result<(), SyncError> {
+        if self.sync_state == SyncState::LocalActive {
+            self.backend.set_repeat(mode).await?;
+        } else {
+            self.net
+                .set_repeat(self.playback.active_device_id.as_ref(), mode)
+                .await?;
+        }
+        self.playback.repeat = mode;
+        self.emit_playback_changed();
+        Ok(())
+    }
+
+    /// Drains immutable external Spotify `source: "queue"` entries on the active local
+    /// backend while muting volume and deterministically suppressing transient IPC broadcasts
+    /// until the original track, position, and volume are restored.
+    ///
+    /// Returns the number of external queue entries drained.
+    pub async fn clear_external_queue(&mut self) -> Result<usize, SyncError> {
+        if self.sync_state != SyncState::LocalActive {
+            return Err(SyncError::NotLocalActive);
+        }
+        let local_id = self
+            .backend
+            .device_id()
+            .ok_or(SyncError::LocalDeviceUnavailable)?;
+
+        let live_queue = self.backend.fetch_queue(0).await?;
+        let ext_count = live_queue
+            .upcoming
+            .iter()
+            .filter(|e| e.source == BackendQueueSource::ExternalQueue)
+            .count();
+
+        if ext_count == 0 {
+            self.queue.clear_external();
+            self.emit_queue_changed();
+            return Ok(0);
+        }
+
+        let saved_volume = self.playback.volume_pct;
+        let was_playing = self.playback.status == PlaybackStatus::Playing;
+        let saved_pos_ms = self.projected_position_ms();
+        let saved_item = self.playback.item.clone();
+        let mut restore_uris = self.queue.materialized_uris(DIRECT_URI_PLAY_LIMIT, false);
+        if restore_uris.is_empty()
+            && let Some(cur) = &saved_item
+        {
+            restore_uris.push(cur.uri.clone());
+        }
+
+        // Subscribe before sending commands so no track_changed event can slip past.
+        let mut rx = self.backend.subscribe();
+        self.suppressing_broadcasts = true;
+
+        let drain_result: Result<(), SyncError> = async {
+            self.backend.set_volume(0).await?;
+
+            for _ in 0..ext_count {
+                self.backend.skip_next().await?;
+                self.wait_for_any_track_change(&mut rx).await?;
+            }
+
+            if let Some(target_uri) = restore_uris.first().cloned() {
+                self.net
+                    .play_uris(Some(&local_id), &restore_uris, 0, saved_pos_ms)
+                    .await?;
+                self.wait_for_track_match(&mut rx, &target_uri).await?;
+            }
+
+            if !was_playing {
+                self.backend.pause().await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        // Deterministic cleanup: always restore volume and lift broadcast suppression.
+        let _ = self.backend.set_volume(saved_volume).await;
+        self.playback.volume_pct = saved_volume;
+        self.suppressing_broadcasts = false;
+
+        match drain_result {
+            Ok(()) => {
+                if let Some(item) = saved_item {
+                    self.playback.item = Some(item);
+                }
+                self.playback.status = if was_playing {
+                    PlaybackStatus::Playing
+                } else {
+                    PlaybackStatus::Paused
+                };
+                self.queue.clear_external();
+                self.queue.mark_clean();
+                self.emit_playback_changed();
+                self.emit_queue_changed();
+                Ok(ext_count)
+            }
+            Err(err) => {
+                self.emit_playback_changed();
+                self.emit_queue_changed();
+                Err(err)
+            }
+        }
+    }
+
+    async fn claim_synthetic_webapi_context(&mut self) -> Result<(), SyncError> {
+        let local_id = self
+            .backend
+            .device_id()
+            .ok_or(SyncError::LocalDeviceUnavailable)?;
+        let position_ms = self.projected_position_ms();
+
+        let uris = self.collect_uris_for_synthetic_claim().await?;
+        if uris.is_empty() {
+            return Err(SyncError::InvalidArgument(
+                "cannot claim synthetic webapi context without a current track".to_owned(),
+            ));
+        }
+
+        self.net
+            .play_uris(Some(&local_id), &uris, 0, position_ms)
+            .await?;
+        Ok(())
+    }
+
+    async fn collect_uris_for_synthetic_claim(&mut self) -> Result<Vec<TrackUri>, SyncError> {
+        // Reuse our local QueueBuilder tracks when they already track the active item.
+        if let Some(cur) = &self.playback.item {
+            let owned = self.queue.materialized_tracks(DIRECT_URI_PLAY_LIMIT, false);
+            if let Some(idx) = owned
+                .iter()
+                .position(|t| tracks_match_relink(t, cur) || tracks_match_isrc(t, cur))
+            {
+                return Ok(owned[idx..].iter().map(|t| t.uri.clone()).collect());
+            }
+        }
+
+        // Otherwise pull Soloist's mirrored Connect queue window (zero Web API read calls).
+        let mirrored = self.backend.fetch_queue(0).await?;
+        let (ext, ctx) = split_backend_queue(mirrored.upcoming);
+        let mut uris = Vec::with_capacity(1 + ctx.len());
+        if let Some(cur) = &self.playback.item {
+            uris.push(cur.uri.clone());
+        }
+        for tr in &ctx {
+            if uris.len() >= DIRECT_URI_PLAY_LIMIT {
+                break;
+            }
+            uris.push(tr.uri.clone());
+        }
+
+        self.queue.sync_from_remote(
+            self.playback.context_uri.clone(),
+            self.playback.item.clone(),
+            ext,
+            ctx,
+        );
+        Ok(uris)
+    }
+
+    async fn flush_dirty_queue_at_boundary(
+        &mut self,
+        backend_track: &TrackSummary,
+    ) -> Result<(), SyncError> {
+        // Advance local queue once if we moved past the previous current track.
+        let still_on_current = self
+            .queue
+            .current()
+            .is_some_and(|cur| tracks_match_relink(cur, backend_track));
+        if !still_on_current {
+            let _ = self.queue.advance_next();
+        }
+        self.flush_local_queue(0).await?;
+        self.emit_queue_changed();
+        Ok(())
+    }
+
+    async fn flush_local_queue(&mut self, position_ms: u64) -> Result<(), SyncError> {
+        let local_id = self
+            .backend
+            .device_id()
+            .ok_or(SyncError::LocalDeviceUnavailable)?;
+        let uris = self.queue.materialized_uris(DIRECT_URI_PLAY_LIMIT, false);
+        if uris.is_empty() {
+            self.queue.mark_clean();
+            return Ok(());
+        }
+        self.net
+            .play_uris(Some(&local_id), &uris, 0, position_ms)
+            .await?;
+        self.queue.mark_clean();
+        Ok(())
+    }
+
+    async fn ensure_scratch_playlist(&mut self) -> Result<PlaylistId, SyncError> {
+        if let Some(id) = &self.scratch_playlist_id {
+            return Ok(id.clone());
+        }
+        let created = self
+            .net
+            .create_playlist(
+                &self.cfg.scratch_playlist_name,
+                "Managed by Smoothie for oversized queue handoffs",
+                false,
+            )
+            .await?;
+        self.scratch_playlist_id = Some(created.id.clone());
+        Ok(created.id)
+    }
+
+    async fn wait_for_any_track_change(
+        &mut self,
+        rx: &mut tokio::sync::broadcast::Receiver<BackendEvent>,
+    ) -> Result<(), SyncError> {
+        let timeout = self.cfg.confirm_timeout;
+        let ev = tokio::time::timeout(timeout, async {
+            loop {
+                match rx.recv().await {
+                    Ok(e @ BackendEvent::TrackChanged(_)) => return Ok(e),
+                    Ok(BackendEvent::Expired) => {
+                        return Err(SyncError::Playback(crate::playback::PlaybackError::Expired));
+                    }
+                    Ok(BackendEvent::Disconnected { .. }) => {
+                        return Err(SyncError::Playback(
+                            crate::playback::PlaybackError::Disconnected,
+                        ));
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err(SyncError::Playback(
+                            crate::playback::PlaybackError::Disconnected,
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            SyncError::Playback(crate::playback::PlaybackError::Timeout(
+                "waiting for skip_next track change".to_owned(),
+            ))
+        })??;
+
+        if let BackendEvent::TrackChanged(item) = ev {
+            self.playback.item = item;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_track_match(
+        &mut self,
+        rx: &mut tokio::sync::broadcast::Receiver<BackendEvent>,
+        target_uri: &TrackUri,
+    ) -> Result<(), SyncError> {
+        let timeout = self.cfg.confirm_timeout;
+        let matched = tokio::time::timeout(timeout, async {
+            loop {
+                match rx.recv().await {
+                    Ok(BackendEvent::TrackChanged(Some(tr)))
+                        if track_matches_uri_or_relink(&tr, target_uri) =>
+                    {
+                        return Ok(tr);
+                    }
+                    Ok(BackendEvent::PlaybackState(snap)) => {
+                        if let Some(tr) = snap.item
+                            && track_matches_uri_or_relink(&tr, target_uri)
+                        {
+                            return Ok(tr);
+                        }
+                    }
+                    Ok(BackendEvent::Expired) => {
+                        return Err(SyncError::Playback(crate::playback::PlaybackError::Expired));
+                    }
+                    Ok(BackendEvent::Disconnected { .. }) => {
+                        return Err(SyncError::Playback(
+                            crate::playback::PlaybackError::Disconnected,
+                        ));
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err(SyncError::Playback(
+                            crate::playback::PlaybackError::Disconnected,
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            SyncError::Playback(crate::playback::PlaybackError::Timeout(
+                "waiting for restored track confirmation".to_owned(),
+            ))
+        })??;
+
+        self.playback.item = Some(matched);
+        Ok(())
+    }
+
+    fn ensure_transfer_allowed(&self) -> Result<(), SyncError> {
+        if matches!(
+            self.sync_state,
+            SyncState::ClaimingLocal | SyncState::TransferringOut
+        ) {
+            return Err(SyncError::TransferInFlight);
+        }
+        if let Some(last) = self.last_transfer_at
+            && last.elapsed() < self.cfg.transfer_cooldown
+        {
+            return Err(SyncError::TransferInFlight);
+        }
+        Ok(())
+    }
+
+    fn preferred_playback_device_id(&self) -> Option<DeviceId> {
+        if self.sync_state == SyncState::LocalActive {
+            self.backend.device_id()
+        } else {
+            self.playback
+                .active_device_id
+                .clone()
+                .or_else(|| self.backend.device_id())
+        }
+    }
+
+    fn apply_local_active_confirmed(&mut self) {
+        self.playback.is_local_active = true;
+        self.playback.active_device_id = self.backend.device_id();
+        self.set_sync_state(SyncState::LocalActive);
+        self.emit_playback_changed();
+    }
+
+    fn apply_local_deactivated(&mut self) {
+        self.playback.is_local_active = false;
+        if self.playback.active_device_id == self.backend.device_id() {
+            self.playback.active_device_id = None;
+        }
+        let next = if self.playback.item.is_some() || self.playback.status != PlaybackStatus::Idle {
+            SyncState::RemoteActive
+        } else {
+            SyncState::Detached
+        };
+        self.set_sync_state(next);
+        self.emit_playback_changed();
+    }
+
+    fn set_sync_state(&mut self, next: SyncState) {
+        if self.sync_state != next {
+            self.sync_state = next;
+            if !self.suppressing_broadcasts {
+                self.emit_always(Event::SyncStateChanged {
+                    state: next,
+                    active_device_id: self.playback.active_device_id.clone(),
+                    active_context_uri: self.playback.context_uri.clone(),
+                });
+            }
+        }
+    }
+
+    fn emit_playback_changed(&self) {
+        if !self.suppressing_broadcasts {
+            self.emit_always(Event::PlaybackChanged(Box::new(self.playback.clone())));
+        }
+    }
+
+    fn emit_queue_changed(&self) {
+        if !self.suppressing_broadcasts {
+            self.emit_always(Event::QueueChanged(self.queue.summary()));
+        }
+    }
+
+    fn emit_always(&self, event: Event) {
+        let _ = self.event_tx.send(event);
+    }
+}
+
+fn split_backend_queue(
+    upcoming: Vec<crate::playback::BackendQueueItem>,
+) -> (Vec<TrackSummary>, Vec<TrackSummary>) {
+    let mut external = Vec::new();
+    let mut context = Vec::new();
+    for entry in upcoming {
+        match entry.source {
+            BackendQueueSource::ExternalQueue => external.push(entry.track),
+            BackendQueueSource::Context => context.push(entry.track),
+            BackendQueueSource::Autoplay | BackendQueueSource::Unknown => {}
+        }
+    }
+    (external, context)
+}

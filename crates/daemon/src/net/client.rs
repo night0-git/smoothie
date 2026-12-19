@@ -1,0 +1,892 @@
+//! Concrete single-egress Spotify Web API HTTP/2 client implementing `NetClient`.
+
+use std::time::Duration;
+
+use protocol::{
+    AlbumId, AlbumRef, ContextUri, DeviceId, DeviceInfo, PlaylistId, RepeatMode, TrackSummary,
+    TrackUri,
+};
+use reqwest::{Client, Method, header};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::builder::{PlaylistWriteOp, WritePlan};
+use crate::net::NetError;
+use crate::net::api::{
+    NetClient, PLAYLIST_ITEMS_FIELDS, RemotePlayback, RemotePlaylistMeta, RemoteQueue,
+    parse_device_value, parse_playlist_item_entry, parse_playlist_meta_value,
+    parse_remote_playback, parse_remote_queue, parse_track_value, parse_track_with_album_fallback,
+};
+use crate::net::auth::AuthManager;
+use crate::net::scheduler::{
+    BACKGROUND_MAX_CONCURRENCY, InflightCoalescer, NetTelemetrySnapshot, PriorityLane, Scheduler,
+};
+use crate::store::{PlaylistWriteMeta, StoredPlaylistTrack};
+
+const DEFAULT_SPOTIFY_API_BASE: &str = "https://api.spotify.com/v1";
+const PLAYLIST_PAGE_LIMIT: usize = 50;
+const PLAYLIST_ITEMS_PAGE_LIMIT: usize = 100;
+const LIKED_TRACKS_PAGE_LIMIT: usize = 50;
+const ALBUM_TRACKS_PAGE_LIMIT: usize = 50;
+const LIBRARY_URIS_BATCH_LIMIT: usize = 40;
+const RECENTLY_PLAYED_MAX_LIMIT: usize = 50;
+const SEARCH_MAX_LIMIT: usize = 10;
+const BACKGROUND_429_MAX_RETRIES: usize = 3;
+
+/// Single HTTP/2 egress pool for all Spotify Web API traffic.
+#[derive(Clone)]
+pub struct SpotifyNetClient {
+    http: Client,
+    api_base: String,
+    auth: AuthManager,
+    scheduler: Scheduler,
+    coalescer: InflightCoalescer,
+}
+
+impl SpotifyNetClient {
+    /// Builds a production client backed by `auth` and a persistent HTTP/2 connection pool.
+    pub fn new(auth: AuthManager) -> Result<Self, NetError> {
+        Self::with_base_and_concurrency(auth, DEFAULT_SPOTIFY_API_BASE, BACKGROUND_MAX_CONCURRENCY)
+    }
+
+    /// Builds a client targeting a custom API base URL and background concurrency cap
+    /// (used in offline mock-server tests).
+    pub fn with_base_and_concurrency(
+        auth: AuthManager,
+        api_base: impl Into<String>,
+        background_concurrency: usize,
+    ) -> Result<Self, NetError> {
+        let http = Client::builder()
+            .http2_adaptive_window(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        Ok(Self {
+            http,
+            api_base: api_base.into().trim_end_matches('/').to_owned(),
+            auth,
+            scheduler: Scheduler::new(background_concurrency),
+            coalescer: InflightCoalescer::default(),
+        })
+    }
+
+    /// Returns a reference to the shared OAuth manager.
+    pub fn auth(&self) -> &AuthManager {
+        &self.auth
+    }
+
+    /// Starts an interactive PKCE login using the shared HTTP client.
+    pub async fn begin_pkce_login(
+        &self,
+        client_id: String,
+        redirect_uri: String,
+    ) -> Result<(String, tokio::task::JoinHandle<Result<(), NetError>>), NetError> {
+        self.auth
+            .begin_pkce_login(self.http.clone(), client_id, redirect_uri)
+            .await
+    }
+
+    /// Returns a point-in-time snapshot of HTTP egress telemetry counters.
+    pub fn telemetry_snapshot(&self) -> NetTelemetrySnapshot {
+        self.scheduler.telemetry_snapshot()
+    }
+
+    /// Executes an authenticated HTTP request through the priority scheduler.
+    async fn send_once(
+        &self,
+        lane: PriorityLane,
+        method: Method,
+        path_or_url: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, String), NetError> {
+        let _permit = self.scheduler.acquire(lane).await?;
+        let token = self.auth.valid_access_token(&self.http).await?;
+        let url = self.resolve_url(path_or_url);
+
+        let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
+        if let Some(payload) = body {
+            req = req.json(payload);
+        } else if matches!(method, Method::PUT | Method::POST | Method::PATCH) {
+            // Spotify's edge proxy rejects bodyless write calls with HTTP 411 without an explicit length.
+            req = req.header(header::CONTENT_LENGTH, "0");
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let text = resp.text().await?;
+        self.scheduler.record_response(status, text.len());
+
+        if status == 429 {
+            let secs = self
+                .scheduler
+                .note_rate_limited(retry_after.unwrap_or(2))
+                .await;
+            return Err(NetError::RateLimited {
+                retry_after_secs: secs,
+            });
+        }
+        if status == 401 {
+            return Err(NetError::NotAuthenticated);
+        }
+        if !(200..300).contains(&status) {
+            return Err(NetError::Api {
+                status,
+                message: truncate_error(&text),
+            });
+        }
+
+        Ok((status, text))
+    }
+
+    /// Executes a request, retrying automatically on HTTP 429 for `Background` work while surfacing
+    /// rate limits immediately on `Interactive` and `Reconcile` lanes.
+    async fn send_with_policy(
+        &self,
+        lane: PriorityLane,
+        method: Method,
+        path_or_url: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, String), NetError> {
+        let max_retries = match lane {
+            PriorityLane::Background => BACKGROUND_429_MAX_RETRIES,
+            PriorityLane::Interactive | PriorityLane::Reconcile => 0,
+        };
+        let mut attempt = 0usize;
+        loop {
+            match self
+                .send_once(lane, method.clone(), path_or_url, body)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(NetError::RateLimited { retry_after_secs }) if attempt < max_retries => {
+                    attempt += 1;
+                    // Next acquire() waits for the active Retry-After gate before dispatching.
+                    let _ = retry_after_secs;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Executes a coalesced `GET` returning parsed JSON (or `Value::Null` on HTTP 204).
+    async fn get_json_coalesced(
+        &self,
+        lane: PriorityLane,
+        path_or_url: &str,
+    ) -> Result<(u16, Value), NetError> {
+        let url = self.resolve_url(path_or_url);
+        let client = self.clone();
+        let req_url = url.clone();
+        let raw = self
+            .coalescer
+            .run_or_join(url, move || async move {
+                let (status, text) = client
+                    .send_with_policy(lane, Method::GET, &req_url, None)
+                    .await?;
+                if status == 204 || text.trim().is_empty() {
+                    Ok(String::new())
+                } else {
+                    Ok(text)
+                }
+            })
+            .await?;
+
+        if raw.is_empty() {
+            Ok((204, Value::Null))
+        } else {
+            Ok((200, serde_json::from_str(&raw)?))
+        }
+    }
+
+    fn resolve_url(&self, path_or_url: &str) -> String {
+        if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
+            path_or_url.to_owned()
+        } else {
+            format!("{}{}", self.api_base, path_or_url)
+        }
+    }
+
+    fn build_url_with_query(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<String, NetError> {
+        let mut url = Url::parse(&self.resolve_url(path))
+            .map_err(|e| NetError::InvalidConfig(format!("invalid API URL: {e}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in params {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(url.into())
+    }
+}
+
+impl NetClient for SpotifyNetClient {
+    async fn list_devices(&self) -> Result<Vec<DeviceInfo>, NetError> {
+        let (_, val) = self
+            .get_json_coalesced(PriorityLane::Interactive, "/me/player/devices")
+            .await?;
+        let devices = val
+            .get("devices")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_device_value).collect())
+            .unwrap_or_default();
+        Ok(devices)
+    }
+
+    async fn get_playback_state(
+        &self,
+        lane: PriorityLane,
+    ) -> Result<Option<RemotePlayback>, NetError> {
+        let url = self.build_url_with_query("/me/player", &[("market", "from_token")])?;
+        let (status, val) = self.get_json_coalesced(lane, &url).await?;
+        if status == 204 || val.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(parse_remote_playback(&val)))
+    }
+
+    async fn get_player_queue(&self, lane: PriorityLane) -> Result<RemoteQueue, NetError> {
+        let (_, val) = self.get_json_coalesced(lane, "/me/player/queue").await?;
+        Ok(parse_remote_queue(&val))
+    }
+
+    async fn transfer_playback(&self, device_id: &DeviceId, play: bool) -> Result<(), NetError> {
+        let body = json!({
+            "device_ids": [device_id.as_str()],
+            "play": play,
+        });
+        self.send_with_policy(
+            PriorityLane::Interactive,
+            Method::PUT,
+            "/me/player",
+            Some(&body),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn play_uris(
+        &self,
+        device_id: Option<&DeviceId>,
+        uris: &[TrackUri],
+        offset: usize,
+        position_ms: u64,
+    ) -> Result<(), NetError> {
+        let url = match device_id {
+            Some(id) => {
+                self.build_url_with_query("/me/player/play", &[("device_id", id.as_str())])?
+            }
+            None => self.resolve_url("/me/player/play"),
+        };
+        let uri_strs: Vec<&str> = uris.iter().map(TrackUri::as_str).collect();
+        // Always include `offset` alongside `position_ms` so Spotify honors the seek offset.
+        let body = json!({
+            "uris": uri_strs,
+            "offset": { "position": offset },
+            "position_ms": position_ms,
+        });
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    async fn play_context(
+        &self,
+        device_id: Option<&DeviceId>,
+        context_uri: &ContextUri,
+        offset: Option<usize>,
+        position_ms: u64,
+    ) -> Result<(), NetError> {
+        let url = match device_id {
+            Some(id) => {
+                self.build_url_with_query("/me/player/play", &[("device_id", id.as_str())])?
+            }
+            None => self.resolve_url("/me/player/play"),
+        };
+        let mut body = json!({
+            "context_uri": context_uri.as_str(),
+            "position_ms": position_ms,
+        });
+        if let Some(off) = offset {
+            body["offset"] = json!({ "position": off });
+        }
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    async fn pause(&self, device_id: Option<&DeviceId>) -> Result<(), NetError> {
+        let url = match device_id {
+            Some(id) => {
+                self.build_url_with_query("/me/player/pause", &[("device_id", id.as_str())])?
+            }
+            None => self.resolve_url("/me/player/pause"),
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn resume(&self, device_id: Option<&DeviceId>) -> Result<(), NetError> {
+        let url = match device_id {
+            Some(id) => {
+                self.build_url_with_query("/me/player/play", &[("device_id", id.as_str())])?
+            }
+            None => self.resolve_url("/me/player/play"),
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn next_track(&self, device_id: Option<&DeviceId>) -> Result<(), NetError> {
+        let url = match device_id {
+            Some(id) => {
+                self.build_url_with_query("/me/player/next", &[("device_id", id.as_str())])?
+            }
+            None => self.resolve_url("/me/player/next"),
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::POST, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn prev_track(&self, device_id: Option<&DeviceId>) -> Result<(), NetError> {
+        let url = match device_id {
+            Some(id) => {
+                self.build_url_with_query("/me/player/previous", &[("device_id", id.as_str())])?
+            }
+            None => self.resolve_url("/me/player/previous"),
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::POST, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn seek(&self, device_id: Option<&DeviceId>, position_ms: u64) -> Result<(), NetError> {
+        let pos = position_ms.to_string();
+        let url = match device_id {
+            Some(id) => self.build_url_with_query(
+                "/me/player/seek",
+                &[("position_ms", pos.as_str()), ("device_id", id.as_str())],
+            )?,
+            None => {
+                self.build_url_with_query("/me/player/seek", &[("position_ms", pos.as_str())])?
+            }
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_volume(&self, device_id: Option<&DeviceId>, pct: u8) -> Result<(), NetError> {
+        let vol = pct.min(100).to_string();
+        let url = match device_id {
+            Some(id) => self.build_url_with_query(
+                "/me/player/volume",
+                &[("volume_percent", vol.as_str()), ("device_id", id.as_str())],
+            )?,
+            None => {
+                self.build_url_with_query("/me/player/volume", &[("volume_percent", vol.as_str())])?
+            }
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_shuffle(
+        &self,
+        device_id: Option<&DeviceId>,
+        enabled: bool,
+    ) -> Result<(), NetError> {
+        let state = if enabled { "true" } else { "false" };
+        let url = match device_id {
+            Some(id) => self.build_url_with_query(
+                "/me/player/shuffle",
+                &[("state", state), ("device_id", id.as_str())],
+            )?,
+            None => self.build_url_with_query("/me/player/shuffle", &[("state", state)])?,
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_repeat(
+        &self,
+        device_id: Option<&DeviceId>,
+        mode: RepeatMode,
+    ) -> Result<(), NetError> {
+        let state = mode.as_str();
+        let url = match device_id {
+            Some(id) => self.build_url_with_query(
+                "/me/player/repeat",
+                &[("state", state), ("device_id", id.as_str())],
+            )?,
+            None => self.build_url_with_query("/me/player/repeat", &[("state", state)])?,
+        };
+        self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn get_recently_played(&self, limit: usize) -> Result<Vec<TrackSummary>, NetError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(RECENTLY_PLAYED_MAX_LIMIT).to_string();
+        let url =
+            self.build_url_with_query("/me/player/recently-played", &[("limit", capped.as_str())])?;
+        let (_, val) = self
+            .get_json_coalesced(PriorityLane::Reconcile, &url)
+            .await?;
+        let tracks = val
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|row| row.get("track").and_then(parse_track_value))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(tracks)
+    }
+
+    async fn get_track(
+        &self,
+        track_id: &str,
+        lane: PriorityLane,
+    ) -> Result<TrackSummary, NetError> {
+        let path = format!("/tracks/{track_id}");
+        let url = self.build_url_with_query(&path, &[("market", "from_token")])?;
+        let (_, val) = self.get_json_coalesced(lane, &url).await?;
+        parse_track_value(&val).ok_or_else(|| NetError::Api {
+            status: 200,
+            message: format!("track {track_id} response missing canonical track fields"),
+        })
+    }
+
+    async fn fetch_album_tracks(
+        &self,
+        album_id: &AlbumId,
+        lane: PriorityLane,
+    ) -> Result<Vec<TrackSummary>, NetError> {
+        let path = format!("/albums/{}", album_id.as_str());
+        let url = self.build_url_with_query(&path, &[("market", "from_token")])?;
+        let (_, val) = self.get_json_coalesced(lane, &url).await?;
+
+        let album_ref = AlbumRef {
+            id: Some(album_id.clone()),
+            name: val
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        let release_year = val
+            .get("release_date")
+            .and_then(Value::as_str)
+            .and_then(|d| d.get(..4))
+            .and_then(|y| y.parse::<u16>().ok());
+        let cover_url = val
+            .get("images")
+            .and_then(Value::as_array)
+            .and_then(|imgs| imgs.first())
+            .and_then(|img| img.get("url"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let mut out = Vec::new();
+        let first_items = val
+            .pointer("/tracks/items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let first_len = first_items.len();
+        for item in &first_items {
+            if let Some(tr) = parse_track_with_album_fallback(
+                item,
+                Some(&album_ref),
+                release_year,
+                cover_url.as_deref(),
+            ) {
+                out.push(tr);
+            }
+        }
+
+        let mut has_next = val
+            .pointer("/tracks/next")
+            .and_then(Value::as_str)
+            .is_some();
+        let mut offset = first_len;
+        let tracks_path = format!("/albums/{}/tracks", album_id.as_str());
+        while has_next {
+            let limit_s = ALBUM_TRACKS_PAGE_LIMIT.to_string();
+            let offset_s = offset.to_string();
+            let page_url = self.build_url_with_query(
+                &tracks_path,
+                &[
+                    ("limit", limit_s.as_str()),
+                    ("offset", offset_s.as_str()),
+                    ("market", "from_token"),
+                ],
+            )?;
+            let (_, page_val) = self.get_json_coalesced(lane, &page_url).await?;
+            let items = page_val
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let page_len = items.len();
+            for item in &items {
+                if let Some(tr) = parse_track_with_album_fallback(
+                    item,
+                    Some(&album_ref),
+                    release_year,
+                    cover_url.as_deref(),
+                ) {
+                    out.push(tr);
+                }
+            }
+            has_next = page_val.get("next").and_then(Value::as_str).is_some()
+                && page_len >= ALBUM_TRACKS_PAGE_LIMIT;
+            offset += page_len;
+        }
+
+        Ok(out)
+    }
+
+    async fn list_user_playlists(
+        &self,
+        lane: PriorityLane,
+    ) -> Result<Vec<RemotePlaylistMeta>, NetError> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let limit_s = PLAYLIST_PAGE_LIMIT.to_string();
+            let offset_s = offset.to_string();
+            let url = self.build_url_with_query(
+                "/me/playlists",
+                &[("limit", limit_s.as_str()), ("offset", offset_s.as_str())],
+            )?;
+            let (_, val) = self.get_json_coalesced(lane, &url).await?;
+            let items = val
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let page_len = items.len();
+            for item in &items {
+                if let Some(meta) = parse_playlist_meta_value(item) {
+                    out.push(meta);
+                }
+            }
+            let has_next = val.get("next").and_then(Value::as_str).is_some();
+            if !has_next || page_len < PLAYLIST_PAGE_LIMIT {
+                break;
+            }
+            offset += page_len;
+        }
+        Ok(out)
+    }
+
+    async fn fetch_playlist_items(
+        &self,
+        playlist_id: &PlaylistId,
+        lane: PriorityLane,
+    ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let path = format!("/playlists/{}/items", playlist_id.as_str());
+        loop {
+            let limit_s = PLAYLIST_ITEMS_PAGE_LIMIT.to_string();
+            let offset_s = offset.to_string();
+            let url = self.build_url_with_query(
+                &path,
+                &[
+                    ("limit", limit_s.as_str()),
+                    ("offset", offset_s.as_str()),
+                    ("market", "from_token"),
+                    ("fields", PLAYLIST_ITEMS_FIELDS),
+                ],
+            )?;
+            let (_, val) = self.get_json_coalesced(lane, &url).await?;
+            let items = val
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let page_len = items.len();
+            for entry in &items {
+                if let Some(track) = parse_playlist_item_entry(entry) {
+                    out.push(track);
+                }
+            }
+            let has_next = val.get("next").and_then(Value::as_str).is_some();
+            if !has_next || page_len < PLAYLIST_ITEMS_PAGE_LIMIT {
+                break;
+            }
+            offset += page_len;
+        }
+        Ok(out)
+    }
+
+    async fn fetch_liked_tracks(
+        &self,
+        lane: PriorityLane,
+    ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let limit_s = LIKED_TRACKS_PAGE_LIMIT.to_string();
+            let offset_s = offset.to_string();
+            let url = self.build_url_with_query(
+                "/me/tracks",
+                &[
+                    ("limit", limit_s.as_str()),
+                    ("offset", offset_s.as_str()),
+                    ("market", "from_token"),
+                ],
+            )?;
+            let (_, val) = self.get_json_coalesced(lane, &url).await?;
+            let items = val
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let page_len = items.len();
+            for entry in &items {
+                if let Some(track) = parse_playlist_item_entry(entry) {
+                    out.push(track);
+                }
+            }
+            let has_next = val.get("next").and_then(Value::as_str).is_some();
+            if !has_next || page_len < LIKED_TRACKS_PAGE_LIMIT {
+                break;
+            }
+            offset += page_len;
+        }
+        Ok(out)
+    }
+
+    async fn create_playlist(
+        &self,
+        name: &str,
+        description: &str,
+        public: bool,
+    ) -> Result<PlaylistWriteMeta, NetError> {
+        let body = json!({
+            "name": name,
+            "description": description,
+            "public": public,
+        });
+        let (_, text) = self
+            .send_with_policy(
+                PriorityLane::Interactive,
+                Method::POST,
+                "/me/playlists",
+                Some(&body),
+            )
+            .await?;
+        let val: Value = serde_json::from_str(&text)?;
+        parse_playlist_meta_value(&val)
+            .map(|r| r.meta)
+            .ok_or_else(|| NetError::Api {
+                status: 200,
+                message: "create_playlist response missing playlist id".to_owned(),
+            })
+    }
+
+    async fn apply_playlist_write_plan(
+        &self,
+        playlist_id: &PlaylistId,
+        initial_snapshot_id: Option<&str>,
+        plan: &WritePlan,
+    ) -> Result<String, NetError> {
+        let mut current_snapshot = initial_snapshot_id.map(str::to_owned);
+        if plan.ops.is_empty() {
+            return Ok(current_snapshot.unwrap_or_default());
+        }
+
+        let path = format!("/playlists/{}/items", playlist_id.as_str());
+        for op in &plan.ops {
+            let (method, body) = match op {
+                PlaylistWriteOp::Remove { uris } => {
+                    let items: Vec<Value> =
+                        uris.iter().map(|u| json!({ "uri": u.as_str() })).collect();
+                    let mut payload = json!({ "items": items });
+                    if let Some(snap) = &current_snapshot {
+                        payload["snapshot_id"] = json!(snap);
+                    }
+                    (Method::DELETE, payload)
+                }
+                PlaylistWriteOp::Reorder {
+                    range_start,
+                    insert_before,
+                    range_length,
+                } => {
+                    let mut payload = json!({
+                        "range_start": range_start,
+                        "insert_before": insert_before,
+                        "range_length": range_length,
+                    });
+                    if let Some(snap) = &current_snapshot {
+                        payload["snapshot_id"] = json!(snap);
+                    }
+                    (Method::PUT, payload)
+                }
+                PlaylistWriteOp::Add { uris, position } => {
+                    let uri_strs: Vec<&str> = uris.iter().map(TrackUri::as_str).collect();
+                    (
+                        Method::POST,
+                        json!({
+                            "uris": uri_strs,
+                            "position": position,
+                        }),
+                    )
+                }
+                PlaylistWriteOp::Replace { uris } => {
+                    let uri_strs: Vec<&str> = uris.iter().map(TrackUri::as_str).collect();
+                    (Method::PUT, json!({ "uris": uri_strs }))
+                }
+            };
+
+            let (_, text) = self
+                .send_with_policy(PriorityLane::Interactive, method, &path, Some(&body))
+                .await?;
+            if !text.trim().is_empty() {
+                let val: Value = serde_json::from_str(&text)?;
+                if let Some(next_snap) = val.get("snapshot_id").and_then(Value::as_str)
+                    && !next_snap.is_empty()
+                {
+                    current_snapshot = Some(next_snap.to_owned());
+                }
+            }
+        }
+
+        Ok(current_snapshot.unwrap_or_default())
+    }
+
+    async fn update_playlist_details(
+        &self,
+        playlist_id: &PlaylistId,
+        name: Option<&str>,
+        description: Option<&str>,
+        public: Option<bool>,
+    ) -> Result<(), NetError> {
+        let mut body = serde_json::Map::new();
+        if let Some(n) = name {
+            body.insert("name".to_owned(), json!(n));
+        }
+        if let Some(d) = description {
+            body.insert("description".to_owned(), json!(d));
+        }
+        if let Some(p) = public {
+            body.insert("public".to_owned(), json!(p));
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        let path = format!("/playlists/{}", playlist_id.as_str());
+        let payload = Value::Object(body);
+        self.send_with_policy(
+            PriorityLane::Interactive,
+            Method::PUT,
+            &path,
+            Some(&payload),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn save_to_library(&self, uris: &[String]) -> Result<(), NetError> {
+        for chunk in uris.chunks(LIBRARY_URIS_BATCH_LIMIT) {
+            let joined = chunk.join(",");
+            let url = self.build_url_with_query("/me/library", &[("uris", joined.as_str())])?;
+            self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_from_library(&self, uris: &[String]) -> Result<(), NetError> {
+        for chunk in uris.chunks(LIBRARY_URIS_BATCH_LIMIT) {
+            let joined = chunk.join(",");
+            let url = self.build_url_with_query("/me/library", &[("uris", joined.as_str())])?;
+            self.send_with_policy(PriorityLane::Interactive, Method::DELETE, &url, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_library_contains(&self, uris: &[String]) -> Result<Vec<bool>, NetError> {
+        let mut out = Vec::with_capacity(uris.len());
+        for chunk in uris.chunks(LIBRARY_URIS_BATCH_LIMIT) {
+            let joined = chunk.join(",");
+            let url =
+                self.build_url_with_query("/me/library/contains", &[("uris", joined.as_str())])?;
+            let (_, val) = self
+                .get_json_coalesced(PriorityLane::Interactive, &url)
+                .await?;
+            let flags = val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_bool().unwrap_or(false))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| vec![false; chunk.len()]);
+            out.extend(flags);
+        }
+        Ok(out)
+    }
+
+    async fn search_tracks(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<TrackSummary>, NetError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(SEARCH_MAX_LIMIT).to_string();
+        let url = self.build_url_with_query(
+            "/search",
+            &[
+                ("q", trimmed),
+                ("type", "track"),
+                ("market", "from_token"),
+                ("limit", capped.as_str()),
+            ],
+        )?;
+        let (_, val) = self
+            .get_json_coalesced(PriorityLane::Interactive, &url)
+            .await?;
+        let tracks = val
+            .pointer("/tracks/items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_track_value).collect())
+            .unwrap_or_default();
+        Ok(tracks)
+    }
+}
+
+fn truncate_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 240 {
+        trimmed.to_owned()
+    } else {
+        format!("{}...", trimmed.chars().take(240).collect::<String>())
+    }
+}

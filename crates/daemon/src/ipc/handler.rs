@@ -1,0 +1,1128 @@
+//! Single-owner daemon state actor and typed `Command` router.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use protocol::{
+    AlbumRef, Command, ContextUri, DaemonSnapshot, Event, HealthTelemetry, IpcError,
+    LibrarySyncPhase, LibrarySyncState, NoticeCode, NoticeLevel, PlaylistId, PlaylistSummary,
+    QueueLayer, ResponseData, TrackSummary, TrackUri,
+};
+use tokio::sync::{broadcast, mpsc, watch};
+
+use crate::builder::{StageManager, plan_naive_replace, track_matches_uri_or_relink};
+use crate::ipc::sync_library::{LibrarySyncMsg, spawn_library_sync};
+use crate::ipc::{
+    DaemonConfig, NetRuntime, map_builder_err, map_net_err, map_store_err, map_sync_err,
+};
+use crate::net::{NetError, PriorityLane};
+use crate::playback::{BackendEvent, PlaybackBackend};
+use crate::store::{PersistedQueueState, Store, StoredPlaylistTrack};
+use crate::sync::{SyncEngine, is_synthetic_webapi_context, now_epoch_ms};
+
+const MAX_SESSION_SNAPSHOTS_KEPT: usize = 50;
+
+/// Internal asynchronous completions delivered back to `DaemonCore`.
+pub(crate) enum InternalMsg {
+    LibrarySync(LibrarySyncMsg),
+    OAuthCompleted(Result<(), NetError>),
+}
+
+/// Single-owner actor holding SQLite storage, playlist stages, sync engine, and event fan-out.
+pub(crate) struct DaemonCore<B, N> {
+    store: Store,
+    stages: StageManager,
+    sync: SyncEngine<B, N>,
+    sync_event_rx: mpsc::UnboundedReceiver<Event>,
+    net: N,
+    cfg: DaemonConfig,
+    library_sync: LibrarySyncState,
+    library_sync_running: bool,
+    sync_changed_playlists: Vec<PlaylistId>,
+    sync_pruned_any: bool,
+    seq: Arc<AtomicU64>,
+    broadcast_tx: broadcast::Sender<(u64, Event)>,
+    internal_tx: mpsc::UnboundedSender<InternalMsg>,
+    shutdown_tx: watch::Sender<bool>,
+    sync_task: Option<tokio::task::JoinHandle<()>>,
+    oauth_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl<B, N> DaemonCore<B, N>
+where
+    B: PlaybackBackend + 'static,
+    N: NetRuntime,
+{
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        store: Store,
+        backend: B,
+        net: N,
+        cfg: DaemonConfig,
+        seq: Arc<AtomicU64>,
+        broadcast_tx: broadcast::Sender<(u64, Event)>,
+        internal_tx: mpsc::UnboundedSender<InternalMsg>,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> Self {
+        let scratch_id = store.get_scratch_playlist_id().ok().flatten();
+        let last_completed_ms = store.get_last_library_sync_ms().ok().flatten();
+        let (sync_event_tx, sync_event_rx) = mpsc::unbounded_channel();
+        let sync = SyncEngine::new(
+            backend,
+            net.clone(),
+            cfg.sync.clone(),
+            scratch_id,
+            sync_event_tx,
+        );
+
+        Self {
+            store,
+            stages: StageManager::new(),
+            sync,
+            sync_event_rx,
+            net,
+            cfg,
+            library_sync: LibrarySyncState {
+                phase: LibrarySyncPhase::Idle,
+                synced_playlists: 0,
+                total_playlists: 0,
+                last_completed_ms,
+            },
+            library_sync_running: false,
+            sync_changed_playlists: Vec::new(),
+            sync_pruned_any: false,
+            seq,
+            broadcast_tx,
+            internal_tx,
+            shutdown_tx,
+            sync_task: None,
+            oauth_task: None,
+        }
+    }
+
+    /// Restores the last local queue checkpoint from SQLite without touching the network.
+    pub(crate) fn restore_cold_start_state(&mut self) {
+        let Ok(Some(checkpoint)) = self.store.load_queue_checkpoint() else {
+            return;
+        };
+        let current = checkpoint
+            .current
+            .as_ref()
+            .map(|u| self.hydrate_track_local(u));
+        let manual = checkpoint
+            .manual_queue
+            .iter()
+            .map(|u| self.hydrate_track_local(u))
+            .collect();
+        let context = checkpoint
+            .context_queue
+            .iter()
+            .map(|u| self.hydrate_track_local(u))
+            .collect();
+        self.sync.queue_mut().restore_checkpoint(
+            checkpoint.context_uri,
+            current,
+            manual,
+            context,
+            checkpoint.loop_manual_only,
+        );
+    }
+
+    /// Returns the current monotonic event sequence watermark.
+    pub(crate) fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    /// Drains any pending events queued by `SyncEngine` and broadcasts them in order.
+    pub(crate) fn drain_sync_events(&mut self) {
+        while let Ok(ev) = self.sync_event_rx.try_recv() {
+            self.emit_event(ev);
+        }
+    }
+
+    /// Assigns the next monotonic `seq` and broadcasts `event` to all connected IPC clients.
+    pub(crate) fn emit_event(&self, event: Event) -> u64 {
+        let next = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.broadcast_tx.send((next, event));
+        next
+    }
+
+    /// Builds a consistent `(seq, DaemonSnapshot)` after draining pending sync events.
+    pub(crate) async fn snapshot_with_seq(&mut self) -> (u64, DaemonSnapshot) {
+        self.drain_sync_events();
+        let seq = self.current_seq();
+        let snap = self.build_snapshot().await;
+        (seq, snap)
+    }
+
+    /// Forwards an incoming `BackendEvent` into `SyncEngine` and persists context state changes.
+    pub(crate) async fn on_backend_event(&mut self, event: BackendEvent) {
+        let prev_context = self.sync.playback_state().context_uri.clone();
+        if let BackendEvent::ContextChanged(next_ctx) = &event
+            && prev_context.is_some()
+            && &prev_context != next_ctx
+        {
+            self.save_active_context_resume();
+        }
+        self.sync.on_backend_event(event).await;
+        self.drain_sync_events();
+    }
+
+    /// Requests a fresh playback snapshot from the backend after event buffer lag.
+    pub(crate) async fn request_backend_state(&mut self) {
+        let _ = self.sync.backend().request_state().await;
+    }
+
+    /// Triggers background delta library synchronization when idle and authenticated.
+    pub(crate) async fn maybe_start_auto_sync(&mut self) {
+        if self.cfg.auto_sync_on_start && self.net.is_authenticated().await {
+            let _ = self.trigger_library_sync(false);
+        }
+    }
+
+    /// Executes one client `Command` and returns `(reply_seq, result, should_shutdown)`.
+    pub(crate) async fn handle_command(
+        &mut self,
+        cmd: Command,
+    ) -> (u64, Result<ResponseData, IpcError>, bool) {
+        let mut trigger_shutdown = false;
+        let result = match cmd {
+            // --- System & Auth ---
+            Command::GetSnapshot => {
+                self.drain_sync_events();
+                Ok(ResponseData::Snapshot(Box::new(
+                    self.build_snapshot().await,
+                )))
+            }
+            Command::GetHealthAndTelemetry => {
+                Ok(ResponseData::Health(self.health_telemetry().await))
+            }
+            Command::StartOAuthLogin => self.handle_start_oauth_login().await,
+            Command::ShutdownDaemon => {
+                self.persist_runtime_state();
+                trigger_shutdown = true;
+                Ok(ResponseData::Ack)
+            }
+
+            // --- Transport ---
+            Command::PlayTracks {
+                uris,
+                offset,
+                position_ms,
+            } => {
+                self.save_active_context_resume();
+                let tracks = self.hydrate_tracks(&uris).await;
+                self.sync
+                    .play_tracks(tracks, offset, position_ms)
+                    .await
+                    .map(|()| ResponseData::Ack)
+                    .map_err(map_sync_err)
+            }
+            Command::PlayContext {
+                context_uri,
+                offset,
+                position_ms,
+                resume_saved,
+                apply_saved_prefs,
+            } => {
+                self.handle_play_context(
+                    context_uri,
+                    offset,
+                    position_ms,
+                    resume_saved,
+                    apply_saved_prefs,
+                )
+                .await
+            }
+            Command::Pause => self
+                .sync
+                .pause()
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::Resume => self
+                .sync
+                .resume()
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::TogglePlay => self
+                .sync
+                .toggle_play()
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::Next => self
+                .sync
+                .next()
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::Prev => self
+                .sync
+                .prev()
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::Seek { position_ms } => self
+                .sync
+                .seek(position_ms)
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::SetVolume { pct } => self
+                .sync
+                .set_volume(pct)
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::SetShuffle { enabled } => {
+                let res = self
+                    .sync
+                    .set_shuffle(enabled)
+                    .await
+                    .map(|()| ResponseData::Ack)
+                    .map_err(map_sync_err);
+                if res.is_ok() {
+                    self.persist_active_context_options();
+                }
+                res
+            }
+            Command::SetRepeat { mode } => {
+                let res = self
+                    .sync
+                    .set_repeat(mode)
+                    .await
+                    .map(|()| ResponseData::Ack)
+                    .map_err(map_sync_err);
+                if res.is_ok() {
+                    self.persist_active_context_options();
+                }
+                res
+            }
+
+            // --- Sync & Devices ---
+            Command::ListDevices => self.handle_list_devices().await,
+            Command::ClaimLocal => self
+                .sync
+                .claim_local()
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::TransferTo {
+                device_id,
+                handoff_queue,
+            } => {
+                self.save_active_context_resume();
+                self.save_current_session_snapshot("Before transfer");
+                match self.sync.transfer_to(&device_id, handoff_queue).await {
+                    Ok(scratch_id) => {
+                        if let Some(id) = scratch_id {
+                            let _ = self.store.set_scratch_playlist_id(&id, now_epoch_ms());
+                        }
+                        Ok(ResponseData::Ack)
+                    }
+                    Err(err) => Err(map_sync_err(err)),
+                }
+            }
+            Command::ReconcileNow => self
+                .sync
+                .reconcile_now()
+                .await
+                .map(|()| ResponseData::Ack)
+                .map_err(map_sync_err),
+            Command::ListSessionSnapshots => self
+                .store
+                .list_session_snapshots(MAX_SESSION_SNAPSHOTS_KEPT)
+                .map(ResponseData::SessionSnapshots)
+                .map_err(map_store_err),
+            Command::ResumeSessionSnapshot { id } => self.handle_resume_session_snapshot(id).await,
+
+            // --- Queue ---
+            Command::GetQueueSlice { offset, limit } => Ok(ResponseData::QueueSlice(
+                self.sync.queue().slice(offset, limit),
+            )),
+            Command::QueueInsertNext { uris } => {
+                let tracks = self.hydrate_tracks(&uris).await;
+                let summary = self.sync.queue_mut().insert_next(tracks);
+                self.emit_event(Event::QueueChanged(summary.clone()));
+                Ok(ResponseData::QueueSummary(summary))
+            }
+            Command::QueueAppend { uris } => {
+                let tracks = self.hydrate_tracks(&uris).await;
+                let summary = self.sync.queue_mut().append(tracks);
+                self.emit_event(Event::QueueChanged(summary.clone()));
+                Ok(ResponseData::QueueSummary(summary))
+            }
+            Command::QueueRemove { indices } => {
+                match self.sync.queue_mut().remove_indices(&indices) {
+                    Ok(summary) => {
+                        self.emit_event(Event::QueueChanged(summary.clone()));
+                        Ok(ResponseData::QueueSummary(summary))
+                    }
+                    Err(err) => Err(map_builder_err(err)),
+                }
+            }
+            Command::QueueMove { from, to } => match self.sync.queue_mut().move_item(from, to) {
+                Ok(summary) => {
+                    self.emit_event(Event::QueueChanged(summary.clone()));
+                    Ok(ResponseData::QueueSummary(summary))
+                }
+                Err(err) => Err(map_builder_err(err)),
+            },
+            Command::QueueTransform { ops } => {
+                let summary = self.sync.queue_mut().transform(&ops);
+                self.emit_event(Event::QueueChanged(summary.clone()));
+                Ok(ResponseData::QueueSummary(summary))
+            }
+            Command::QueueSetLoopManual { enabled } => {
+                let summary = self.sync.queue_mut().set_loop_manual_only(enabled);
+                self.emit_event(Event::QueueChanged(summary.clone()));
+                Ok(ResponseData::QueueSummary(summary))
+            }
+            Command::QueueClearExternal => self
+                .sync
+                .clear_external_queue()
+                .await
+                .map(|_| ResponseData::QueueSummary(self.sync.queue().summary()))
+                .map_err(map_sync_err),
+            Command::QueueUndo => match self.sync.queue_mut().undo() {
+                Ok(summary) => {
+                    self.emit_event(Event::QueueChanged(summary.clone()));
+                    Ok(ResponseData::QueueSummary(summary))
+                }
+                Err(err) => Err(map_builder_err(err)),
+            },
+            Command::QueueRedo => match self.sync.queue_mut().redo() {
+                Ok(summary) => {
+                    self.emit_event(Event::QueueChanged(summary.clone()));
+                    Ok(ResponseData::QueueSummary(summary))
+                }
+                Err(err) => Err(map_builder_err(err)),
+            },
+            Command::QueueSaveAsPlaylist { name, public } => {
+                self.handle_queue_save_as_playlist(&name, public).await
+            }
+
+            // --- Library (Local SQLite) ---
+            Command::SearchLibrary { query, limit } => self
+                .store
+                .search_tracks(&query, limit.clamp(1, 500))
+                .map(ResponseData::Tracks)
+                .map_err(map_store_err),
+            Command::ListPlaylists => self
+                .store
+                .list_playlists()
+                .map(ResponseData::Playlists)
+                .map_err(map_store_err),
+            Command::GetPlaylistTracks { playlist_id } => self
+                .store
+                .get_playlist_tracks(&playlist_id)
+                .map(ResponseData::Tracks)
+                .map_err(map_store_err),
+            Command::TriggerLibrarySync { force_full } => self
+                .trigger_library_sync(force_full)
+                .map(|()| ResponseData::Ack),
+            Command::SetPlaylistLocked {
+                playlist_id,
+                locked,
+            } => self
+                .store
+                .set_playlist_locked(&playlist_id, locked)
+                .map_err(map_store_err)
+                .map(|()| {
+                    self.stages.sync_lock_state(&playlist_id, locked);
+                    self.emit_event(Event::PlaylistsUpdated {
+                        changed_ids: vec![playlist_id],
+                    });
+                    ResponseData::Ack
+                }),
+            Command::GetContextPrefs { context_uri } => self
+                .store
+                .get_context_prefs(&context_uri)
+                .map(ResponseData::ContextPrefs)
+                .map_err(map_store_err),
+            Command::SetContextPrefs { context_uri, prefs } => self
+                .store
+                .set_context_prefs(&context_uri, &prefs, now_epoch_ms())
+                .map(|()| ResponseData::Ack)
+                .map_err(map_store_err),
+
+            // --- Playlist Staging ---
+            Command::StageOpen { playlist_id } => self.handle_stage_open(playlist_id),
+            Command::StageGetTracks {
+                stage_id,
+                offset,
+                limit,
+            } => self
+                .stages
+                .get(stage_id)
+                .map(|s| ResponseData::Tracks(s.tracks_slice(offset, limit)))
+                .map_err(map_builder_err),
+            Command::StageTransform { stage_id, ops } => self
+                .stages
+                .get_mut(stage_id)
+                .map(|s| ResponseData::Stage(s.apply_ops(&ops)))
+                .map_err(map_builder_err),
+            Command::StageSetOp {
+                stage_id,
+                op,
+                other_playlist_id,
+            } => match self.store.get_playlist_tracks(&other_playlist_id) {
+                Ok(other_tracks) => self
+                    .stages
+                    .get_mut(stage_id)
+                    .map(|s| ResponseData::Stage(s.apply_set_op(op, &other_tracks)))
+                    .map_err(map_builder_err),
+                Err(err) => Err(map_store_err(err)),
+            },
+            Command::StageUndo { stage_id } => self
+                .stages
+                .get_mut(stage_id)
+                .and_then(|s| s.undo())
+                .map(ResponseData::Stage)
+                .map_err(map_builder_err),
+            Command::StageRedo { stage_id } => self
+                .stages
+                .get_mut(stage_id)
+                .and_then(|s| s.redo())
+                .map(ResponseData::Stage)
+                .map_err(map_builder_err),
+            Command::StagePreviewDiff { stage_id } => self
+                .stages
+                .get(stage_id)
+                .map(|s| ResponseData::StageDiff(s.diff_preview()))
+                .map_err(map_builder_err),
+            Command::StageCommit { stage_id } => self.handle_stage_commit(stage_id).await,
+            Command::StageDiscard { stage_id } => self
+                .stages
+                .remove(stage_id)
+                .map(|_| ResponseData::Ack)
+                .map_err(map_builder_err),
+        };
+
+        self.drain_sync_events();
+        let reply_seq = self.current_seq();
+        (reply_seq, result, trigger_shutdown)
+    }
+
+    /// Signals shutdown after the caller's `ShutdownDaemon` reply has been sent.
+    pub(crate) fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Processes background task completion messages (delta library sync and OAuth callbacks).
+    pub(crate) fn handle_internal(&mut self, msg: InternalMsg) {
+        match msg {
+            InternalMsg::LibrarySync(sync_msg) => self.handle_library_sync_msg(sync_msg),
+            InternalMsg::OAuthCompleted(Ok(())) => {
+                self.emit_event(Event::Notice {
+                    level: NoticeLevel::Info,
+                    code: NoticeCode::AuthRequired,
+                    message: "Spotify OAuth authentication succeeded".to_owned(),
+                    retry_after_secs: None,
+                });
+                let _ = self.trigger_library_sync(false);
+            }
+            InternalMsg::OAuthCompleted(Err(err)) => {
+                self.emit_event(Event::Notice {
+                    level: NoticeLevel::Error,
+                    code: NoticeCode::AuthRequired,
+                    message: format!("Spotify OAuth login failed: {err}"),
+                    retry_after_secs: None,
+                });
+            }
+        }
+    }
+
+    /// Persists active queue checkpoint, context resume state, and prunes old snapshots.
+    pub(crate) fn persist_runtime_state(&mut self) {
+        let now = now_epoch_ms();
+        let queue = self.sync.queue();
+        let checkpoint = PersistedQueueState {
+            current: queue.current().map(|t| t.uri.clone()),
+            context_uri: queue.context_uri().cloned(),
+            manual_queue: queue.manual_queue().iter().map(|t| t.uri.clone()).collect(),
+            context_queue: queue
+                .context_queue()
+                .iter()
+                .map(|t| t.uri.clone())
+                .collect(),
+            loop_manual_only: queue.loop_manual_only(),
+        };
+        let _ = self.store.save_queue_checkpoint(&checkpoint, now);
+        self.save_active_context_resume();
+        let _ = self
+            .store
+            .prune_session_snapshots(MAX_SESSION_SNAPSHOTS_KEPT);
+    }
+
+    /// Aborts background worker tasks and shuts down the playback backend cleanly.
+    pub(crate) async fn shutdown(mut self) {
+        self.persist_runtime_state();
+        if let Some(handle) = self.sync_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.oauth_task.take() {
+            handle.abort();
+        }
+        self.sync.backend().shutdown().await;
+    }
+
+    async fn build_snapshot(&mut self) -> DaemonSnapshot {
+        let counts = self
+            .store
+            .library_counts()
+            .unwrap_or(crate::store::LibraryCounts {
+                playlists: 0,
+                tracks: 0,
+                liked_tracks: 0,
+                session_snapshots: 0,
+            });
+        DaemonSnapshot {
+            sync_state: self.sync.sync_state(),
+            playback: self.sync.playback_state().clone(),
+            queue: self.sync.queue().summary(),
+            playlist_count: counts.playlists,
+            track_count: counts.tracks,
+            library_sync: self.library_sync.clone(),
+            health: self.health_telemetry().await,
+        }
+    }
+
+    async fn health_telemetry(&mut self) -> HealthTelemetry {
+        let net_snap = self.net.telemetry_snapshot();
+        let backend = self.sync.backend();
+        HealthTelemetry {
+            soloist_connected: backend.is_connected(),
+            soloist_device_id: backend.device_id(),
+            soloist_expires_in_days: backend.expires_in_days(),
+            oauth_authenticated: self.net.is_authenticated().await,
+            http_requests_total: net_snap.http_requests_total,
+            http_bytes_rx: net_snap.http_bytes_rx,
+            http_429_count: net_snap.http_429_count,
+            background_in_flight: net_snap.background_in_flight,
+        }
+    }
+
+    async fn handle_start_oauth_login(&mut self) -> Result<ResponseData, IpcError> {
+        let client_id = self
+            .cfg
+            .oauth_client_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| IpcError::InvalidArgument {
+                detail: "missing Spotify client_id; pass --client-id or set SPOTIFY_CLIENT_ID"
+                    .to_owned(),
+            })?;
+
+        let (url, login_handle) = self
+            .net
+            .start_oauth_login(client_id, self.cfg.oauth_redirect_uri.clone())
+            .await
+            .map_err(map_net_err)?;
+
+        if let Some(prev) = self.oauth_task.take() {
+            prev.abort();
+        }
+        let tx = self.internal_tx.clone();
+        self.oauth_task = Some(tokio::spawn(async move {
+            let outcome = match login_handle.await {
+                Ok(res) => res,
+                Err(err) => Err(NetError::AuthFailed(format!(
+                    "oauth callback task failed: {err}"
+                ))),
+            };
+            let _ = tx.send(InternalMsg::OAuthCompleted(outcome));
+        }));
+
+        Ok(ResponseData::OAuthUrl { url })
+    }
+
+    async fn handle_play_context(
+        &mut self,
+        context_uri: ContextUri,
+        offset: Option<usize>,
+        position_ms: u64,
+        resume_saved: bool,
+        apply_saved_prefs: bool,
+    ) -> Result<ResponseData, IpcError> {
+        self.save_active_context_resume();
+
+        let saved_resume = self
+            .store
+            .get_context_resume_state(&context_uri)
+            .map_err(map_store_err)?;
+        let context_tracks = parse_playlist_context_id(&context_uri)
+            .and_then(|pid| self.store.get_playlist_tracks(&pid).ok());
+
+        let mut eff_offset = offset;
+        let mut eff_pos = position_ms;
+        if resume_saved
+            && eff_offset.is_none()
+            && eff_pos == 0
+            && let Some(resume) = &saved_resume
+            && let Some(last_uri) = &resume.prefs.last_track_uri
+            && let Some(tracks) = &context_tracks
+            && let Some(idx) = tracks
+                .iter()
+                .position(|t| track_matches_uri_or_relink(t, last_uri))
+        {
+            eff_offset = Some(idx);
+            eff_pos = resume.prefs.last_position_ms;
+        }
+
+        let prefs_to_apply = if apply_saved_prefs {
+            saved_resume.as_ref().map(|r| r.prefs.clone())
+        } else {
+            None
+        };
+
+        self.sync
+            .play_context(
+                context_uri.clone(),
+                eff_offset,
+                eff_pos,
+                prefs_to_apply,
+                context_tracks,
+            )
+            .await
+            .map_err(map_sync_err)?;
+
+        if resume_saved
+            && let Some(resume) = saved_resume
+            && (!resume.queue.is_empty() || resume.loop_manual_only)
+        {
+            let mut manual_uris = Vec::new();
+            let mut context_uris = Vec::new();
+            for item in &resume.queue {
+                match item.layer {
+                    QueueLayer::Manual => manual_uris.push(item.uri.clone()),
+                    QueueLayer::Context => context_uris.push(item.uri.clone()),
+                    QueueLayer::ExternalQueue => {}
+                }
+            }
+            let manual_tracks = self.hydrate_tracks(&manual_uris).await;
+            let saved_ctx_tracks = if context_uris.is_empty() {
+                self.sync.queue().context_queue().to_vec()
+            } else {
+                self.hydrate_tracks(&context_uris).await
+            };
+            let current = self.sync.playback_state().item.clone();
+            let summary = self.sync.queue_mut().restore_checkpoint(
+                Some(context_uri),
+                current,
+                manual_tracks,
+                saved_ctx_tracks,
+                resume.loop_manual_only,
+            );
+            self.emit_event(Event::QueueChanged(summary));
+        }
+
+        Ok(ResponseData::Ack)
+    }
+
+    async fn handle_list_devices(&mut self) -> Result<ResponseData, IpcError> {
+        let mut devices = self.net.list_devices().await.map_err(map_net_err)?;
+        let local_id = self.sync.backend().device_id();
+        for dev in &mut devices {
+            dev.is_local = local_id.as_ref() == Some(&dev.id);
+        }
+        Ok(ResponseData::Devices(devices))
+    }
+
+    async fn handle_resume_session_snapshot(
+        &mut self,
+        id: protocol::SnapshotId,
+    ) -> Result<ResponseData, IpcError> {
+        let record = self
+            .store
+            .get_session_snapshot(id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| IpcError::NotFound {
+                detail: format!("session snapshot {}", id.0),
+            })?;
+
+        self.save_active_context_resume();
+
+        let mut manual_uris = Vec::new();
+        let mut context_uris = Vec::new();
+        for item in &record.queue {
+            match item.layer {
+                QueueLayer::Manual => manual_uris.push(item.uri.clone()),
+                QueueLayer::Context | QueueLayer::ExternalQueue => {
+                    context_uris.push(item.uri.clone());
+                }
+            }
+        }
+        let manual_tracks = self.hydrate_tracks(&manual_uris).await;
+        let context_tracks = self.hydrate_tracks(&context_uris).await;
+
+        let mut play_list = Vec::with_capacity(1 + manual_tracks.len() + context_tracks.len());
+        play_list.push(record.summary.track.clone());
+        play_list.extend(manual_tracks.iter().cloned());
+        play_list.extend(context_tracks.iter().cloned());
+
+        self.sync
+            .play_tracks(play_list, 0, record.summary.position_ms)
+            .await
+            .map_err(map_sync_err)?;
+
+        let summary = self.sync.queue_mut().restore_checkpoint(
+            record.summary.context_uri.clone(),
+            Some(record.summary.track),
+            manual_tracks,
+            context_tracks,
+            record.summary.loop_manual_only,
+        );
+        self.emit_event(Event::QueueChanged(summary));
+
+        let _ = self.sync.set_shuffle(record.summary.shuffle).await;
+        let _ = self.sync.set_repeat(record.summary.repeat).await;
+        Ok(ResponseData::Ack)
+    }
+
+    async fn handle_queue_save_as_playlist(
+        &mut self,
+        name: &str,
+        public: bool,
+    ) -> Result<ResponseData, IpcError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::InvalidArgument {
+                detail: "playlist name must not be empty".to_owned(),
+            });
+        }
+
+        let tracks = self.sync.queue().materialized_tracks(usize::MAX, false);
+        let mut meta = self
+            .net
+            .create_playlist(trimmed, "Saved from Smoothie queue", public)
+            .await
+            .map_err(map_net_err)?;
+
+        if !tracks.is_empty() {
+            let uris: Vec<TrackUri> = tracks.iter().map(|t| t.uri.clone()).collect();
+            let plan = plan_naive_replace(&uris);
+            let final_snap = self
+                .net
+                .apply_playlist_write_plan(&meta.id, Some(&meta.snapshot_id), &plan)
+                .await
+                .map_err(map_net_err)?;
+            meta.snapshot_id = final_snap;
+        }
+
+        let stored_items: Vec<StoredPlaylistTrack> = tracks
+            .into_iter()
+            .map(|track| StoredPlaylistTrack {
+                track,
+                added_at: None,
+            })
+            .collect();
+        let track_count = stored_items.len() as u32;
+        self.store
+            .upsert_playlist_with_items(&meta, &stored_items, now_epoch_ms())
+            .map_err(map_store_err)?;
+        let _ = self.store.rebuild_fts();
+
+        let summary = PlaylistSummary {
+            id: meta.id.clone(),
+            name: meta.name,
+            owner_name: meta.owner_name,
+            snapshot_id: meta.snapshot_id,
+            track_count,
+            public: meta.public,
+            collaborative: meta.collaborative,
+            locked: false,
+            playback_prefs: None,
+            cover_url: meta.cover_url,
+        };
+        self.emit_event(Event::PlaylistsUpdated {
+            changed_ids: vec![meta.id],
+        });
+        Ok(ResponseData::PlaylistCreated(summary))
+    }
+
+    fn handle_stage_open(&mut self, playlist_id: PlaylistId) -> Result<ResponseData, IpcError> {
+        let locked = self
+            .store
+            .is_playlist_locked(&playlist_id)
+            .map_err(map_store_err)?;
+        let tracks = self
+            .store
+            .get_playlist_tracks(&playlist_id)
+            .map_err(map_store_err)?;
+        let summary = self.stages.open(playlist_id, tracks, locked);
+        Ok(ResponseData::Stage(summary))
+    }
+
+    async fn handle_stage_commit(
+        &mut self,
+        stage_id: protocol::StageId,
+    ) -> Result<ResponseData, IpcError> {
+        let (playlist_id, plan, final_tracks) = {
+            let stage = self.stages.get(stage_id).map_err(map_builder_err)?;
+            let plan = stage.prepare_commit().map_err(map_builder_err)?;
+            (
+                stage.playlist_id().clone(),
+                plan,
+                stage.current_tracks().to_vec(),
+            )
+        };
+
+        // Re-check SQLite lock directly as defense in depth before issuing any Web API write.
+        if self
+            .store
+            .is_playlist_locked(&playlist_id)
+            .map_err(map_store_err)?
+        {
+            return Err(IpcError::PlaylistLocked { playlist_id });
+        }
+
+        if plan.total_calls() > 0 {
+            let current_snap = self
+                .store
+                .stored_playlist_snapshots()
+                .map_err(map_store_err)?
+                .remove(&playlist_id);
+            let new_snap = self
+                .net
+                .apply_playlist_write_plan(&playlist_id, current_snap.as_deref(), &plan)
+                .await
+                .map_err(map_net_err)?;
+
+            let stored_items: Vec<StoredPlaylistTrack> = final_tracks
+                .into_iter()
+                .map(|track| StoredPlaylistTrack {
+                    track,
+                    added_at: None,
+                })
+                .collect();
+            self.store
+                .commit_local_playlist_items(&playlist_id, &new_snap, &stored_items, now_epoch_ms())
+                .map_err(map_store_err)?;
+
+            self.emit_event(Event::PlaylistsUpdated {
+                changed_ids: vec![playlist_id],
+            });
+        }
+
+        let _ = self.stages.remove(stage_id);
+        Ok(ResponseData::Ack)
+    }
+
+    fn trigger_library_sync(&mut self, force_full: bool) -> Result<(), IpcError> {
+        if self.library_sync_running {
+            return Ok(());
+        }
+        let existing = self
+            .store
+            .stored_playlist_snapshots()
+            .map_err(map_store_err)?;
+
+        self.library_sync_running = true;
+        self.sync_changed_playlists.clear();
+        self.sync_pruned_any = false;
+        self.library_sync.phase = LibrarySyncPhase::Running;
+        self.library_sync.synced_playlists = 0;
+        self.library_sync.total_playlists = existing.len() as u32;
+        self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
+
+        let (sync_tx, mut sync_rx) = mpsc::unbounded_channel();
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = sync_rx.recv().await {
+                if internal_tx.send(InternalMsg::LibrarySync(msg)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        self.sync_task = Some(spawn_library_sync(
+            self.net.clone(),
+            existing,
+            force_full,
+            sync_tx,
+        ));
+        Ok(())
+    }
+
+    fn handle_library_sync_msg(&mut self, msg: LibrarySyncMsg) {
+        let now = now_epoch_ms();
+        match msg {
+            LibrarySyncMsg::Discovered {
+                total_playlists,
+                unchanged,
+                live_ids,
+            } => {
+                self.library_sync.total_playlists = total_playlists;
+                for pl in &unchanged {
+                    let _ = self
+                        .store
+                        .touch_playlist_meta(&pl.meta, pl.track_count, now);
+                }
+                self.library_sync.synced_playlists = unchanged.len() as u32;
+                if let Ok(pruned) = self.store.prune_removed_playlists(&live_ids)
+                    && pruned > 0
+                {
+                    self.sync_pruned_any = true;
+                }
+                self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
+            }
+            LibrarySyncMsg::PlaylistFetched { meta, items } => {
+                let pid = meta.id.clone();
+                if self
+                    .store
+                    .upsert_playlist_with_items(&meta, &items, now)
+                    .is_ok()
+                {
+                    self.sync_changed_playlists.push(pid);
+                }
+                self.library_sync.synced_playlists = self
+                    .library_sync
+                    .synced_playlists
+                    .saturating_add(1)
+                    .min(self.library_sync.total_playlists);
+                self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
+            }
+            LibrarySyncMsg::PlaylistFailed { playlist_id, error } => {
+                self.library_sync.synced_playlists = self
+                    .library_sync
+                    .synced_playlists
+                    .saturating_add(1)
+                    .min(self.library_sync.total_playlists);
+                self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
+                self.emit_event(Event::Notice {
+                    level: NoticeLevel::Warning,
+                    code: NoticeCode::LibrarySyncFailed,
+                    message: format!("failed to sync playlist {playlist_id}: {error}"),
+                    retry_after_secs: None,
+                });
+            }
+            LibrarySyncMsg::LikedTracksFetched { items } => {
+                let _ = self.store.replace_liked_tracks(&items);
+            }
+            LibrarySyncMsg::Finished { completed_ms } => {
+                let _ = self.store.rebuild_fts();
+                let _ = self.store.set_last_library_sync_ms(completed_ms);
+                self.library_sync.phase = LibrarySyncPhase::Idle;
+                self.library_sync.synced_playlists = self.library_sync.total_playlists;
+                self.library_sync.last_completed_ms = Some(completed_ms);
+                self.library_sync_running = false;
+                self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
+
+                let changed_ids = std::mem::take(&mut self.sync_changed_playlists);
+                if !changed_ids.is_empty() || self.sync_pruned_any {
+                    self.sync_pruned_any = false;
+                    self.emit_event(Event::PlaylistsUpdated { changed_ids });
+                }
+            }
+            LibrarySyncMsg::Failed { error } => {
+                self.library_sync.phase = LibrarySyncPhase::Failed;
+                self.library_sync_running = false;
+                self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
+                self.emit_event(Event::Notice {
+                    level: NoticeLevel::Warning,
+                    code: NoticeCode::LibrarySyncFailed,
+                    message: error,
+                    retry_after_secs: None,
+                });
+            }
+        }
+    }
+
+    fn save_active_context_resume(&mut self) {
+        if let Some((ctx, write)) = self.sync.capture_context_resume_state() {
+            let _ = self
+                .store
+                .save_context_resume_state(&ctx, &write, now_epoch_ms());
+        }
+    }
+
+    fn persist_active_context_options(&mut self) {
+        let pb = self.sync.playback_state();
+        let Some(ctx) = pb.context_uri.as_ref() else {
+            return;
+        };
+        if is_synthetic_webapi_context(Some(ctx)) {
+            return;
+        }
+        let prefs = protocol::ContextPlaybackPrefs {
+            shuffle: pb.shuffle,
+            repeat: pb.repeat,
+            last_track_uri: None,
+            last_position_ms: 0,
+            has_saved_queue: false,
+        };
+        let _ = self.store.set_context_prefs(ctx, &prefs, now_epoch_ms());
+    }
+
+    fn save_current_session_snapshot(&mut self, label: &str) {
+        if let Some(snap) = self.sync.capture_session_snapshot(label.to_owned(), None) {
+            let _ = self.store.save_session_snapshot(&snap);
+            let _ = self
+                .store
+                .prune_session_snapshots(MAX_SESSION_SNAPSHOTS_KEPT);
+        }
+    }
+
+    fn hydrate_track_local(&self, uri: &TrackUri) -> TrackSummary {
+        self.store
+            .get_track_by_uri_or_relink(uri)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| placeholder_track(uri))
+    }
+
+    async fn hydrate_tracks(&mut self, uris: &[TrackUri]) -> Vec<TrackSummary> {
+        let mut out = Vec::with_capacity(uris.len());
+        let mut fetched_to_cache = Vec::new();
+        for uri in uris {
+            if let Ok(Some(found)) = self.store.get_track_by_uri_or_relink(uri) {
+                out.push(found);
+                continue;
+            }
+            if let Some(track_id) = uri.as_str().strip_prefix("spotify:track:")
+                && !track_id.is_empty()
+                && let Ok(remote) = self
+                    .net
+                    .get_track(track_id, PriorityLane::Interactive)
+                    .await
+            {
+                fetched_to_cache.push(remote.clone());
+                out.push(remote);
+                continue;
+            }
+            out.push(placeholder_track(uri));
+        }
+        if !fetched_to_cache.is_empty() {
+            let _ = self.store.upsert_tracks(&fetched_to_cache);
+        }
+        out
+    }
+}
+
+fn parse_playlist_context_id(ctx: &ContextUri) -> Option<PlaylistId> {
+    ctx.as_str()
+        .strip_prefix("spotify:playlist:")
+        .filter(|s| !s.is_empty())
+        .map(PlaylistId::from)
+}
+
+fn placeholder_track(uri: &TrackUri) -> TrackSummary {
+    TrackSummary {
+        uri: uri.clone(),
+        linked_from_uri: None,
+        isrc: None,
+        name: uri.as_str().to_owned(),
+        artists: Vec::new(),
+        album: AlbumRef {
+            id: None,
+            name: String::new(),
+        },
+        duration_ms: 0,
+        explicit: false,
+        release_year: None,
+        cover_url: None,
+    }
+}

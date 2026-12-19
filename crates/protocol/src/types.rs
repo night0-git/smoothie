@@ -1,0 +1,400 @@
+//! Read models, state enums, and builder operation descriptors sent over IPC.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{
+    AlbumId, ArtistId, ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri,
+};
+
+/// Reference to a track artist carrying its Spotify ID when available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistRef {
+    #[serde(default)]
+    pub id: Option<ArtistId>,
+    pub name: String,
+}
+
+impl ArtistRef {
+    /// Returns true when `other` refers to the same artist by ID, or by exact
+    /// case-insensitive name when either side lacks an ID.
+    pub fn matches(&self, other: &Self) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name.trim().to_lowercase() == other.name.trim().to_lowercase(),
+        }
+    }
+}
+
+/// Reference to a track album carrying its Spotify ID when available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumRef {
+    #[serde(default)]
+    pub id: Option<AlbumId>,
+    pub name: String,
+}
+
+impl AlbumRef {
+    /// Returns true when `other` refers to the same album by ID, or by exact
+    /// case-insensitive name when either side lacks an ID.
+    pub fn matches(&self, other: &Self) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name.trim().to_lowercase() == other.name.trim().to_lowercase(),
+        }
+    }
+}
+
+/// Compact track representation used across playback, queue, library, and search views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackSummary {
+    pub uri: TrackUri,
+    /// Original track URI before Spotify market relinking, when present.
+    #[serde(default)]
+    pub linked_from_uri: Option<TrackUri>,
+    /// ISO 3901 International Standard Recording Code (`external_ids.isrc`), when present.
+    #[serde(default)]
+    pub isrc: Option<String>,
+    pub name: String,
+    pub artists: Vec<ArtistRef>,
+    pub album: AlbumRef,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub explicit: bool,
+    #[serde(default)]
+    pub release_year: Option<u16>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
+
+/// Time-anchored playback position so clients extrapolate progress locally without timer IPC ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PositionAnchor {
+    pub position_ms: u64,
+    /// Unix epoch timestamp in milliseconds when `position_ms` was observed.
+    pub timestamp_ms: i64,
+    /// Playback speed (`1.0` while playing, `0.0` while paused or buffering).
+    pub speed: f32,
+}
+
+/// Explicit device ownership state machine for Spotify Connect sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncState {
+    Detached,
+    RemoteActive,
+    ClaimingLocal,
+    LocalActive,
+    TransferringOut,
+    Reconciling,
+}
+
+/// Transport playback status reported by Soloist or Web API reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaybackStatus {
+    Idle,
+    Buffering,
+    Playing,
+    Paused,
+}
+
+/// Spotify repeat mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepeatMode {
+    Off,
+    Context,
+    Track,
+}
+
+impl RepeatMode {
+    /// Returns the canonical lowercase string form used by Spotify APIs and local storage.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Context => "context",
+            Self::Track => "track",
+        }
+    }
+}
+
+impl std::fmt::Display for RepeatMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RepeatMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "off" => Ok(Self::Off),
+            "context" => Ok(Self::Context),
+            "track" => Ok(Self::Track),
+            other => Err(format!("invalid repeat mode: {other}")),
+        }
+    }
+}
+
+/// Per-context playback preferences and compact resume summary persisted locally in SQLite
+/// for every `ContextUri`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPlaybackPrefs {
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    #[serde(default)]
+    pub last_track_uri: Option<TrackUri>,
+    #[serde(default)]
+    pub last_position_ms: u64,
+    #[serde(default)]
+    pub has_saved_queue: bool,
+}
+
+/// Current playback state across either the local Soloist backend or a remote Connect device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaybackState {
+    pub status: PlaybackStatus,
+    /// True only when this daemon's local playback backend owns the active Connect session.
+    pub is_local_active: bool,
+    #[serde(default)]
+    pub active_device_id: Option<DeviceId>,
+    #[serde(default)]
+    pub context_uri: Option<ContextUri>,
+    #[serde(default)]
+    pub item: Option<TrackSummary>,
+    #[serde(default)]
+    pub position: Option<PositionAnchor>,
+    pub volume_pct: u8,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+}
+
+/// Spotify Connect device entry returned by `Command::ListDevices`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: DeviceId,
+    pub name: String,
+    pub device_type: String,
+    pub is_active: bool,
+    pub is_local: bool,
+    pub is_restricted: bool,
+    #[serde(default)]
+    pub volume_pct: Option<u8>,
+}
+
+/// Layer origin of an upcoming track in the local queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QueueLayer {
+    /// Pre-existing Spotify `source: "queue"` entries sitting ahead of `source: "context"`.
+    ExternalQueue,
+    /// Tracks explicitly queued in our local `manual_queue`.
+    Manual,
+    /// Upcoming tracks from the active album, playlist, or context.
+    Context,
+}
+
+/// One row returned by `Command::GetQueueSlice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub index: usize,
+    pub layer: QueueLayer,
+    pub track: TrackSummary,
+}
+
+/// Compact summary broadcast on every queue change; clients fetch visible rows via `GetQueueSlice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueSummary {
+    pub revision: u64,
+    #[serde(default)]
+    pub current: Option<TrackSummary>,
+    pub external_len: usize,
+    pub manual_len: usize,
+    pub context_len: usize,
+    pub loop_manual_only: bool,
+    /// True when local queue edits have not yet been flushed to Spotify Connect.
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+/// Paginated slice of upcoming queue entries for virtualized UI rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueSlice {
+    pub revision: u64,
+    pub offset: usize,
+    pub total_len: usize,
+    pub entries: Vec<QueueEntry>,
+}
+
+/// Local SQLite summary for a user playlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistSummary {
+    pub id: PlaylistId,
+    pub name: String,
+    pub owner_name: String,
+    pub snapshot_id: String,
+    pub track_count: u32,
+    #[serde(default)]
+    pub public: Option<bool>,
+    #[serde(default)]
+    pub collaborative: bool,
+    /// Local daemon-enforced safety flag rejecting destructive edits while enabled.
+    #[serde(default)]
+    pub locked: bool,
+    /// Saved per-playlist shuffle and repeat preferences, if set.
+    #[serde(default)]
+    pub playback_prefs: Option<ContextPlaybackPrefs>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
+
+/// Sort key supported by `BuilderOp::Sort`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SortField {
+    Title,
+    Artist,
+    Album,
+    Duration,
+    ReleaseYear,
+}
+
+/// Deterministic local track-list transform shared by queue and playlist editing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuilderOp {
+    KeepArtist {
+        artist: ArtistRef,
+    },
+    DropArtist {
+        artist: ArtistRef,
+    },
+    KeepAlbum {
+        album: AlbumRef,
+    },
+    DropAlbum {
+        album: AlbumRef,
+    },
+    FilterText {
+        query: String,
+        keep: bool,
+    },
+    FilterDuration {
+        min_ms: Option<u64>,
+        max_ms: Option<u64>,
+    },
+    FilterExplicit {
+        allow_explicit: bool,
+    },
+    DedupeExact,
+    DedupeSmart,
+    Sort {
+        by: SortField,
+        descending: bool,
+    },
+    Reverse,
+    Shuffle {
+        /// Keeps the first `preserve_prefix` tracks fixed and shuffles only the remainder.
+        preserve_prefix: usize,
+        #[serde(default)]
+        seed: Option<u64>,
+    },
+    InterleaveByArtist,
+    Slice {
+        start: usize,
+        len: Option<usize>,
+    },
+}
+
+/// Multi-playlist set operation supported by playlist staging buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistSetOp {
+    Merge,
+    Intersect,
+    Subtract,
+}
+
+/// Current state of an open playlist staging buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageSummary {
+    pub stage_id: StageId,
+    pub playlist_id: PlaylistId,
+    pub track_count: usize,
+    pub locked: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub dirty: bool,
+}
+
+/// Staged write preview shown before committing changes to Spotify Web API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistDiffPreview {
+    pub stage_id: StageId,
+    pub playlist_id: PlaylistId,
+    pub added: usize,
+    pub removed: usize,
+    pub moved: usize,
+    pub estimated_http_calls: usize,
+    pub preserves_added_at: bool,
+    pub uses_naive_replace: bool,
+}
+
+/// Saved playback/queue checkpoint stored locally in SQLite for deterministic resume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshotSummary {
+    pub id: SnapshotId,
+    pub label: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub context_uri: Option<ContextUri>,
+    pub track: TrackSummary,
+    pub position_ms: u64,
+    pub queue_len: usize,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    #[serde(default)]
+    pub loop_manual_only: bool,
+    pub saved_at_ms: i64,
+}
+
+/// Progress status for background SQLite delta library synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LibrarySyncPhase {
+    Idle,
+    Running,
+    Failed,
+}
+
+/// Current background library sync progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibrarySyncState {
+    pub phase: LibrarySyncPhase,
+    pub synced_playlists: u32,
+    pub total_playlists: u32,
+    #[serde(default)]
+    pub last_completed_ms: Option<i64>,
+}
+
+/// Runtime backend health and network traffic counters exposed for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthTelemetry {
+    pub soloist_connected: bool,
+    #[serde(default)]
+    pub soloist_device_id: Option<DeviceId>,
+    #[serde(default)]
+    pub soloist_expires_in_days: Option<i32>,
+    pub oauth_authenticated: bool,
+    pub http_requests_total: u64,
+    pub http_bytes_rx: u64,
+    pub http_429_count: u64,
+    pub background_in_flight: usize,
+}
+
+/// Complete state snapshot sent in `ServerFrame::Welcome` and `Command::GetSnapshot`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonSnapshot {
+    pub sync_state: SyncState,
+    pub playback: PlaybackState,
+    pub queue: QueueSummary,
+    pub playlist_count: u32,
+    pub track_count: u32,
+    pub library_sync: LibrarySyncState,
+    pub health: HealthTelemetry,
+}

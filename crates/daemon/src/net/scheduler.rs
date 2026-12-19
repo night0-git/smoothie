@@ -1,0 +1,313 @@
+//! 3-lane traffic scheduler (`Interactive > Reconcile > Background`), strict `Retry-After`
+//! gatekeeper, single-flight GET coalescing, and atomic HTTP telemetry counters.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast};
+
+use crate::net::NetError;
+
+/// Maximum concurrent in-flight requests allowed in the `Background` traffic lane.
+pub const BACKGROUND_MAX_CONCURRENCY: usize = 4;
+
+/// Upper bound applied when clamping server-provided `Retry-After` headers.
+const MAX_RETRY_AFTER_SECS: u64 = 120;
+
+/// Traffic priority lane controlling preemption and rate-limit behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PriorityLane {
+    /// Immediate user-initiated transport, transfer, or search actions.
+    Interactive,
+    /// Post-transfer state and queue reconciliation behind interactive commands.
+    Reconcile,
+    /// Bulk delta library sync and cover-art fetches that yield to urgent traffic.
+    Background,
+}
+
+/// Snapshot of accumulated HTTP egress telemetry exposed via `HealthTelemetry`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetTelemetrySnapshot {
+    pub http_requests_total: u64,
+    pub http_bytes_rx: u64,
+    pub http_429_count: u64,
+    pub background_in_flight: usize,
+}
+
+/// Atomic counters updated on every outbound HTTP response.
+#[derive(Debug, Default)]
+pub struct NetTelemetry {
+    http_requests_total: AtomicU64,
+    http_bytes_rx: AtomicU64,
+    http_429_count: AtomicU64,
+    background_in_flight: AtomicUsize,
+}
+
+impl NetTelemetry {
+    /// Records one completed HTTP response.
+    pub fn record_response(&self, status: u16, bytes_rx: usize) {
+        self.http_requests_total.fetch_add(1, Ordering::Relaxed);
+        self.http_bytes_rx
+            .fetch_add(bytes_rx as u64, Ordering::Relaxed);
+        if status == 429 {
+            self.http_429_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns a point-in-time snapshot of all counters.
+    pub fn snapshot(&self) -> NetTelemetrySnapshot {
+        NetTelemetrySnapshot {
+            http_requests_total: self.http_requests_total.load(Ordering::Relaxed),
+            http_bytes_rx: self.http_bytes_rx.load(Ordering::Relaxed),
+            http_429_count: self.http_429_count.load(Ordering::Relaxed),
+            background_in_flight: self.background_in_flight.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// RAII permit representing one active request slot in the scheduler.
+pub(crate) struct LanePermit {
+    lane: PriorityLane,
+    scheduler: Arc<SchedulerInner>,
+    _bg_permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for LanePermit {
+    fn drop(&mut self) {
+        match self.lane {
+            PriorityLane::Interactive | PriorityLane::Reconcile => {
+                if self.scheduler.urgent_active.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.scheduler.urgent_idle.notify_waiters();
+                }
+            }
+            PriorityLane::Background => {
+                self.scheduler
+                    .telemetry
+                    .background_in_flight
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct SchedulerInner {
+    bg_semaphore: Arc<Semaphore>,
+    urgent_active: AtomicUsize,
+    urgent_idle: Notify,
+    rate_limit_until: Mutex<Option<Instant>>,
+    telemetry: NetTelemetry,
+}
+
+/// Coordinates lane concurrency, urgent preemption, and `Retry-After` backoff.
+#[derive(Clone)]
+pub struct Scheduler {
+    inner: Arc<SchedulerInner>,
+}
+
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self::new(BACKGROUND_MAX_CONCURRENCY)
+    }
+}
+
+impl Scheduler {
+    /// Creates a scheduler capping the `Background` lane at `background_concurrency`.
+    pub fn new(background_concurrency: usize) -> Self {
+        let cap = background_concurrency.max(1);
+        Self {
+            inner: Arc::new(SchedulerInner {
+                bg_semaphore: Arc::new(Semaphore::new(cap)),
+                urgent_active: AtomicUsize::new(0),
+                urgent_idle: Notify::new(),
+                rate_limit_until: Mutex::new(None),
+                telemetry: NetTelemetry::default(),
+            }),
+        }
+    }
+
+    /// Acquires a dispatch permit for `lane`.
+    ///
+    /// - `Interactive` and `Reconcile` fail fast when a global `Retry-After` gate is active
+    ///   so UI interactions stay responsive instead of silently stalling.
+    /// - `Background` waits for any active `Retry-After` window, caps concurrency at the
+    ///   configured ceiling, and yields while urgent requests are in flight.
+    pub(crate) async fn acquire(&self, lane: PriorityLane) -> Result<LanePermit, NetError> {
+        match lane {
+            PriorityLane::Interactive | PriorityLane::Reconcile => {
+                if let Some(remaining) = self.remaining_rate_limit().await {
+                    return Err(NetError::RateLimited {
+                        retry_after_secs: remaining.as_secs().max(1),
+                    });
+                }
+                self.inner.urgent_active.fetch_add(1, Ordering::SeqCst);
+                Ok(LanePermit {
+                    lane,
+                    scheduler: Arc::clone(&self.inner),
+                    _bg_permit: None,
+                })
+            }
+            PriorityLane::Background => {
+                loop {
+                    if let Some(remaining) = self.remaining_rate_limit().await {
+                        tokio::time::sleep(remaining).await;
+                        continue;
+                    }
+
+                    // Yield until no interactive or reconcile requests are active.
+                    while self.inner.urgent_active.load(Ordering::SeqCst) > 0 {
+                        let notified = self.inner.urgent_idle.notified();
+                        if self.inner.urgent_active.load(Ordering::SeqCst) == 0 {
+                            break;
+                        }
+                        notified.await;
+                    }
+
+                    let permit = self
+                        .inner
+                        .bg_semaphore
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| NetError::Closed)?;
+
+                    // Re-check rate-limit and urgent state after waking from the semaphore.
+                    if self.remaining_rate_limit().await.is_some()
+                        || self.inner.urgent_active.load(Ordering::SeqCst) > 0
+                    {
+                        drop(permit);
+                        continue;
+                    }
+
+                    self.inner
+                        .telemetry
+                        .background_in_flight
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(LanePermit {
+                        lane,
+                        scheduler: Arc::clone(&self.inner),
+                        _bg_permit: Some(permit),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Activates the `Retry-After` gate for at least `retry_after_secs` seconds.
+    pub(crate) async fn note_rate_limited(&self, retry_after_secs: u64) -> u64 {
+        let clamped = retry_after_secs.clamp(1, MAX_RETRY_AFTER_SECS);
+        let until = Instant::now() + Duration::from_secs(clamped);
+        let mut guard = self.inner.rate_limit_until.lock().await;
+        match *guard {
+            Some(existing) if existing >= until => {}
+            _ => *guard = Some(until),
+        }
+        clamped
+    }
+
+    /// Returns the remaining duration of any active `Retry-After` gate.
+    pub(crate) async fn remaining_rate_limit(&self) -> Option<Duration> {
+        let mut guard = self.inner.rate_limit_until.lock().await;
+        if let Some(until) = *guard {
+            let now = Instant::now();
+            if until > now {
+                return Some(until.duration_since(now));
+            }
+            *guard = None;
+        }
+        None
+    }
+
+    /// Records response metrics in the shared telemetry counters.
+    pub(crate) fn record_response(&self, status: u16, bytes_rx: usize) {
+        self.inner.telemetry.record_response(status, bytes_rx);
+    }
+
+    /// Returns a point-in-time snapshot of HTTP egress telemetry.
+    pub fn telemetry_snapshot(&self) -> NetTelemetrySnapshot {
+        self.inner.telemetry.snapshot()
+    }
+}
+
+type CoalescedResult = Result<String, String>;
+type InflightMap = Arc<Mutex<HashMap<String, broadcast::Sender<CoalescedResult>>>>;
+
+/// Deduplicates identical concurrent in-flight `GET` requests by URL key.
+#[derive(Clone, Default)]
+pub(crate) struct InflightCoalescer {
+    inflight: InflightMap,
+}
+
+struct CoalesceCleanup {
+    key: String,
+    inflight: InflightMap,
+}
+
+impl Drop for CoalesceCleanup {
+    fn drop(&mut self) {
+        let key = std::mem::take(&mut self.key);
+        let inflight = Arc::clone(&self.inflight);
+        if let Ok(mut map) = inflight.try_lock() {
+            map.remove(&key);
+        } else {
+            tokio::spawn(async move {
+                inflight.lock().await.remove(&key);
+            });
+        }
+    }
+}
+
+impl InflightCoalescer {
+    /// Joins an already in-flight `GET` for `key`, or runs `fetch` once and fans out the body.
+    pub(crate) async fn run_or_join<F, Fut>(
+        &self,
+        key: String,
+        fetch: F,
+    ) -> Result<String, NetError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<String, NetError>>,
+    {
+        let (tx, existing_rx) = {
+            let mut map = self.inflight.lock().await;
+            if let Some(tx) = map.get(&key) {
+                (None, Some(tx.subscribe()))
+            } else {
+                let (tx, _rx) = broadcast::channel(1);
+                map.insert(key.clone(), tx.clone());
+                (Some(tx), None)
+            }
+        };
+
+        if let Some(mut rx) = existing_rx {
+            return match rx.recv().await {
+                Ok(Ok(body)) => Ok(body),
+                Ok(Err(msg)) => Err(NetError::CoalescedFailure(msg)),
+                Err(_) => Err(NetError::Closed),
+            };
+        }
+
+        let tx = tx.expect("leader branch always creates sender");
+        let _cleanup = CoalesceCleanup {
+            key: key.clone(),
+            inflight: Arc::clone(&self.inflight),
+        };
+
+        let result = fetch().await;
+        {
+            let mut map = self.inflight.lock().await;
+            map.remove(&key);
+        }
+        match &result {
+            Ok(body) => {
+                let _ = tx.send(Ok(body.clone()));
+            }
+            Err(err) => {
+                let _ = tx.send(Err(err.to_string()));
+            }
+        }
+        result
+    }
+}

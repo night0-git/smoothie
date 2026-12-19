@@ -1,0 +1,803 @@
+//! Deterministic Spotify Connect synchronization, transfer, and playback state machine.
+//!
+//! Coordinates `PlaybackBackend`, `NetClient`, and `QueueBuilder` behind explicit states
+//! (`Detached`, `RemoteActive`, `ClaimingLocal`, `LocalActive`, `TransferringOut`, `Reconciling`)
+//! with single-in-flight transfer gating and zero-poll remote tracking.
+
+pub mod engine;
+pub mod state;
+
+pub use engine::SyncEngine;
+pub use state::{
+    DEFAULT_CONFIRM_TIMEOUT, DEFAULT_TRANSFER_COOLDOWN, SCRATCH_PLAYLIST_NAME, SyncConfig,
+    SyncError, is_synthetic_webapi_context, now_epoch_ms, project_anchor_ms,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use protocol::{
+        AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, DeviceInfo, Event,
+        NoticeCode, PlaybackStatus, PlaylistId, PositionAnchor, RepeatMode, SyncState,
+        TrackSummary, TrackUri,
+    };
+    use tokio::sync::{broadcast, mpsc};
+
+    use super::*;
+    use crate::builder::{DIRECT_URI_PLAY_LIMIT, WritePlan};
+    use crate::net::{
+        NetClient, NetError, PriorityLane, RemotePlayback, RemotePlaylistMeta, RemoteQueue,
+    };
+    use crate::playback::{
+        BackendEvent, BackendPlaybackSnapshot, BackendQueueItem, BackendQueueSnapshot,
+        BackendQueueSource, PlaybackBackend, PlaybackError,
+    };
+    use crate::store::{PlaylistWriteMeta, StoredPlaylistTrack};
+
+    fn mk_track(id: &str) -> TrackSummary {
+        TrackSummary {
+            uri: TrackUri::from(format!("spotify:track:{id}")),
+            linked_from_uri: None,
+            isrc: None,
+            name: format!("Track {id}"),
+            artists: vec![ArtistRef {
+                id: Some(ArtistId::from("art_1")),
+                name: "Artist One".to_owned(),
+            }],
+            album: AlbumRef {
+                id: Some(AlbumId::from("alb_1")),
+                name: "Album One".to_owned(),
+            },
+            duration_ms: 200_000,
+            explicit: false,
+            release_year: Some(2025),
+            cover_url: None,
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockBackendState {
+        device_id: Option<DeviceId>,
+        activates: usize,
+        pauses: usize,
+        skip_nexts: usize,
+        volumes: Vec<u8>,
+        queue_snapshot: BackendQueueSnapshot,
+        skip_tracks: Vec<TrackSummary>,
+    }
+
+    #[derive(Clone)]
+    struct MockBackend {
+        state: Arc<Mutex<MockBackendState>>,
+        event_tx: broadcast::Sender<BackendEvent>,
+    }
+
+    impl MockBackend {
+        fn new(device_id: &str) -> Self {
+            let (event_tx, _) = broadcast::channel(64);
+            Self {
+                state: Arc::new(Mutex::new(MockBackendState {
+                    device_id: Some(DeviceId::from(device_id)),
+                    ..Default::default()
+                })),
+                event_tx,
+            }
+        }
+
+        fn set_queue_snapshot(&self, snap: BackendQueueSnapshot) {
+            self.state.lock().unwrap().queue_snapshot = snap;
+        }
+
+        fn set_skip_tracks(&self, tracks: Vec<TrackSummary>) {
+            self.state.lock().unwrap().skip_tracks = tracks;
+        }
+    }
+
+    impl PlaybackBackend for MockBackend {
+        fn device_id(&self) -> Option<DeviceId> {
+            self.state.lock().unwrap().device_id.clone()
+        }
+
+        fn expires_in_days(&self) -> Option<i32> {
+            Some(60)
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
+            self.event_tx.subscribe()
+        }
+
+        async fn activate(&self) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().activates += 1;
+            Ok(())
+        }
+
+        async fn deactivate(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn resume(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn pause(&self) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().pauses += 1;
+            Ok(())
+        }
+
+        async fn skip_next(&self) -> Result<(), PlaybackError> {
+            let next_track = {
+                let mut st = self.state.lock().unwrap();
+                st.skip_nexts += 1;
+                if st.skip_tracks.is_empty() {
+                    None
+                } else {
+                    Some(st.skip_tracks.remove(0))
+                }
+            };
+            if let Some(tr) = next_track {
+                let _ = self.event_tx.send(BackendEvent::TrackChanged(Some(tr)));
+            }
+            Ok(())
+        }
+
+        async fn skip_prev(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn seek(&self, _position_ms: u64) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn set_volume(&self, pct: u8) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().volumes.push(pct);
+            Ok(())
+        }
+
+        async fn set_shuffle(&self, _enabled: bool) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn set_repeat(&self, _mode: RepeatMode) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn request_state(&self) -> Result<(), PlaybackError> {
+            Ok(())
+        }
+
+        async fn fetch_queue(&self, _limit: usize) -> Result<BackendQueueSnapshot, PlaybackError> {
+            Ok(self.state.lock().unwrap().queue_snapshot.clone())
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    #[derive(Debug, Default)]
+    struct MockNetState {
+        transfers: Vec<(DeviceId, bool)>,
+        play_uris_calls: Vec<(Option<DeviceId>, Vec<TrackUri>, usize, u64)>,
+        play_context_calls: Vec<(Option<DeviceId>, ContextUri, Option<usize>, u64)>,
+        pauses: Vec<Option<DeviceId>>,
+        created_playlists: usize,
+        write_plans: usize,
+        fail_next_play_uris: bool,
+    }
+
+    #[derive(Clone)]
+    struct MockNet {
+        state: Arc<Mutex<MockNetState>>,
+        backend_tx: Option<broadcast::Sender<BackendEvent>>,
+    }
+
+    impl MockNet {
+        fn new(backend_tx: Option<broadcast::Sender<BackendEvent>>) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockNetState::default())),
+                backend_tx,
+            }
+        }
+    }
+
+    impl NetClient for MockNet {
+        async fn list_devices(&self) -> Result<Vec<DeviceInfo>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_playback_state(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<Option<RemotePlayback>, NetError> {
+            Ok(None)
+        }
+
+        async fn get_player_queue(&self, _lane: PriorityLane) -> Result<RemoteQueue, NetError> {
+            Ok(RemoteQueue {
+                currently_playing: None,
+                queue: Vec::new(),
+            })
+        }
+
+        async fn transfer_playback(
+            &self,
+            device_id: &DeviceId,
+            play: bool,
+        ) -> Result<(), NetError> {
+            self.state
+                .lock()
+                .unwrap()
+                .transfers
+                .push((device_id.clone(), play));
+            Ok(())
+        }
+
+        async fn play_uris(
+            &self,
+            device_id: Option<&DeviceId>,
+            uris: &[TrackUri],
+            offset: usize,
+            position_ms: u64,
+        ) -> Result<(), NetError> {
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.fail_next_play_uris {
+                    st.fail_next_play_uris = false;
+                    return Err(NetError::Api {
+                        status: 502,
+                        message: "simulated error".to_owned(),
+                    });
+                }
+                st.play_uris_calls
+                    .push((device_id.cloned(), uris.to_vec(), offset, position_ms));
+            }
+            if let Some(tx) = &self.backend_tx
+                && let Some(first) = uris.get(offset)
+            {
+                let mut tr = mk_track("restored");
+                tr.uri = first.clone();
+                let _ = tx.send(BackendEvent::TrackChanged(Some(tr)));
+            }
+            Ok(())
+        }
+
+        async fn play_context(
+            &self,
+            device_id: Option<&DeviceId>,
+            context_uri: &ContextUri,
+            offset: Option<usize>,
+            position_ms: u64,
+        ) -> Result<(), NetError> {
+            self.state.lock().unwrap().play_context_calls.push((
+                device_id.cloned(),
+                context_uri.clone(),
+                offset,
+                position_ms,
+            ));
+            Ok(())
+        }
+
+        async fn pause(&self, device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            self.state.lock().unwrap().pauses.push(device_id.cloned());
+            Ok(())
+        }
+
+        async fn resume(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn next_track(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn prev_track(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn seek(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _position_ms: u64,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn set_volume(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _pct: u8,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn set_shuffle(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _enabled: bool,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn set_repeat(
+            &self,
+            _device_id: Option<&DeviceId>,
+            _mode: RepeatMode,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn get_recently_played(&self, _limit: usize) -> Result<Vec<TrackSummary>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_track(
+            &self,
+            track_id: &str,
+            _lane: PriorityLane,
+        ) -> Result<TrackSummary, NetError> {
+            Ok(mk_track(track_id))
+        }
+
+        async fn fetch_album_tracks(
+            &self,
+            _album_id: &AlbumId,
+            _lane: PriorityLane,
+        ) -> Result<Vec<TrackSummary>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn list_user_playlists(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<Vec<RemotePlaylistMeta>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_playlist_items(
+            &self,
+            _playlist_id: &PlaylistId,
+            _lane: PriorityLane,
+        ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn fetch_liked_tracks(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn create_playlist(
+            &self,
+            name: &str,
+            _description: &str,
+            public: bool,
+        ) -> Result<PlaylistWriteMeta, NetError> {
+            let mut st = self.state.lock().unwrap();
+            st.created_playlists += 1;
+            Ok(PlaylistWriteMeta {
+                id: PlaylistId::from(format!("scratch_{}", st.created_playlists)),
+                name: name.to_owned(),
+                owner_name: "owner-1".to_owned(),
+                snapshot_id: "snap-init".to_owned(),
+                public: Some(public),
+                collaborative: false,
+                cover_url: None,
+            })
+        }
+
+        async fn apply_playlist_write_plan(
+            &self,
+            _playlist_id: &PlaylistId,
+            _initial_snapshot_id: Option<&str>,
+            _plan: &WritePlan,
+        ) -> Result<String, NetError> {
+            self.state.lock().unwrap().write_plans += 1;
+            Ok("snap-written".to_owned())
+        }
+
+        async fn update_playlist_details(
+            &self,
+            _playlist_id: &PlaylistId,
+            _name: Option<&str>,
+            _description: Option<&str>,
+            _public: Option<bool>,
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn save_to_library(&self, _uris: &[String]) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn remove_from_library(&self, _uris: &[String]) -> Result<(), NetError> {
+            Ok(())
+        }
+
+        async fn check_library_contains(&self, uris: &[String]) -> Result<Vec<bool>, NetError> {
+            Ok(vec![false; uris.len()])
+        }
+
+        async fn search_tracks(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> Result<Vec<TrackSummary>, NetError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn drain_events(rx: &mut mpsc::UnboundedReceiver<Event>) -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn standard_context_claim_uses_ws_activate_and_gates_on_is_active() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig {
+                transfer_cooldown: Duration::from_secs(5),
+                ..Default::default()
+            },
+            None,
+            ev_tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_1")),
+                item: Some(mk_track("t0")),
+                position: Some(PositionAnchor {
+                    position_ms: 10_000,
+                    timestamp_ms: 0,
+                    speed: 0.0,
+                }),
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+
+        engine.claim_local().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::ClaimingLocal);
+        assert_eq!(backend.state.lock().unwrap().activates, 1);
+        assert!(net.state.lock().unwrap().play_uris_calls.is_empty());
+
+        // Overlapping transfer while ClaimingLocal must be rejected.
+        assert!(matches!(
+            engine.transfer_to(&DeviceId::from("phone"), true).await,
+            Err(SyncError::TransferInFlight)
+        ));
+
+        // Playing status alone must NOT promote ClaimingLocal -> LocalActive.
+        engine
+            .on_backend_event(BackendEvent::PlaybackStatusChanged(PlaybackStatus::Playing))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::ClaimingLocal);
+
+        // DeviceChanged { is_active: true } confirms ownership.
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::LocalActive);
+
+        // Cooldown blocks immediate back-to-back transfer.
+        assert!(matches!(
+            engine.transfer_to(&DeviceId::from("phone"), true).await,
+            Err(SyncError::TransferInFlight)
+        ));
+    }
+
+    #[tokio::test]
+    async fn synthetic_webapi_context_claim_bypasses_activate_and_uses_mirrored_queue() {
+        let backend = MockBackend::new("local-dev");
+        backend.set_queue_snapshot(BackendQueueSnapshot {
+            previous: Vec::new(),
+            upcoming: vec![
+                BackendQueueItem {
+                    uid: "u1".to_owned(),
+                    source: BackendQueueSource::Context,
+                    track: mk_track("t1"),
+                },
+                BackendQueueItem {
+                    uid: "u2".to_owned(),
+                    source: BackendQueueSource::Context,
+                    track: mk_track("t2"),
+                },
+            ],
+        });
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig {
+                transfer_cooldown: Duration::ZERO,
+                ..Default::default()
+            },
+            None,
+            ev_tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Paused,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:webapi:opaque123")),
+                item: Some(mk_track("t0")),
+                position: Some(PositionAnchor {
+                    position_ms: 33_000,
+                    timestamp_ms: 0,
+                    speed: 0.0,
+                }),
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+
+        engine.claim_local().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::ClaimingLocal);
+        assert_eq!(backend.state.lock().unwrap().activates, 0);
+        assert!(net.state.lock().unwrap().transfers.is_empty());
+
+        let calls = &net.state.lock().unwrap().play_uris_calls;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, Some(DeviceId::from("local-dev")));
+        let uris: Vec<&str> = calls[0].1.iter().map(TrackUri::as_str).collect();
+        assert_eq!(
+            uris,
+            vec!["spotify:track:t0", "spotify:track:t1", "spotify:track:t2"]
+        );
+        assert_eq!(calls[0].2, 0);
+        assert_eq!(calls[0].3, 33_000);
+    }
+
+    #[tokio::test]
+    async fn transfer_out_selects_direct_uris_or_reusable_scratch_playlist() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig {
+                transfer_cooldown: Duration::ZERO,
+                ..Default::default()
+            },
+            None,
+            ev_tx,
+        );
+        let phone = DeviceId::from("phone-1");
+
+        // 1. Unmodified session -> standard PUT /me/player transfer.
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine.transfer_to(&phone, true).await.unwrap();
+        assert_eq!(net.state.lock().unwrap().transfers.len(), 1);
+        assert!(net.state.lock().unwrap().play_uris_calls.is_empty());
+
+        // 2. Local custom manual queue (<= 1,000 tracks) -> single-call PUT /me/player/play.
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine
+            .queue_mut()
+            .load_context(None, Some(mk_track("cur")), vec![mk_track("c1")]);
+        engine.queue_mut().insert_next(vec![mk_track("m1")]);
+        engine.transfer_to(&phone, true).await.unwrap();
+        assert_eq!(net.state.lock().unwrap().play_uris_calls.len(), 1);
+        assert_eq!(net.state.lock().unwrap().created_playlists, 0);
+
+        // 3. Oversized custom queue (> 1,000 tracks) -> creates and reuses scratch playlist.
+        let big: Vec<TrackSummary> = (0..DIRECT_URI_PLAY_LIMIT + 5)
+            .map(|i| mk_track(&format!("big{i}")))
+            .collect();
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine
+            .queue_mut()
+            .load_context(None, Some(mk_track("cur")), big.clone());
+        engine.queue_mut().insert_next(vec![mk_track("m_big")]);
+        let scratch1 = engine.transfer_to(&phone, true).await.unwrap();
+        assert_eq!(scratch1, Some(PlaylistId::from("scratch_1")));
+        assert_eq!(net.state.lock().unwrap().created_playlists, 1);
+        assert_eq!(net.state.lock().unwrap().write_plans, 1);
+        assert_eq!(net.state.lock().unwrap().play_context_calls.len(), 1);
+
+        // Second oversized handoff reuses `scratch_1` without creating another playlist.
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine
+            .queue_mut()
+            .load_context(None, Some(mk_track("cur")), big);
+        engine.queue_mut().insert_next(vec![mk_track("m_big2")]);
+        let scratch2 = engine.transfer_to(&phone, true).await.unwrap();
+        assert_eq!(scratch2, Some(PlaylistId::from("scratch_1")));
+        assert_eq!(net.state.lock().unwrap().created_playlists, 1);
+        assert_eq!(net.state.lock().unwrap().write_plans, 2);
+    }
+
+    #[tokio::test]
+    async fn clear_external_queue_mutes_drains_restores_and_suppresses_transients() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(Some(backend.event_tx.clone()));
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig {
+                transfer_cooldown: Duration::ZERO,
+                confirm_timeout: Duration::from_secs(2),
+                ..Default::default()
+            },
+            None,
+            ev_tx,
+        );
+
+        let cur = mk_track("cur");
+        let e1 = mk_track("ext1");
+        let e2 = mk_track("ext2");
+        backend.set_queue_snapshot(BackendQueueSnapshot {
+            previous: Vec::new(),
+            upcoming: vec![
+                BackendQueueItem {
+                    uid: "u1".to_owned(),
+                    source: BackendQueueSource::ExternalQueue,
+                    track: e1.clone(),
+                },
+                BackendQueueItem {
+                    uid: "u2".to_owned(),
+                    source: BackendQueueSource::ExternalQueue,
+                    track: e2.clone(),
+                },
+            ],
+        });
+        backend.set_skip_tracks(vec![e1.clone(), e2.clone()]);
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: None,
+                item: Some(cur.clone()),
+                position: Some(PositionAnchor {
+                    position_ms: 20_000,
+                    timestamp_ms: 0,
+                    speed: 0.0,
+                }),
+                volume_pct: 65,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        engine.queue_mut().sync_from_remote(
+            None,
+            Some(cur.clone()),
+            vec![e1.clone(), e2.clone()],
+            vec![mk_track("c1")],
+        );
+        let _ = drain_events(&mut ev_rx);
+
+        let drained = engine.clear_external_queue().await.unwrap();
+        assert_eq!(drained, 2);
+        assert_eq!(backend.state.lock().unwrap().skip_nexts, 2);
+        assert_eq!(backend.state.lock().unwrap().volumes, vec![0, 65]);
+        assert_eq!(engine.queue().external_queue().len(), 0);
+        assert_eq!(engine.playback_state().volume_pct, 65);
+
+        let emitted = drain_events(&mut ev_rx);
+        // Zero transient ext1/ext2 tracks should ever appear in broadcast events.
+        for ev in &emitted {
+            if let Event::PlaybackChanged(pb) = ev {
+                let uri = pb.item.as_ref().map(|t| t.uri.as_str());
+                assert_ne!(uri, Some("spotify:track:ext1"));
+                assert_ne!(uri, Some("spotify:track:ext2"));
+            }
+        }
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            Event::QueueChanged(q) if q.external_len == 0
+        )));
+
+        // Even when restore fails, volume must be restored deterministically.
+        backend.set_skip_tracks(vec![e1.clone()]);
+        backend.set_queue_snapshot(BackendQueueSnapshot {
+            previous: Vec::new(),
+            upcoming: vec![BackendQueueItem {
+                uid: "u3".to_owned(),
+                source: BackendQueueSource::ExternalQueue,
+                track: e1,
+            }],
+        });
+        net.state.lock().unwrap().fail_next_play_uris = true;
+        backend.state.lock().unwrap().volumes.clear();
+        assert!(engine.clear_external_queue().await.is_err());
+        assert_eq!(backend.state.lock().unwrap().volumes, vec![0, 65]);
+    }
+
+    #[tokio::test]
+    async fn dirty_queue_flushes_on_next_and_clean_reconciles_without_http() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine.queue_mut().load_context(
+            None,
+            Some(mk_track("t0")),
+            vec![mk_track("t1"), mk_track("t2")],
+        );
+
+        // Natural track advance reconciles locally with 0 HTTP calls.
+        engine
+            .on_backend_event(BackendEvent::TrackChanged(Some(mk_track("t1"))))
+            .await;
+        assert_eq!(
+            engine.queue().current().unwrap().uri.as_str(),
+            "spotify:track:t1"
+        );
+        assert!(net.state.lock().unwrap().play_uris_calls.is_empty());
+
+        // Mid-track manual insert marks queue dirty; calling `next()` flushes in 1 HTTP call.
+        engine.queue_mut().insert_next(vec![mk_track("m1")]);
+        assert!(engine.queue().is_dirty());
+        engine.next().await.unwrap();
+        assert!(!engine.queue().is_dirty());
+        assert_eq!(
+            engine.queue().current().unwrap().uri.as_str(),
+            "spotify:track:m1"
+        );
+        assert_eq!(net.state.lock().unwrap().play_uris_calls.len(), 1);
+
+        // Expiry warning and expired notice fire cleanly.
+        let _ = drain_events(&mut ev_rx);
+        engine
+            .on_backend_event(BackendEvent::Ready {
+                device_id: Some(DeviceId::from("local-dev")),
+                expires_in_days: Some(5),
+            })
+            .await;
+        engine.on_backend_event(BackendEvent::Expired).await;
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+        let notices: Vec<NoticeCode> = drain_events(&mut ev_rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Notice { code, .. } => Some(code),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            vec![NoticeCode::SoloistExpiringSoon, NoticeCode::SoloistExpired]
+        );
+    }
+}
