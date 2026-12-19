@@ -1,5 +1,7 @@
-protocol
+Smoothie protocol
 ===
 
 This crate defines shared IPC, domain data models, binary framing, and local transport contract. Clients (`ctl` and future GUIs) depend only on this crate, and all backend components stay isolated in the `daemon` crate.
+
+Anyone who wants their own Spotify client could wire up a unique frontend to this protocol crate for a ready and reliable backend.
 
