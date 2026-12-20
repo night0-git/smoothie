@@ -9,7 +9,7 @@ authors.workspace = true
 [features]
 default = []
 # Local IPC client with Hello/Welcome handshake and lockfile-coordinated daemon spawning.
-client = ["tokio/rt", "tokio/time"]
+client = ["tokio/rt", "tokio/sync", "tokio/time"]
 
 [dependencies]
 rmp-serde = "1.3"

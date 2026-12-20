@@ -1,13 +1,16 @@
 //! Local IPC client and lockfile-coordinated on-demand `smoothied` spawner.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::{
     ClientFrame, CodecError, Command, DaemonSnapshot, Endpoint, Event, IpcError, IpcStream,
@@ -67,6 +70,70 @@ impl ConnectOptions {
             client_name: client_name.into(),
             custom_endpoint,
         }
+    }
+}
+
+type PendingReplies =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<Result<(u64, ResponseData), ClientError>>>>>;
+
+struct OutgoingRequest {
+    id: u64,
+    cmd: Command,
+    reply: oneshot::Sender<Result<(u64, ResponseData), ClientError>>,
+}
+
+/// Cloneable full-duplex request handle returned by `DaemonClient::split`.
+///
+/// Safe to share across concurrent UI and background tasks without blocking or cancelling the
+/// incoming broadcast event stream.
+#[derive(Clone)]
+pub struct DaemonHandle {
+    write_tx: mpsc::UnboundedSender<OutgoingRequest>,
+    next_id: Arc<AtomicU64>,
+    daemon_pid: u32,
+    welcome_seq: u64,
+    initial_snapshot: Arc<DaemonSnapshot>,
+}
+
+impl DaemonHandle {
+    /// Returns the PID reported by the daemon in `Welcome`.
+    pub fn daemon_pid(&self) -> u32 {
+        self.daemon_pid
+    }
+
+    /// Returns the event sequence watermark received in `Welcome`.
+    pub fn welcome_seq(&self) -> u64 {
+        self.welcome_seq
+    }
+
+    /// Returns the initial snapshot captured at connection attach time.
+    pub fn initial_snapshot(&self) -> &DaemonSnapshot {
+        &self.initial_snapshot
+    }
+
+    /// Sends one typed `Command` and awaits its matching `Response` without blocking concurrent
+    /// requests or incoming broadcast events.
+    pub async fn request(&self, cmd: Command) -> Result<(u64, ResponseData), ClientError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.write_tx
+            .send(OutgoingRequest { id, cmd, reply: tx })
+            .map_err(|_| ClientError::Protocol("daemon writer task stopped".to_owned()))?;
+        rx.await.map_err(|_| {
+            ClientError::Protocol("daemon closed connection before replying".to_owned())
+        })?
+    }
+}
+
+/// Incoming broadcast event stream returned by `DaemonClient::split`.
+pub struct EventStream {
+    rx: mpsc::UnboundedReceiver<(u64, Event)>,
+}
+
+impl EventStream {
+    /// Returns the next broadcast `(seq, Event)` frame, or `None` when the daemon disconnects.
+    pub async fn next(&mut self) -> Option<(u64, Event)> {
+        self.rx.recv().await
     }
 }
 
@@ -153,6 +220,75 @@ impl DaemonClient {
     /// Returns the initial snapshot captured at connection attach time.
     pub fn initial_snapshot(&self) -> &DaemonSnapshot {
         &self.initial_snapshot
+    }
+
+    /// Splits this connection into a cloneable `DaemonHandle` for concurrent RPCs and an
+    /// `EventStream` for cancel-safe broadcast consumption.
+    pub fn split(self) -> (DaemonHandle, EventStream) {
+        let (mut reader, mut writer) = tokio::io::split(self.stream);
+        let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<OutgoingRequest>();
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<(u64, Event)>();
+
+        for ev in self.buffered_events {
+            let _ = event_tx.send(ev);
+        }
+
+        let writer_pending = Arc::clone(&pending);
+        tokio::spawn(async move {
+            while let Some(req) = write_rx.recv().await {
+                {
+                    writer_pending.lock().await.insert(req.id, req.reply);
+                }
+                let frame = ClientFrame::Request {
+                    id: req.id,
+                    cmd: req.cmd,
+                };
+                if let Err(err) = write_frame(&mut writer, &frame).await {
+                    if let Some(tx) = writer_pending.lock().await.remove(&req.id) {
+                        let _ = tx.send(Err(ClientError::Codec(err)));
+                    }
+                    break;
+                }
+            }
+        });
+
+        let reader_pending = Arc::clone(&pending);
+        tokio::spawn(async move {
+            loop {
+                match read_frame::<_, ServerFrame>(&mut reader).await {
+                    Ok(Some(ServerFrame::Response { id, seq, result })) => {
+                        if let Some(tx) = reader_pending.lock().await.remove(&id) {
+                            let mapped =
+                                result.map(|data| (seq, data)).map_err(ClientError::Daemon);
+                            let _ = tx.send(mapped);
+                        }
+                    }
+                    Ok(Some(ServerFrame::Event { seq, event })) => {
+                        let _ = event_tx.send((seq, event));
+                    }
+                    Ok(Some(ServerFrame::Welcome { .. })) => {}
+                    Ok(None) | Err(_) => {
+                        let mut map = reader_pending.lock().await;
+                        for (_, tx) in map.drain() {
+                            let _ = tx.send(Err(ClientError::Protocol(
+                                "daemon closed connection while awaiting command reply".to_owned(),
+                            )));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        let handle = DaemonHandle {
+            write_tx,
+            next_id: Arc::new(AtomicU64::new(self.next_id.max(1))),
+            daemon_pid: self.daemon_pid,
+            welcome_seq: self.welcome_seq,
+            initial_snapshot: Arc::new(self.initial_snapshot),
+        };
+        (handle, EventStream { rx: event_rx })
     }
 
     /// Sends one typed `Command` and awaits its matching `Response`, buffering any
@@ -524,6 +660,142 @@ mod tests {
             ClientError::Daemon(IpcError::ExternalQueueImmutable)
         ));
 
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_client_split_handles_concurrent_requests_and_events() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::{
+            HealthTelemetry, IpcListener, LibrarySyncPhase, LibrarySyncState, NoticeCode,
+            NoticeLevel, PlaybackState, PlaybackStatus, QueueSummary, RepeatMode, SyncState,
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(100);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "smoothie-protocol-split-test-{}-{n}",
+            std::process::id()
+        ));
+        let endpoint = Endpoint::UnixSocket(dir.join("smoothied.sock"));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+
+        let empty_snapshot = DaemonSnapshot {
+            sync_state: SyncState::Detached,
+            playback: PlaybackState {
+                status: PlaybackStatus::Idle,
+                is_local_active: false,
+                active_device_id: None,
+                context_uri: None,
+                item: None,
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            },
+            queue: QueueSummary {
+                revision: 0,
+                current: None,
+                external_len: 0,
+                manual_len: 0,
+                context_len: 0,
+                loop_manual_only: false,
+                dirty: false,
+                can_undo: false,
+                can_redo: false,
+            },
+            playlist_count: 0,
+            track_count: 0,
+            library_sync: LibrarySyncState {
+                phase: LibrarySyncPhase::Idle,
+                synced_playlists: 0,
+                total_playlists: 0,
+                last_completed_ms: None,
+            },
+            health: HealthTelemetry {
+                soloist_connected: false,
+                soloist_device_id: None,
+                soloist_expires_in_days: None,
+                oauth_authenticated: false,
+                http_requests_total: 0,
+                http_bytes_rx: 0,
+                http_429_count: 0,
+                background_in_flight: 0,
+            },
+        };
+
+        let server = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            let _: ClientFrame = read_frame(&mut conn).await.unwrap().unwrap();
+            write_frame(
+                &mut conn,
+                &ServerFrame::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_pid: 9001,
+                    seq: 2,
+                    snapshot: Box::new(empty_snapshot),
+                },
+            )
+            .await
+            .unwrap();
+
+            // Push an unsolicited event followed by a response to the client's request.
+            write_frame(
+                &mut conn,
+                &ServerFrame::Event {
+                    seq: 3,
+                    event: Event::Notice {
+                        level: NoticeLevel::Info,
+                        code: NoticeCode::AuthRequired,
+                        message: "pushed".to_owned(),
+                        retry_after_secs: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+            let req: ClientFrame = read_frame(&mut conn).await.unwrap().unwrap();
+            let ClientFrame::Request { id, cmd } = req else {
+                panic!("expected Request");
+            };
+            assert_eq!(cmd, Command::Pause);
+            write_frame(
+                &mut conn,
+                &ServerFrame::Response {
+                    id,
+                    seq: 3,
+                    result: Ok(ResponseData::Ack),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut opts = ConnectOptions::new(endpoint, true, "split-client");
+        opts.auto_spawn = false;
+        let (handle, mut events) = DaemonClient::connect_or_spawn(&opts).await.unwrap().split();
+        assert_eq!(handle.daemon_pid(), 9001);
+        assert_eq!(handle.welcome_seq(), 2);
+
+        let (ev_seq, ev) = events.next().await.unwrap();
+        assert_eq!(ev_seq, 3);
+        assert!(matches!(
+            ev,
+            Event::Notice {
+                code: NoticeCode::AuthRequired,
+                ..
+            }
+        ));
+
+        let (seq, data) = handle.request(Command::Pause).await.unwrap();
+        assert_eq!(seq, 3);
+        assert_eq!(data, ResponseData::Ack);
+
+        drop(handle);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -21,7 +21,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(feature = "client")]
-pub use client::{ClientError, ConnectOptions, DAEMON_BIN_ENV, DaemonClient};
+pub use client::{
+    ClientError, ConnectOptions, DAEMON_BIN_ENV, DaemonClient, DaemonHandle, EventStream,
+};
 pub use codec::{
     CodecError, FRAME_HEADER_BYTES, decode_payload, encode_frame, read_frame, write_frame,
 };
