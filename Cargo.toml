@@ -11,5 +11,6 @@ exclude = [
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.98"
 license = "MIT"
 authors = ["night0"]
