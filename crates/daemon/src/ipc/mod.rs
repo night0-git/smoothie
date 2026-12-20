@@ -1614,4 +1614,222 @@ mod tests {
             .unwrap();
         cleanup_endpoint(&endpoint);
     }
+
+    #[tokio::test]
+    async fn real_daemon_client_split_handles_concurrent_rpcs_events_and_shutdown() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("split-e2e");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        let mut opts = protocol::ConnectOptions::new(endpoint.clone(), true, "split-a");
+        opts.auto_spawn = false;
+        let (handle_a, mut events_a) = protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        let mut opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, "split-b");
+        opts_b.auto_spawn = false;
+        let (handle_b, mut events_b) = protocol::DaemonClient::connect_or_spawn(&opts_b)
+            .await
+            .unwrap()
+            .split();
+
+        // Fire concurrent RPCs from cloned handles on client A while client B listens for events.
+        let h1 = handle_a.clone();
+        let h2 = handle_a.clone();
+        let h3 = handle_a.clone();
+        let (r1, r2, r3) = tokio::join!(
+            h1.request(Command::ListDevices),
+            h2.request(Command::QueueAppend {
+                uris: vec![
+                    TrackUri::from("spotify:track:s1"),
+                    TrackUri::from("spotify:track:s2"),
+                ],
+            }),
+            h3.request(Command::GetHealthAndTelemetry),
+        );
+        assert!(matches!(r1.unwrap().1, ResponseData::Devices(_)));
+        assert!(matches!(r2.unwrap().1, ResponseData::QueueSummary(s) if s.manual_len == 2));
+        assert!(matches!(r3.unwrap().1, ResponseData::Health(_)));
+
+        // Both clients' EventStreams must observe the QueueChanged broadcast.
+        let saw_a = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events_a.next().await {
+                if matches!(ev, Event::QueueChanged(s) if s.manual_len == 2) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        let saw_b = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events_b.next().await {
+                if matches!(ev, Event::QueueChanged(s) if s.manual_len == 2) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(saw_a && saw_b);
+
+        // ShutdownDaemon closes both EventStreams cleanly and subsequent RPCs return Err.
+        let (_, ack) = handle_a.request(Command::ShutdownDaemon).await.unwrap();
+        assert_eq!(ack, ResponseData::Ack);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let eof_b = tokio::time::timeout(Duration::from_secs(2), async {
+            while events_b.next().await.is_some() {}
+        })
+        .await;
+        assert!(
+            eof_b.is_ok(),
+            "EventStream should reach clean EOF on shutdown"
+        );
+        assert!(handle_b.request(Command::GetSnapshot).await.is_err());
+
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn protocol_misuse_and_mid_flight_disconnects_do_not_disrupt_siblings() {
+        use tokio::io::AsyncWriteExt;
+
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("misuse");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        // Healthy sibling client stays attached throughout all misuse cases.
+        let mut opts = protocol::ConnectOptions::new(endpoint.clone(), true, "healthy-sibling");
+        opts.auto_spawn = false;
+        let (healthy, mut healthy_events) = protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        // 1. Sending Request before Hello returns structured InvalidArgument and closes cleanly.
+        {
+            let mut bad = IpcStream::connect(&endpoint).await.unwrap();
+            write_frame(
+                &mut bad,
+                &ClientFrame::Request {
+                    id: 7,
+                    cmd: Command::GetSnapshot,
+                },
+            )
+            .await
+            .unwrap();
+            let reply: ServerFrame = read_frame(&mut bad).await.unwrap().unwrap();
+            assert!(matches!(
+                reply,
+                ServerFrame::Response {
+                    id: 7,
+                    result: Err(IpcError::InvalidArgument { .. }),
+                    ..
+                }
+            ));
+        }
+
+        // 2. Duplicate Hello after handshake returns InvalidArgument, and session remains usable.
+        {
+            let (mut dup, _) = connect_and_hello(&endpoint, "dup-hello").await;
+            write_frame(
+                &mut dup,
+                &ClientFrame::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_name: "dup-hello".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+            let reply: ServerFrame = read_frame(&mut dup).await.unwrap().unwrap();
+            assert!(matches!(
+                reply,
+                ServerFrame::Response {
+                    id: 0,
+                    result: Err(IpcError::InvalidArgument { .. }),
+                    ..
+                }
+            ));
+            let (_, ok) = send_cmd(&mut dup, 1, Command::GetSnapshot).await;
+            assert!(matches!(ok, Ok(ResponseData::Snapshot(_))));
+        }
+
+        // 3. Truncated mid-frame write followed by abrupt disconnect must not disrupt daemon.
+        {
+            let mut broken = IpcStream::connect(&endpoint).await.unwrap();
+            broken.write_all(&100u32.to_be_bytes()).await.unwrap();
+            broken.write_all(&[1, 2, 3]).await.unwrap();
+            drop(broken);
+        }
+
+        // Healthy sibling can still issue mutations and receive broadcasts cleanly.
+        let (_, res) = healthy
+            .request(Command::QueueAppend {
+                uris: vec![TrackUri::from("spotify:track:survive1")],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(res, ResponseData::QueueSummary(s) if s.manual_len == 1));
+
+        let saw_event = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = healthy_events.next().await {
+                if matches!(ev, Event::QueueChanged(s) if s.manual_len == 1) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(saw_event);
+
+        assert_eq!(
+            healthy.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
 }
