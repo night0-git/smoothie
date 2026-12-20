@@ -78,6 +78,7 @@ pub async fn run_daemon_server<B, N>(
     );
     core.restore_cold_start_state();
     core.maybe_start_auto_sync().await;
+    core.maybe_start_initial_reconcile().await;
 
     let mut accept_shutdown = shutdown_tx.subscribe();
     let accept_actor_tx = actor_tx.clone();

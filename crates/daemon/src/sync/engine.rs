@@ -506,6 +506,19 @@ where
             }
         };
 
+        self.apply_reconciled_playback(remote);
+        Ok(())
+    }
+
+    /// Applies an asynchronous startup `GET /me/player` snapshot only if the engine is still
+    /// `Detached`, preventing late HTTP replies from overwriting live Soloist or client updates.
+    pub fn hydrate_if_detached(&mut self, remote: Option<crate::net::RemotePlayback>) {
+        if self.sync_state == SyncState::Detached && remote.is_some() {
+            self.apply_reconciled_playback(remote);
+        }
+    }
+
+    fn apply_reconciled_playback(&mut self, remote: Option<crate::net::RemotePlayback>) {
         match remote {
             None => {
                 self.playback.status = PlaybackStatus::Idle;
@@ -551,7 +564,6 @@ where
         }
 
         self.emit_playback_changed();
-        Ok(())
     }
 
     /// Starts playback of explicit `tracks` at `offset` and `position_ms`, syncing `QueueBuilder`.

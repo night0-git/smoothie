@@ -26,6 +26,7 @@ const MAX_SESSION_SNAPSHOTS_KEPT: usize = 50;
 pub(crate) enum InternalMsg {
     LibrarySync(LibrarySyncMsg),
     OAuthCompleted(Result<(), NetError>),
+    InitialPlaybackHydrated(Option<crate::net::RemotePlayback>),
 }
 
 /// Single-owner actor holding SQLite storage, playlist stages, sync engine, and event fan-out.
@@ -48,6 +49,7 @@ pub(crate) struct DaemonCore<B, N> {
     shutdown_tx: watch::Sender<bool>,
     sync_task: Option<tokio::task::JoinHandle<()>>,
     oauth_task: Option<tokio::task::JoinHandle<()>>,
+    reconcile_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl<B, N> DaemonCore<B, N>
@@ -108,6 +110,7 @@ where
             shutdown_tx,
             sync_task: None,
             oauth_task: None,
+            reconcile_task: None,
         }
     }
 
@@ -189,6 +192,29 @@ where
         if self.cfg.auto_sync_on_start && self.net.is_authenticated().await {
             let _ = self.trigger_library_sync(false);
         }
+    }
+
+    /// Spawns a non-blocking one-shot `GET /me/player` hydration when authenticated and `Detached`
+    /// so already-active remote Connect devices surface immediately without delaying IPC bind.
+    pub(crate) async fn maybe_start_initial_reconcile(&mut self) {
+        if self.sync.sync_state() == protocol::SyncState::Detached
+            && self.net.is_authenticated().await
+        {
+            self.spawn_initial_reconcile();
+        }
+    }
+
+    fn spawn_initial_reconcile(&mut self) {
+        if let Some(handle) = self.reconcile_task.take() {
+            handle.abort();
+        }
+        let net = self.net.clone();
+        let internal_tx = self.internal_tx.clone();
+        self.reconcile_task = Some(tokio::spawn(async move {
+            if let Ok(state) = net.get_playback_state(PriorityLane::Reconcile).await {
+                let _ = internal_tx.send(InternalMsg::InitialPlaybackHydrated(state));
+            }
+        }));
     }
 
     /// Routes `cmd` to an async utility service when enabled and matched, otherwise executes
@@ -556,6 +582,9 @@ where
                 #[cfg(feature = "utilities")]
                 self.utilities.on_authenticated();
                 let _ = self.trigger_library_sync(false);
+                if self.sync.sync_state() == protocol::SyncState::Detached {
+                    self.spawn_initial_reconcile();
+                }
             }
             InternalMsg::OAuthCompleted(Err(err)) => {
                 self.emit_event(Event::Notice {
@@ -564,6 +593,10 @@ where
                     message: format!("Spotify OAuth login failed: {err}"),
                     retry_after_secs: None,
                 });
+            }
+            InternalMsg::InitialPlaybackHydrated(remote) => {
+                self.sync.hydrate_if_detached(remote);
+                self.drain_sync_events();
             }
         }
     }
@@ -602,6 +635,9 @@ where
             handle.abort();
         }
         if let Some(handle) = self.oauth_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.reconcile_task.take() {
             handle.abort();
         }
         #[cfg(feature = "utilities")]
