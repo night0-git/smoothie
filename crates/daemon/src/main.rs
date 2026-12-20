@@ -10,7 +10,9 @@ use std::process::ExitCode;
 
 use daemon::ipc::{DEFAULT_OAUTH_REDIRECT_URI, DaemonConfig, run_daemon_server};
 use daemon::net::{AuthManager, SpotifyNetClient};
-use daemon::playback::{DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig};
+use daemon::playback::{
+    DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig, pair_soloist,
+};
 use daemon::store::Store;
 use protocol::{Endpoint, IpcListener, default_endpoint};
 use tokio::sync::watch;
@@ -20,10 +22,12 @@ struct CliArgs {
     data_dir: PathBuf,
     cache_dir: PathBuf,
     soloist_bin: Option<PathBuf>,
+    soloist_api_key: Option<String>,
     device_name: String,
     oauth_client_id: Option<String>,
     oauth_redirect_uri: String,
     enable_soloist: bool,
+    pair_soloist_only: bool,
     auto_sync_on_start: bool,
     show_help: bool,
 }
@@ -34,11 +38,13 @@ impl CliArgs {
         let mut data_dir = default_data_dir();
         let mut cache_dir = default_cache_dir();
         let mut soloist_bin = None;
+        let mut soloist_api_key = env::var("SPOTIFY_SOLOIST_KEY").ok();
         let mut device_name = "Smoothie".to_owned();
         let mut oauth_client_id = env::var("SPOTIFY_CLIENT_ID").ok();
         let mut oauth_redirect_uri = env::var("SPOTIFY_REDIRECT_URI")
             .unwrap_or_else(|_| DEFAULT_OAUTH_REDIRECT_URI.to_owned());
         let mut enable_soloist = true;
+        let mut pair_soloist_only = false;
         let mut auto_sync_on_start = true;
         let mut show_help = false;
 
@@ -64,6 +70,12 @@ impl CliArgs {
                 }
                 "--soloist-bin" => {
                     soloist_bin = Some(PathBuf::from(next_value(&mut args, "--soloist-bin")?));
+                }
+                "--soloist-key" => {
+                    soloist_api_key = Some(next_value(&mut args, "--soloist-key")?);
+                }
+                "--pair-soloist" => {
+                    pair_soloist_only = true;
                 }
                 "--device-name" => {
                     device_name = next_value(&mut args, "--device-name")?;
@@ -91,10 +103,12 @@ impl CliArgs {
             data_dir,
             cache_dir,
             soloist_bin,
+            soloist_api_key,
             device_name,
             oauth_client_id,
             oauth_redirect_uri,
             enable_soloist,
+            pair_soloist_only,
             auto_sync_on_start,
             show_help,
         })
@@ -117,6 +131,8 @@ fn print_usage() {
          \t--data-dir <PATH>      Data directory for SQLite DB, OAuth token, and Soloist state\n\
          \t--cache-dir <PATH>     Cache directory for Soloist audio cache\n\
          \t--soloist-bin <PATH>   Explicit path to the Soloist executable\n\
+         \t--soloist-key <KEY>    Soloist API key (fallback: SPOTIFY_SOLOIST_KEY)\n\
+         \t--pair-soloist         Run one-time Soloist ZeroConf pairing into --data-dir and exit\n\
          \t--device-name <NAME>   Spotify Connect device name (default: Smoothie)\n\
          \t--client-id <ID>       Spotify OAuth client ID (fallback: SPOTIFY_CLIENT_ID)\n\
          \t--redirect-uri <URI>   OAuth redirect URI (fallback: SPOTIFY_REDIRECT_URI)\n\
@@ -151,6 +167,17 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: CliArgs) -> Result<(), String> {
+    if cli.pair_soloist_only {
+        let mut soloist_cfg = SoloistConfig::with_dirs(
+            cli.data_dir.join("soloist-data"),
+            cli.cache_dir.join("soloist-cache"),
+        );
+        soloist_cfg.soloist_bin = cli.soloist_bin;
+        soloist_cfg.api_key = cli.soloist_api_key;
+        soloist_cfg.device_name = cli.device_name;
+        return pair_soloist(soloist_cfg).await.map_err(|e| e.to_string());
+    }
+
     // 1. Cold-start local storage and OAuth state before touching the network.
     let db_path = cli.data_dir.join("library.db");
     let token_path = cli.data_dir.join("webapi-token.json");
@@ -185,6 +212,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
             cli.cache_dir.join("soloist-cache"),
         );
         soloist_cfg.soloist_bin = cli.soloist_bin;
+        soloist_cfg.api_key = cli.soloist_api_key;
         soloist_cfg.device_name = cli.device_name;
 
         let backend_c = backend.clone();

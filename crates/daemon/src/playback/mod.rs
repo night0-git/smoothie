@@ -14,7 +14,9 @@ pub use backend::{
     BackendQueueSource, PlaybackBackend,
 };
 pub use deferred::DeferredBackend;
-pub use soloist::{SOLOIST_EXPIRED_EXIT_CODE, SoloistBackend, SoloistConfig, resolve_soloist_bin};
+pub use soloist::{
+    SOLOIST_EXPIRED_EXIT_CODE, SoloistBackend, SoloistConfig, pair_soloist, resolve_soloist_bin,
+};
 
 /// Errors produced when starting, controlling, or communicating with a playback backend.
 #[derive(Debug, Error)]
@@ -27,6 +29,9 @@ pub enum PlaybackError {
 
     #[error("soloist build has expired and must be updated")]
     Expired,
+
+    #[error("soloist API key was rejected by Spotify; verify SPOTIFY_SOLOIST_KEY and re-pair")]
+    InvalidApiKey,
 
     #[error("playback backend exited unexpectedly: {0}")]
     ExitedEarly(String),
@@ -58,7 +63,9 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
-    use crate::playback::soloist::{parse_expires_in_days, parse_ready_device_id};
+    use crate::playback::soloist::{
+        is_invalid_api_key_line, parse_expires_in_days, parse_ready_device_id,
+    };
 
     #[test]
     fn parses_soloist_stderr_device_id_and_expiry_days() {
@@ -81,6 +88,13 @@ mod tests {
         let expiry_ansi = "\x1b[33m05:20:46.184 I [f:128] client expires in 74 days\x1b[0m";
         assert_eq!(parse_expires_in_days(expiry_ansi), Some(74));
         assert_eq!(parse_expires_in_days("unrelated log line"), None);
+
+        assert!(is_invalid_api_key_line(
+            "\x1b[31m2026-12-20 18:09:22.171: login failed: make sure the API key is valid\x1b[0m"
+        ));
+        assert!(!is_invalid_api_key_line(
+            "pairing complete, credentials stored"
+        ));
     }
 
     #[tokio::test]

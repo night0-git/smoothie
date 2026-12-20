@@ -435,7 +435,9 @@ fn acquire_spawn_lock(path: &Path) -> Result<fs::File, ClientError> {
     Ok(file)
 }
 
-fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
+/// Resolves the `smoothied` executable path from explicit override, `SMOOTHIE_DAEMON_BIN`,
+/// sibling binary next to the current executable, or `PATH`.
+pub fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
     let env_bin = std::env::var_os(DAEMON_BIN_ENV).map(PathBuf::from);
     let current_exe = std::env::current_exe().ok();
     resolve_daemon_bin_from(explicit, env_bin.as_deref(), current_exe.as_deref())

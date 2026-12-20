@@ -34,6 +34,22 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    if let CliCommand::PairSoloist {
+        data_dir,
+        device_name,
+        soloist_bin,
+        api_key,
+    } = cli.command
+    {
+        return run_pair_soloist(
+            cli.daemon_bin.as_deref(),
+            data_dir.as_deref(),
+            device_name.as_deref(),
+            soloist_bin.as_deref(),
+            api_key.as_deref(),
+        );
+    }
+
     let (endpoint, custom_endpoint) = cli.resolve_endpoint();
     let mut opts = ConnectOptions::new(endpoint, custom_endpoint, "smoothie-ctl");
     // Never auto-spawn a brand-new daemon just to shut it down immediately.
@@ -128,9 +144,44 @@ async fn run_watch(client: &mut DaemonClient, as_json: bool) -> Result<(), Clien
     Ok(())
 }
 
+fn run_pair_soloist(
+    daemon_bin: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+    device_name: Option<&str>,
+    soloist_bin: Option<&std::path::Path>,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let bin = protocol::client::resolve_daemon_bin(daemon_bin);
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--pair-soloist");
+    if let Some(dir) = data_dir {
+        cmd.arg("--data-dir").arg(dir);
+    }
+    if let Some(name) = device_name {
+        cmd.arg("--device-name").arg(name);
+    }
+    if let Some(soloist) = soloist_bin {
+        cmd.arg("--soloist-bin").arg(soloist);
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        cmd.arg("--soloist-key").arg(key);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("soloist pairing failed ({status})"))
+    }
+}
+
 fn build_command(cmd: CliCommand) -> Result<Command, String> {
     match cmd {
-        CliCommand::Status | CliCommand::Watch | CliCommand::Doctor { .. } => unreachable!(),
+        CliCommand::Status
+        | CliCommand::Watch
+        | CliCommand::Doctor { .. }
+        | CliCommand::PairSoloist { .. } => unreachable!(),
         CliCommand::Health => Ok(Command::GetHealthAndTelemetry),
         CliCommand::Auth => Ok(Command::StartOAuthLogin),
         CliCommand::Shutdown => Ok(Command::ShutdownDaemon),

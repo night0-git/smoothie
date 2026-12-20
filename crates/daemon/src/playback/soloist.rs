@@ -15,7 +15,7 @@ use protocol::{
     RepeatMode, TrackSummary, TrackUri,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 use tokio_tungstenite::connect_async;
@@ -32,6 +32,7 @@ pub const SOLOIST_EXPIRED_EXIT_CODE: i32 = 10;
 
 const LISTENING_LINE: &str = "websocket server listening on ";
 const REGISTERED_LINE: &str = "hm://connect-state/v1/cluster";
+const INVALID_API_KEY_MARKER: &str = "make sure the API key is valid";
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const FETCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -355,6 +356,105 @@ impl PlaybackBackend for SoloistBackend {
     }
 }
 
+/// Stores the Soloist API key (when provided) and runs interactive `--pair` into `cfg.data_dir`.
+///
+/// Streams Soloist output to stderr and fails explicitly with `PlaybackError::InvalidApiKey` if
+/// Spotify rejects the API key during pairing.
+pub async fn pair_soloist(cfg: SoloistConfig) -> Result<(), PlaybackError> {
+    let bin = resolve_soloist_bin(cfg.soloist_bin.as_deref())?;
+    fs::create_dir_all(&cfg.data_dir)?;
+
+    if let Some(key) = cfg
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        let mut child = Command::new(&bin)
+            .args(["setup-api-key", "--data-dir"])
+            .arg(&cfg.data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| PlaybackError::SpawnFailed(format!("{}: {e}", bin.display())))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(key.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.shutdown().await?;
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            return Err(PlaybackError::ExitedEarly(format!(
+                "setup-api-key exited with {status}"
+            )));
+        }
+    }
+
+    eprintln!(
+        "Pairing Soloist as `{}` into {}...\nSelect `{}` in your Spotify app on the same network to finish pairing.",
+        cfg.device_name,
+        cfg.data_dir.display(),
+        cfg.device_name
+    );
+
+    let mut child = Command::new(&bin)
+        .args(["--device-name", &cfg.device_name, "--data-dir"])
+        .arg(&cfg.data_dir)
+        .arg("--pair")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| PlaybackError::SpawnFailed(format!("{}: {e}", bin.display())))?;
+
+    let invalid_key = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let flag = Arc::clone(&invalid_key);
+        readers.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if is_invalid_api_key_line(&line) {
+                    flag.store(true, Ordering::Release);
+                }
+                eprintln!("{line}");
+            }
+        }));
+    }
+    if let Some(err) = child.stderr.take() {
+        let flag = Arc::clone(&invalid_key);
+        readers.push(tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if is_invalid_api_key_line(&line) {
+                    flag.store(true, Ordering::Release);
+                }
+                eprintln!("{line}");
+            }
+        }));
+    }
+
+    let status = child.wait().await?;
+    for handle in readers {
+        let _ = handle.await;
+    }
+
+    if invalid_key.load(Ordering::Acquire) {
+        return Err(PlaybackError::InvalidApiKey);
+    }
+    if status.code() == Some(SOLOIST_EXPIRED_EXIT_CODE) {
+        return Err(PlaybackError::Expired);
+    }
+    if !status.success() {
+        return Err(PlaybackError::ExitedEarly(format!(
+            "soloist --pair exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
 /// Locates an installed Soloist binary using explicit path, `SOLOIST_BIN`, `PATH`, or known local
 /// state directories.
 pub fn resolve_soloist_bin(explicit: Option<&Path>) -> Result<PathBuf, PlaybackError> {
@@ -449,6 +549,13 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
         }
         if line.contains(REGISTERED_LINE) {
             rt.registered.store(true, Ordering::Release);
+        }
+        if is_invalid_api_key_line(&line) {
+            rt.registered.store(false, Ordering::Release);
+            let _ = rt.event_tx.send(BackendEvent::CommandFailed {
+                command: "auth".to_owned(),
+                message: "Soloist API key was rejected by Spotify; re-run `smoothie-ctl pair-soloist` with a valid key".to_owned(),
+            });
         }
         let mut ready_updated = false;
         if let Some(days) = parse_expires_in_days(&line)
@@ -571,6 +678,11 @@ fn strip_ansi(input: &str) -> String {
         }
     }
     out
+}
+
+/// Returns true when a Soloist log line indicates Spotify rejected the Soloist API key.
+pub(crate) fn is_invalid_api_key_line(line: &str) -> bool {
+    strip_ansi(line).contains(INVALID_API_KEY_MARKER)
 }
 
 /// Extracts `device_id=<id>` from Soloist's startup stderr `ready, ...` line.
