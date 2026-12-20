@@ -1435,6 +1435,164 @@ fn format_devices(devices: &[DeviceInfo]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::{
+        AlbumId, AlbumRef, ArtistId, ArtistRef, ClientFrame, ConnectOptions, DeviceId, Endpoint,
+        IpcListener, LibrarySyncState, PROTOCOL_VERSION, PlaybackState, PlaylistId,
+        PlaylistSummary, QueueSummary, ServerFrame, read_frame, write_frame,
+    };
+
+    fn synthetic_snapshot(oauth_ok: bool, http_429_count: u64) -> DaemonSnapshot {
+        DaemonSnapshot {
+            sync_state: SyncState::Detached,
+            playback: PlaybackState {
+                status: PlaybackStatus::Idle,
+                is_local_active: false,
+                active_device_id: None,
+                context_uri: None,
+                item: None,
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            },
+            queue: QueueSummary {
+                revision: 0,
+                current: None,
+                external_len: 0,
+                manual_len: 0,
+                context_len: 0,
+                loop_manual_only: false,
+                dirty: false,
+                can_undo: false,
+                can_redo: false,
+            },
+            playlist_count: 1,
+            track_count: 1,
+            library_sync: LibrarySyncState {
+                phase: LibrarySyncPhase::Idle,
+                synced_playlists: 1,
+                total_playlists: 1,
+                last_completed_ms: Some(1_700_000_000_000),
+            },
+            health: HealthTelemetry {
+                soloist_connected: true,
+                soloist_device_id: Some(DeviceId::from("local-dev")),
+                soloist_expires_in_days: Some(60),
+                oauth_authenticated: oauth_ok,
+                http_requests_total: 1,
+                http_bytes_rx: 256,
+                http_429_count,
+                background_in_flight: 0,
+            },
+        }
+    }
+
+    fn synthetic_track() -> TrackSummary {
+        TrackSummary {
+            uri: TrackUri::from("spotify:track:doc_1"),
+            linked_from_uri: None,
+            isrc: Some("US0002600009".to_owned()),
+            name: "Synthetic Track".to_owned(),
+            artists: vec![ArtistRef {
+                id: Some(ArtistId::from("art_1")),
+                name: "Artist One".to_owned(),
+            }],
+            album: AlbumRef {
+                id: Some(AlbumId::from("alb_1")),
+                name: "Album One".to_owned(),
+            },
+            duration_ms: 180_000,
+            explicit: false,
+            release_year: Some(2026),
+            cover_url: None,
+        }
+    }
+
+    async fn spawn_mock_doctor_server(
+        endpoint: &Endpoint,
+        oauth_ok: bool,
+        http_429_count: u64,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut listener = IpcListener::bind(endpoint).unwrap();
+        let snap = synthetic_snapshot(oauth_ok, http_429_count);
+        tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            let _: ClientFrame = read_frame(&mut stream).await.unwrap().unwrap();
+            let mut seq = 1u64;
+            write_frame(
+                &mut stream,
+                &ServerFrame::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_pid: 4242,
+                    seq,
+                    snapshot: Box::new(snap.clone()),
+                },
+            )
+            .await
+            .unwrap();
+
+            while let Ok(Some(ClientFrame::Request { id, cmd })) =
+                read_frame::<_, ClientFrame>(&mut stream).await
+            {
+                seq += 1;
+                let (result, emit_sync_done) = match cmd {
+                    Command::GetHealthAndTelemetry => {
+                        (Ok(ResponseData::Health(snap.health.clone())), false)
+                    }
+                    Command::ListDevices => (
+                        Ok(ResponseData::Devices(vec![DeviceInfo {
+                            id: DeviceId::from("local-dev"),
+                            name: "Smoothie".to_owned(),
+                            device_type: "Computer".to_owned(),
+                            is_active: false,
+                            is_local: true,
+                            is_restricted: false,
+                            volume_pct: Some(50),
+                        }])),
+                        false,
+                    ),
+                    Command::TriggerLibrarySync { .. } => (Ok(ResponseData::Ack), true),
+                    Command::ListPlaylists => (
+                        Ok(ResponseData::Playlists(vec![PlaylistSummary {
+                            id: PlaylistId::from("pl_doc"),
+                            name: "Synthetic Mix".to_owned(),
+                            owner_name: "synthetic_user".to_owned(),
+                            snapshot_id: "snap_doc".to_owned(),
+                            track_count: 1,
+                            public: Some(false),
+                            collaborative: false,
+                            locked: false,
+                            playback_prefs: None,
+                            cover_url: None,
+                        }])),
+                        false,
+                    ),
+                    Command::GetPlaylistTracks { .. } | Command::SearchLibrary { .. } => {
+                        (Ok(ResponseData::Tracks(vec![synthetic_track()])), false)
+                    }
+                    _ => (Ok(ResponseData::Ack), false),
+                };
+
+                let _ = write_frame(&mut stream, &ServerFrame::Response { id, seq, result }).await;
+                if emit_sync_done {
+                    seq += 1;
+                    let _ = write_frame(
+                        &mut stream,
+                        &ServerFrame::Event {
+                            seq,
+                            event: Event::LibrarySyncProgress(LibrarySyncState {
+                                phase: LibrarySyncPhase::Idle,
+                                synced_playlists: 1,
+                                total_playlists: 1,
+                                last_completed_ms: Some(1_700_000_000_000),
+                            }),
+                        },
+                    )
+                    .await;
+                }
+            }
+        })
+    }
 
     #[test]
     fn parses_doctor_stage_lists() {
@@ -1444,5 +1602,55 @@ mod tests {
             vec![DoctorStage::Health, DoctorStage::Sync]
         );
         assert!(DoctorStage::parse_list("invalid").is_err());
+    }
+
+    #[tokio::test]
+    async fn doctor_passes_healthy_mock_daemon_and_flags_failures() {
+        let dir = std::env::temp_dir().join(format!("smoothie-ctl-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Healthy daemon passes default safe stages (`health,sync`).
+        let ok_ep = Endpoint::UnixSocket(dir.join("ok.sock"));
+        let srv_ok = spawn_mock_doctor_server(&ok_ep, true, 0).await;
+        let mut opts = ConnectOptions::new(ok_ep, true, "doctor-test");
+        opts.auto_spawn = false;
+        let client = DaemonClient::connect_or_spawn(&opts).await.unwrap();
+        let res = run_doctor(
+            client,
+            DoctorOptions {
+                stages: DoctorStage::SAFE_DEFAULT.to_vec(),
+                remote_device: None,
+                as_json: true,
+                no_fail_exit: false,
+            },
+        )
+        .await;
+        assert!(res.is_ok(), "healthy doctor run should pass: {res:?}");
+        srv_ok.abort();
+
+        // 2. Unauthenticated daemon with 429s returns Err unless no_fail_exit is set.
+        let bad_ep = Endpoint::UnixSocket(dir.join("bad.sock"));
+        let srv_bad = spawn_mock_doctor_server(&bad_ep, false, 2).await;
+        let mut bad_opts = ConnectOptions::new(bad_ep, true, "doctor-test-bad");
+        bad_opts.auto_spawn = false;
+        let bad_client = DaemonClient::connect_or_spawn(&bad_opts).await.unwrap();
+        let bad_res = run_doctor(
+            bad_client,
+            DoctorOptions {
+                stages: vec![DoctorStage::Health],
+                remote_device: None,
+                as_json: true,
+                no_fail_exit: false,
+            },
+        )
+        .await;
+        assert!(
+            bad_res.is_err(),
+            "doctor should fail on oauth=false and 429s"
+        );
+        srv_bad.abort();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
