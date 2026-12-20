@@ -800,4 +800,51 @@ mod tests {
             vec![NoticeCode::SoloistExpiringSoon, NoticeCode::SoloistExpired]
         );
     }
+
+    #[tokio::test]
+    async fn detached_playback_skips_unlogged_local_device_id() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        // Before Soloist reports logged_in=true, Detached play must omit device_id
+        // rather than targeting an unregistered local UUID.
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: false,
+                is_active: false,
+            })
+            .await;
+        engine
+            .play_tracks(vec![mk_track("t1")], 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(net.state.lock().unwrap().play_uris_calls[0].0, None);
+
+        // Once Soloist reports logged_in=true, Detached play can target local-dev.
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+        engine
+            .play_tracks(vec![mk_track("t2")], 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            net.state.lock().unwrap().play_uris_calls[1]
+                .0
+                .as_ref()
+                .map(DeviceId::as_str),
+            Some("local-dev")
+        );
+    }
 }

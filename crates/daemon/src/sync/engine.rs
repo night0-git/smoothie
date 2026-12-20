@@ -38,6 +38,7 @@ pub struct SyncEngine<B, N> {
     suppressing_broadcasts: bool,
     scratch_playlist_id: Option<PlaylistId>,
     expiry_warning_emitted: bool,
+    backend_logged_in: bool,
     event_tx: mpsc::UnboundedSender<Event>,
 }
 
@@ -75,6 +76,7 @@ where
             suppressing_broadcasts: false,
             scratch_playlist_id,
             expiry_warning_emitted: false,
+            backend_logged_in: false,
             event_tx,
         }
     }
@@ -222,6 +224,7 @@ where
                 logged_in,
                 is_active,
             } => {
+                self.backend_logged_in = logged_in || is_active;
                 if !logged_in {
                     self.emit_always(Event::Notice {
                         level: NoticeLevel::Warning,
@@ -252,6 +255,7 @@ where
                 self.playback.repeat = snap.repeat;
 
                 if snap.is_active {
+                    self.backend_logged_in = true;
                     self.playback.active_device_id = self.backend.device_id();
                     if self.sync_state != SyncState::TransferringOut {
                         self.set_sync_state(SyncState::LocalActive);
@@ -336,6 +340,7 @@ where
                 });
             }
             BackendEvent::Expired => {
+                self.backend_logged_in = false;
                 self.playback.is_local_active = false;
                 self.set_sync_state(SyncState::Detached);
                 self.emit_always(Event::Notice {
@@ -346,6 +351,7 @@ where
                 });
             }
             BackendEvent::Disconnected { reason } => {
+                self.backend_logged_in = false;
                 self.playback.is_local_active = false;
                 self.set_sync_state(SyncState::Detached);
                 self.emit_always(Event::Notice {
@@ -1049,14 +1055,18 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.device_id()
         } else {
-            self.playback
-                .active_device_id
-                .clone()
-                .or_else(|| self.backend.device_id())
+            self.playback.active_device_id.clone().or_else(|| {
+                if self.backend_logged_in {
+                    self.backend.device_id()
+                } else {
+                    None
+                }
+            })
         }
     }
 
     fn apply_local_active_confirmed(&mut self) {
+        self.backend_logged_in = true;
         self.playback.is_local_active = true;
         self.playback.active_device_id = self.backend.device_id();
         self.set_sync_state(SyncState::LocalActive);
