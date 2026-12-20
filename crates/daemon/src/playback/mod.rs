@@ -67,10 +67,19 @@ mod tests {
             parse_ready_device_id(ready).as_ref().map(DeviceId::as_str),
             Some("a7fb138c-c8de-421a-a984-eba7c1e01568")
         );
+        let ready_ansi = "\x1b[32m05:20:46.235 I [main] ready, device_name=Smoothie device_id=00000000-0000-0000-0000-000000000001\x1b[0m";
+        assert_eq!(
+            parse_ready_device_id(ready_ansi)
+                .as_ref()
+                .map(DeviceId::as_str),
+            Some("00000000-0000-0000-0000-000000000001")
+        );
         assert!(parse_ready_device_id("starting up without ready marker").is_none());
 
         let expiry = "05:20:46.184 I [f:128] client expires in 75 days";
         assert_eq!(parse_expires_in_days(expiry), Some(75));
+        let expiry_ansi = "\x1b[33m05:20:46.184 I [f:128] client expires in 74 days\x1b[0m";
+        assert_eq!(parse_expires_in_days(expiry_ansi), Some(74));
         assert_eq!(parse_expires_in_days("unrelated log line"), None);
     }
 

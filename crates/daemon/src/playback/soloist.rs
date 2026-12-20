@@ -526,14 +526,34 @@ async fn spawn_ws_loop(
     Ok(task)
 }
 
+/// Strips ANSI CSI escape sequences (such as `\x1b[0m`) from Soloist's colored stderr logs.
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq in chars.by_ref() {
+                if ('@'..='~').contains(&seq) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Extracts `device_id=<id>` from Soloist's startup stderr `ready, ...` line.
 pub(crate) fn parse_ready_device_id(line: &str) -> Option<DeviceId> {
-    if !line.contains("ready,") {
+    let clean = strip_ansi(line);
+    if !clean.contains("ready,") {
         return None;
     }
-    let idx = line.find("device_id=")?;
-    let tail = &line[idx + "device_id=".len()..];
-    let id = tail.split_whitespace().next()?.trim();
+    let idx = clean.find("device_id=")?;
+    let tail = &clean[idx + "device_id=".len()..];
+    let id = tail.split_whitespace().next()?.trim_end_matches(',');
     if id.is_empty() {
         None
     } else {
@@ -543,8 +563,9 @@ pub(crate) fn parse_ready_device_id(line: &str) -> Option<DeviceId> {
 
 /// Extracts remaining lifetime days from Soloist's `client expires in <N> days` log line.
 pub(crate) fn parse_expires_in_days(line: &str) -> Option<i32> {
-    let idx = line.find("client expires in ")?;
-    let tail = &line[idx + "client expires in ".len()..];
+    let clean = strip_ansi(line);
+    let idx = clean.find("client expires in ")?;
+    let tail = &clean[idx + "client expires in ".len()..];
     let num = tail.split_whitespace().next()?;
     num.parse::<i32>().ok()
 }
