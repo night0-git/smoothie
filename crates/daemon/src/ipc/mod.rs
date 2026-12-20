@@ -301,6 +301,8 @@ mod tests {
         fetch_items_calls: usize,
         write_plan_calls: usize,
         play_context_calls: Vec<(ContextUri, Option<usize>, u64)>,
+        remote_playback: Option<RemotePlayback>,
+        volume_disallowed: bool,
     }
 
     #[derive(Clone, Default)]
@@ -339,7 +341,7 @@ mod tests {
             &self,
             _lane: PriorityLane,
         ) -> Result<Option<RemotePlayback>, NetError> {
-            Ok(None)
+            Ok(self.state.lock().unwrap().remote_playback.clone())
         }
 
         async fn get_player_queue(&self, _lane: PriorityLane) -> Result<RemoteQueue, NetError> {
@@ -411,6 +413,12 @@ mod tests {
             _device_id: Option<&DeviceId>,
             _pct: u8,
         ) -> Result<(), NetError> {
+            if self.state.lock().unwrap().volume_disallowed {
+                return Err(NetError::Api {
+                    status: 403,
+                    message: "VOLUME_CONTROL_DISALLOW".to_owned(),
+                });
+            }
             Ok(())
         }
 
@@ -1127,6 +1135,479 @@ mod tests {
         }
 
         let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn full_protocol_command_matrix_and_error_paths() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+
+        // Seed two synthetic playlists and an active remote playback session on phone-dev.
+        {
+            let mut st = net.state.lock().unwrap();
+            st.playlists = vec![
+                RemotePlaylistMeta {
+                    meta: PlaylistWriteMeta {
+                        id: PlaylistId::from("pl_alpha"),
+                        name: "Alpha Mix".to_owned(),
+                        owner_name: "synthetic_user".to_owned(),
+                        snapshot_id: "snap_a1".to_owned(),
+                        public: Some(false),
+                        collaborative: false,
+                        cover_url: None,
+                    },
+                    track_count: 2,
+                },
+                RemotePlaylistMeta {
+                    meta: PlaylistWriteMeta {
+                        id: PlaylistId::from("pl_beta"),
+                        name: "Beta Mix".to_owned(),
+                        owner_name: "synthetic_user".to_owned(),
+                        snapshot_id: "snap_b1".to_owned(),
+                        public: Some(false),
+                        collaborative: false,
+                        cover_url: None,
+                    },
+                    track_count: 1,
+                },
+            ];
+            st.playlist_tracks.insert(
+                PlaylistId::from("pl_alpha"),
+                vec![
+                    StoredPlaylistTrack {
+                        track: mk_track("m1", "First Synthetic", "art_1", "Artist One"),
+                        added_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                    },
+                    StoredPlaylistTrack {
+                        track: mk_track("m2", "Second Synthetic", "art_2", "Artist Two"),
+                        added_at: Some("2026-01-02T00:00:00Z".to_owned()),
+                    },
+                ],
+            );
+            st.playlist_tracks.insert(
+                PlaylistId::from("pl_beta"),
+                vec![StoredPlaylistTrack {
+                    track: mk_track("m3", "Third Synthetic", "art_3", "Artist Three"),
+                    added_at: Some("2026-01-03T00:00:00Z".to_owned()),
+                }],
+            );
+            st.remote_playback = Some(RemotePlayback {
+                device: Some(DeviceInfo {
+                    id: DeviceId::from("phone-dev"),
+                    name: "Phone".to_owned(),
+                    device_type: "Smartphone".to_owned(),
+                    is_active: true,
+                    is_local: false,
+                    is_restricted: false,
+                    volume_pct: Some(65),
+                }),
+                is_playing: true,
+                progress_ms: 12_000,
+                timestamp_ms: 1_700_000_000_000,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_alpha")),
+                item: Some(mk_track("m1", "First Synthetic", "art_1", "Artist One")),
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            });
+        }
+
+        let endpoint = temp_endpoint("matrix");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let mut cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        cfg.sync.transfer_cooldown = Duration::from_secs(60);
+
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend.clone(),
+            net.clone(),
+            cfg,
+            shutdown_tx.clone(),
+        ));
+
+        let (mut client, welcome_seq) = connect_and_hello(&endpoint, "matrix-client").await;
+        let mut last_seq = welcome_seq;
+        let mut req_id = 1u64;
+
+        macro_rules! call_ok {
+            ($cmd:expr) => {{
+                let id = req_id;
+                req_id += 1;
+                let (seq, res) = send_cmd(&mut client, id, $cmd).await;
+                assert!(
+                    seq >= last_seq,
+                    "response seq must be monotonic: {seq} < {last_seq}"
+                );
+                last_seq = seq;
+                res.expect("command should succeed")
+            }};
+        }
+
+        macro_rules! call_err {
+            ($cmd:expr) => {{
+                let id = req_id;
+                req_id += 1;
+                let (seq, res) = send_cmd(&mut client, id, $cmd).await;
+                assert!(
+                    seq >= last_seq,
+                    "error response seq must be monotonic: {seq} < {last_seq}"
+                );
+                last_seq = seq;
+                res.expect_err("command should fail")
+            }};
+        }
+
+        // 1. Cold-start async remote hydration should transition Detached -> RemoteActive.
+        let hydrated = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match send_cmd(&mut client, req_id, Command::GetSnapshot).await.1 {
+                    Ok(ResponseData::Snapshot(s))
+                        if s.sync_state == protocol::SyncState::RemoteActive =>
+                    {
+                        req_id += 1;
+                        return s;
+                    }
+                    _ => {
+                        req_id += 1;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("startup hydration should reach RemoteActive");
+        assert_eq!(
+            hydrated
+                .playback
+                .active_device_id
+                .as_ref()
+                .map(DeviceId::as_str),
+            Some("phone-dev")
+        );
+
+        // 2. System, Health, Auth error path, and ListDevices is_local tagging.
+        assert!(matches!(
+            call_ok!(Command::GetHealthAndTelemetry),
+            ResponseData::Health(h) if h.oauth_authenticated && h.soloist_connected
+        ));
+        assert!(matches!(
+            call_err!(Command::StartOAuthLogin),
+            IpcError::InvalidArgument { .. }
+        ));
+        match call_ok!(Command::ListDevices) {
+            ResponseData::Devices(devs) => {
+                assert_eq!(devs.len(), 2);
+                assert!(
+                    devs.iter()
+                        .any(|d| d.id.as_str() == "local-dev" && d.is_local)
+                );
+                assert!(
+                    devs.iter()
+                        .any(|d| d.id.as_str() == "phone-dev" && !d.is_local)
+                );
+            }
+            other => panic!("expected Devices, got {other:?}"),
+        }
+
+        // 3. ReconcileNow returns Ack, and remote volume 403 surfaces cleanly.
+        assert_eq!(call_ok!(Command::ReconcileNow), ResponseData::Ack);
+        net.state.lock().unwrap().volume_disallowed = true;
+        assert!(matches!(
+            call_err!(Command::SetVolume { pct: 40 }),
+            IpcError::BackendUnavailable { .. }
+        ));
+        net.state.lock().unwrap().volume_disallowed = false;
+
+        // 4. Remote transport commands.
+        assert_eq!(
+            call_ok!(Command::PlayTracks {
+                uris: vec![
+                    TrackUri::from("spotify:track:m1"),
+                    TrackUri::from("spotify:track:m2"),
+                ],
+                offset: 0,
+                position_ms: 0,
+            }),
+            ResponseData::Ack
+        );
+        assert_eq!(call_ok!(Command::Pause), ResponseData::Ack);
+        assert_eq!(call_ok!(Command::Resume), ResponseData::Ack);
+        assert_eq!(call_ok!(Command::TogglePlay), ResponseData::Ack);
+        assert_eq!(call_ok!(Command::Next), ResponseData::Ack);
+        assert_eq!(call_ok!(Command::Prev), ResponseData::Ack);
+        assert_eq!(
+            call_ok!(Command::Seek { position_ms: 5_000 }),
+            ResponseData::Ack
+        );
+        assert_eq!(call_ok!(Command::SetVolume { pct: 55 }), ResponseData::Ack);
+        assert_eq!(
+            call_ok!(Command::SetShuffle { enabled: true }),
+            ResponseData::Ack
+        );
+        assert_eq!(
+            call_ok!(Command::SetRepeat {
+                mode: RepeatMode::Context
+            }),
+            ResponseData::Ack
+        );
+
+        // 5. ClaimLocal -> LocalActive (gated on backend DeviceChanged), then Queue full command set.
+        assert_eq!(call_ok!(Command::ClaimLocal), ResponseData::Ack);
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::DeviceChanged { is_active: true });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let id = req_id;
+                req_id += 1;
+                if let Ok(ResponseData::Snapshot(s)) =
+                    send_cmd(&mut client, id, Command::GetSnapshot).await.1
+                    && s.sync_state == protocol::SyncState::LocalActive
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ClaimLocal should settle to LocalActive");
+        assert!(matches!(
+            call_ok!(Command::QueueAppend {
+                uris: vec![TrackUri::from("spotify:track:m2")]
+            }),
+            ResponseData::QueueSummary(s) if s.manual_len == 1
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueInsertNext {
+                uris: vec![TrackUri::from("spotify:track:m3")]
+            }),
+            ResponseData::QueueSummary(s) if s.manual_len == 2
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueMove { from: 0, to: 1 }),
+            ResponseData::QueueSummary(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueTransform {
+                ops: vec![BuilderOp::Reverse]
+            }),
+            ResponseData::QueueSummary(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueSetLoopManual { enabled: true }),
+            ResponseData::QueueSummary(s) if s.loop_manual_only
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueUndo),
+            ResponseData::QueueSummary(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueRedo),
+            ResponseData::QueueSummary(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueRemove { indices: vec![0] }),
+            ResponseData::QueueSummary(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::GetQueueSlice {
+                offset: 0,
+                limit: 10
+            }),
+            ResponseData::QueueSlice(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueClearExternal),
+            ResponseData::QueueSummary(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::QueueSaveAsPlaylist {
+                name: "Saved Synthetic".to_owned(),
+                public: false,
+            }),
+            ResponseData::PlaylistCreated(_)
+        ));
+
+        // 6. Transfer cooldown guard: immediate TransferTo after ClaimLocal returns TransferInFlight.
+        assert!(matches!(
+            call_err!(Command::TransferTo {
+                device_id: DeviceId::from("phone-dev"),
+                handoff_queue: true,
+            }),
+            IpcError::TransferInFlight
+        ));
+
+        // 7. Session snapshots list & NotFound resume path.
+        assert!(matches!(
+            call_ok!(Command::ListSessionSnapshots),
+            ResponseData::SessionSnapshots(_)
+        ));
+        assert!(matches!(
+            call_err!(Command::ResumeSessionSnapshot {
+                id: protocol::SnapshotId(999_999)
+            }),
+            IpcError::NotFound { .. }
+        ));
+
+        // 8. Library sync, playlists, tracks, search, context prefs, and full staging lifecycle.
+        assert_eq!(
+            call_ok!(Command::TriggerLibrarySync { force_full: false }),
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let id = req_id;
+                req_id += 1;
+                if let Ok(ResponseData::Playlists(pls)) =
+                    send_cmd(&mut client, id, Command::ListPlaylists).await.1
+                    && pls.len() >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("library sync should populate playlists");
+
+        assert!(matches!(
+            call_ok!(Command::GetPlaylistTracks {
+                playlist_id: PlaylistId::from("pl_alpha")
+            }),
+            ResponseData::Tracks(ts) if ts.len() == 2
+        ));
+        assert!(matches!(
+            call_ok!(Command::SearchLibrary {
+                query: "Synthetic".to_owned(),
+                limit: 10
+            }),
+            ResponseData::Tracks(ts) if !ts.is_empty()
+        ));
+
+        let ctx_uri = ContextUri::from("spotify:playlist:pl_alpha");
+        let prefs = ContextPlaybackPrefs {
+            shuffle: true,
+            repeat: RepeatMode::Track,
+            last_track_uri: None,
+            last_position_ms: 0,
+            has_saved_queue: false,
+        };
+        assert_eq!(
+            call_ok!(Command::SetContextPrefs {
+                context_uri: ctx_uri.clone(),
+                prefs: prefs.clone(),
+            }),
+            ResponseData::Ack
+        );
+        assert!(matches!(
+            call_ok!(Command::GetContextPrefs {
+                context_uri: ctx_uri.clone()
+            }),
+            ResponseData::ContextPrefs(Some(p)) if p.shuffle && p.repeat == RepeatMode::Track
+        ));
+        assert_eq!(
+            call_ok!(Command::PlayContext {
+                context_uri: ctx_uri,
+                offset: Some(0),
+                position_ms: 0,
+                resume_saved: false,
+                apply_saved_prefs: true,
+            }),
+            ResponseData::Ack
+        );
+
+        // Staging: lock enforcement, transform, set op, undo/redo, preview, commit, discard.
+        assert_eq!(
+            call_ok!(Command::SetPlaylistLocked {
+                playlist_id: PlaylistId::from("pl_alpha"),
+                locked: true,
+            }),
+            ResponseData::Ack
+        );
+        let stage_id = match call_ok!(Command::StageOpen {
+            playlist_id: PlaylistId::from("pl_alpha")
+        }) {
+            ResponseData::Stage(s) => s.stage_id,
+            other => panic!("expected Stage, got {other:?}"),
+        };
+        assert!(matches!(
+            call_ok!(Command::StageGetTracks {
+                stage_id,
+                offset: 0,
+                limit: 10
+            }),
+            ResponseData::Tracks(ts) if ts.len() == 2
+        ));
+        assert!(matches!(
+            call_ok!(Command::StageTransform {
+                stage_id,
+                ops: vec![BuilderOp::Reverse]
+            }),
+            ResponseData::Stage(_)
+        ));
+        assert!(matches!(
+            call_ok!(Command::StageSetOp {
+                stage_id,
+                op: protocol::PlaylistSetOp::Merge,
+                other_playlist_id: PlaylistId::from("pl_beta"),
+            }),
+            ResponseData::Stage(s) if s.track_count == 3
+        ));
+        assert!(matches!(
+            call_ok!(Command::StageUndo { stage_id }),
+            ResponseData::Stage(s) if s.track_count == 2
+        ));
+        assert!(matches!(
+            call_ok!(Command::StageRedo { stage_id }),
+            ResponseData::Stage(s) if s.track_count == 3
+        ));
+        assert!(matches!(
+            call_ok!(Command::StagePreviewDiff { stage_id }),
+            ResponseData::StageDiff(_)
+        ));
+        assert!(matches!(
+            call_err!(Command::StageCommit { stage_id }),
+            IpcError::PlaylistLocked { .. }
+        ));
+        assert_eq!(
+            call_ok!(Command::SetPlaylistLocked {
+                playlist_id: PlaylistId::from("pl_alpha"),
+                locked: false,
+            }),
+            ResponseData::Ack
+        );
+        assert_eq!(
+            call_ok!(Command::StageCommit { stage_id }),
+            ResponseData::Ack
+        );
+
+        let discard_id = match call_ok!(Command::StageOpen {
+            playlist_id: PlaylistId::from("pl_beta")
+        }) {
+            ResponseData::Stage(s) => s.stage_id,
+            other => panic!("expected Stage, got {other:?}"),
+        };
+        assert_eq!(
+            call_ok!(Command::StageDiscard {
+                stage_id: discard_id
+            }),
+            ResponseData::Ack
+        );
+
+        // 9. Graceful shutdown via IPC.
+        assert_eq!(call_ok!(Command::ShutdownDaemon), ResponseData::Ack);
+        assert!(last_seq > 0 && req_id > 1);
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
