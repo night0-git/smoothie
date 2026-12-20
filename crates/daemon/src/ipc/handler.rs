@@ -8,7 +8,7 @@ use protocol::{
     LibrarySyncPhase, LibrarySyncState, NoticeCode, NoticeLevel, PlaylistId, PlaylistSummary,
     QueueLayer, ResponseData, TrackSummary, TrackUri,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::builder::{StageManager, plan_naive_replace, track_matches_uri_or_relink};
 use crate::ipc::sync_library::{LibrarySyncMsg, spawn_library_sync};
@@ -35,6 +35,8 @@ pub(crate) struct DaemonCore<B, N> {
     sync: SyncEngine<B, N>,
     sync_event_rx: mpsc::UnboundedReceiver<Event>,
     net: N,
+    #[cfg(feature = "utilities")]
+    utilities: crate::utilities::UtilityHub<N>,
     cfg: DaemonConfig,
     library_sync: LibrarySyncState,
     library_sync_running: bool,
@@ -62,6 +64,9 @@ where
         seq: Arc<AtomicU64>,
         broadcast_tx: broadcast::Sender<(u64, Event)>,
         internal_tx: mpsc::UnboundedSender<InternalMsg>,
+        #[cfg(feature = "utilities")] utility_tx: mpsc::UnboundedSender<
+            crate::utilities::UtilityMsg,
+        >,
         shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let scratch_id = store.get_scratch_playlist_id().ok().flatten();
@@ -75,12 +80,18 @@ where
             sync_event_tx,
         );
 
+        #[cfg(feature = "utilities")]
+        let utilities =
+            crate::utilities::UtilityHub::new(net.clone(), cfg.utilities.clone(), utility_tx);
+
         Self {
             store,
             stages: StageManager::new(),
             sync,
             sync_event_rx,
             net,
+            #[cfg(feature = "utilities")]
+            utilities,
             cfg,
             library_sync: LibrarySyncState {
                 phase: LibrarySyncPhase::Idle,
@@ -178,6 +189,26 @@ where
         if self.cfg.auto_sync_on_start && self.net.is_authenticated().await {
             let _ = self.trigger_library_sync(false);
         }
+    }
+
+    /// Routes `cmd` to an async utility service when enabled and matched, otherwise executes
+    /// it directly on the core actor and replies on `reply`.
+    ///
+    /// Returns `true` when `Command::ShutdownDaemon` requested daemon exit.
+    pub(crate) async fn dispatch_command(
+        &mut self,
+        cmd: Command,
+        reply: oneshot::Sender<(u64, Result<ResponseData, IpcError>)>,
+    ) -> bool {
+        #[cfg(feature = "utilities")]
+        let (cmd, reply) = match self.utilities.try_dispatch(cmd, self.current_seq(), reply) {
+            Ok(()) => return false,
+            Err(unhandled) => unhandled,
+        };
+
+        let (reply_seq, res, should_shutdown) = self.handle_command(cmd).await;
+        let _ = reply.send((reply_seq, res));
+        should_shutdown
     }
 
     /// Executes one client `Command` and returns `(reply_seq, result, should_shutdown)`.
@@ -522,6 +553,8 @@ where
                     message: "Spotify OAuth authentication succeeded".to_owned(),
                     retry_after_secs: None,
                 });
+                #[cfg(feature = "utilities")]
+                self.utilities.on_authenticated();
                 let _ = self.trigger_library_sync(false);
             }
             InternalMsg::OAuthCompleted(Err(err)) => {
@@ -533,6 +566,11 @@ where
                 });
             }
         }
+    }
+
+    #[cfg(feature = "utilities")]
+    pub(crate) fn handle_utility_msg(&mut self, msg: crate::utilities::UtilityMsg) {
+        match msg {}
     }
 
     /// Persists active queue checkpoint, context resume state, and prunes old snapshots.
@@ -566,6 +604,8 @@ where
         if let Some(handle) = self.oauth_task.take() {
             handle.abort();
         }
+        #[cfg(feature = "utilities")]
+        self.utilities.shutdown();
         self.sync.backend().shutdown().await;
     }
 

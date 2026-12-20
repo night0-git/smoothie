@@ -57,6 +57,10 @@ pub async fn run_daemon_server<B, N>(
     let seq = Arc::new(AtomicU64::new(0));
     let (broadcast_tx, _) = broadcast::channel::<(u64, Event)>(cfg.broadcast_capacity.max(1));
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalMsg>();
+    #[cfg(feature = "utilities")]
+    let (utility_tx, mut utility_rx) = mpsc::unbounded_channel::<crate::utilities::UtilityMsg>();
+    #[cfg(not(feature = "utilities"))]
+    let mut utility_rx = ();
     let (actor_tx, mut actor_rx) = mpsc::unbounded_channel::<ActorReq>();
 
     let mut backend_rx = backend.subscribe();
@@ -68,6 +72,8 @@ pub async fn run_daemon_server<B, N>(
         Arc::clone(&seq),
         broadcast_tx.clone(),
         internal_tx,
+        #[cfg(feature = "utilities")]
+        utility_tx,
         shutdown_tx.clone(),
     );
     core.restore_cold_start_state();
@@ -128,8 +134,7 @@ pub async fn run_daemon_server<B, N>(
                         let _ = reply.send(pair);
                     }
                     ActorReq::Command { cmd, reply } => {
-                        let (reply_seq, res, should_shutdown) = core.handle_command(cmd).await;
-                        let _ = reply.send((reply_seq, res));
+                        let should_shutdown = core.dispatch_command(cmd, reply).await;
                         if should_shutdown {
                             core.trigger_shutdown();
                             break;
@@ -139,6 +144,12 @@ pub async fn run_daemon_server<B, N>(
             }
             Some(msg) = internal_rx.recv() => {
                 core.handle_internal(msg);
+            }
+            Some(msg) = recv_utility(&mut utility_rx) => {
+                #[cfg(feature = "utilities")]
+                core.handle_utility_msg(msg);
+                #[cfg(not(feature = "utilities"))]
+                match msg {}
             }
             ev = backend_rx.recv(), if backend_open => {
                 match ev {
@@ -156,6 +167,18 @@ pub async fn run_daemon_server<B, N>(
 
     let _ = accept_task.await;
     core.shutdown().await;
+}
+
+#[cfg(feature = "utilities")]
+async fn recv_utility(
+    rx: &mut mpsc::UnboundedReceiver<crate::utilities::UtilityMsg>,
+) -> Option<crate::utilities::UtilityMsg> {
+    rx.recv().await
+}
+
+#[cfg(not(feature = "utilities"))]
+async fn recv_utility(_rx: &mut ()) -> Option<std::convert::Infallible> {
+    std::future::pending().await
 }
 
 async fn handle_client_connection(

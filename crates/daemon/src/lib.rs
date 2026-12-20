@@ -9,3 +9,5 @@ pub mod net;
 pub mod playback;
 pub mod store;
 pub mod sync;
+#[cfg(feature = "utilities")]
+pub mod utilities;

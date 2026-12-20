@@ -14,6 +14,11 @@ path = "src/lib.rs"
 name = "smoothied"
 path = "src/main.rs"
 
+[features]
+default = ["utilities"]
+# Optional non-core utilities (user profile, cover art cache, lyrics, future catalog/import).
+utilities = []
+
 [dependencies]
 base64 = "0.22"
 futures-util = "0.3"
