@@ -35,6 +35,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub daemon_bin: Option<PathBuf>,
 
+    /// Load `KEY=VALUE` pairs from `.env` in the current directory before running.
+    #[arg(long, global = true)]
+    pub from_env: bool,
+
+    /// Load `KEY=VALUE` pairs from an explicit env file path before running.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub env_file: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: CliCommand,
 }

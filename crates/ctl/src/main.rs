@@ -23,6 +23,10 @@ use crate::format::{print_event, print_response, print_welcome_snapshot};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(err) = preload_from_env_arg() {
+        eprintln!("smoothie-ctl: {err}");
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -30,6 +34,72 @@ async fn main() -> ExitCode {
             eprintln!("smoothie-ctl: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Loads `--from-env [PATH]` before `Cli::parse()` so clap `env = ...` defaults and spawned
+/// `smoothied` child processes see values from the file.
+fn preload_from_env_arg() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(path) = extract_from_env_path(&args) else {
+        return Ok(());
+    };
+    load_env_file(&path)
+}
+
+fn extract_from_env_path(args: &[String]) -> Option<std::path::PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--env-file" {
+            return args.get(i + 1).map(std::path::PathBuf::from);
+        }
+        if let Some(val) = arg.strip_prefix("--env-file=") {
+            return Some(std::path::PathBuf::from(val));
+        }
+        if arg == "--from-env" {
+            return Some(std::path::PathBuf::from(".env"));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn load_env_file(path: &std::path::Path) -> Result<(), String> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read env file {}: {e}", path.display()))?;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = unquote_env_value(val.trim());
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        // SAFETY: Called once at process startup before Cli::parse() or spawning tasks.
+        unsafe {
+            std::env::set_var(key, val);
+        }
+    }
+    Ok(())
+}
+
+fn unquote_env_value(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
     }
 }
 
@@ -397,6 +467,29 @@ mod tests {
                     },
                 ],
             }
+        );
+    }
+
+    #[test]
+    fn from_env_and_env_file_flags_parse_before_or_after_subcommand() {
+        let before = Cli::try_parse_from(["smoothie-ctl", "--from-env", "auth"]).unwrap();
+        assert!(before.from_env);
+        assert!(matches!(before.command, CliCommand::Auth { .. }));
+
+        let after = Cli::try_parse_from(["smoothie-ctl", "auth", "--from-env"]).unwrap();
+        assert!(after.from_env);
+
+        assert_eq!(
+            extract_from_env_path(&["--from-env".to_owned(), "auth".to_owned()]),
+            Some(std::path::PathBuf::from(".env"))
+        );
+        assert_eq!(
+            extract_from_env_path(&[
+                "auth".to_owned(),
+                "--env-file".to_owned(),
+                "custom.env".to_owned(),
+            ]),
+            Some(std::path::PathBuf::from("custom.env"))
         );
     }
 }
