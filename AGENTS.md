@@ -31,7 +31,8 @@ Minimal, reliable desktop Spotify client in **Rust** for Linux and Windows, focu
 ## 4. Notices & Working Standards
 
 - **Spotify & Soloist requirements:** Running with live playback requires a Spotify Premium account, a Spotify Developer OAuth client ID (Personal Web API), and a current Spotify Soloist binary. Soloist builds are time-limited and exit with code `10` when expired (surfaced as `SoloistExpired`).
-- **Verification commands:**
+- **Formatting and Verification commands:**
+  - `cargo fmt`
   - `cargo test`
   - `cargo clippy --all-targets` (must stay at 0 warnings)
   - `cargo build -p daemon -p ctl`
