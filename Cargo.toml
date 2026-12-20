@@ -5,6 +5,9 @@ members = [
     "crates/daemon",
     "crates/ctl",
 ]
+exclude = [
+    "frontends",
+]
 
 [workspace.package]
 edition = "2024"
