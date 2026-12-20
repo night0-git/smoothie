@@ -143,6 +143,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         CliCommand::Watch => run_watch(&mut client, cli.json)
             .await
             .map_err(|e| e.to_string()),
+        CliCommand::Auth {
+            client_id,
+            redirect_uri,
+            no_wait,
+        } => run_auth(&mut client, client_id, redirect_uri, no_wait, cli.json).await,
         CliCommand::Doctor {
             stage,
             live_playback,
@@ -246,20 +251,100 @@ fn run_pair_soloist(
     }
 }
 
+async fn run_auth(
+    client: &mut DaemonClient,
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    no_wait: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let (seq, data) = client
+        .request(Command::StartOAuthLogin {
+            client_id,
+            redirect_uri,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    print_response(seq, &data, as_json);
+
+    if no_wait {
+        return Ok(());
+    }
+
+    if !as_json {
+        eprintln!("Waiting for Spotify browser callback (Ctrl+C to cancel)...");
+    }
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_c => {
+                return Err("authentication cancelled".to_owned());
+            }
+            ev = client.next_event() => {
+                match ev.map_err(|e| e.to_string())? {
+                    Some((ev_seq, Event::Notice {
+                        level: protocol::NoticeLevel::Info,
+                        code: NoticeCode::AuthRequired,
+                        message,
+                        ..
+                    })) => {
+                        if as_json {
+                            print_event(
+                                ev_seq,
+                                &Event::Notice {
+                                    level: protocol::NoticeLevel::Info,
+                                    code: NoticeCode::AuthRequired,
+                                    message,
+                                    retry_after_secs: None,
+                                },
+                                true,
+                            );
+                        } else {
+                            println!("{message}");
+                        }
+                        return Ok(());
+                    }
+                    Some((ev_seq, Event::Notice {
+                        level: protocol::NoticeLevel::Error,
+                        code: NoticeCode::AuthRequired,
+                        message,
+                        ..
+                    })) => {
+                        if as_json {
+                            print_event(
+                                ev_seq,
+                                &Event::Notice {
+                                    level: protocol::NoticeLevel::Error,
+                                    code: NoticeCode::AuthRequired,
+                                    message: message.clone(),
+                                    retry_after_secs: None,
+                                },
+                                true,
+                            );
+                        }
+                        return Err(message);
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err("daemon disconnected before authentication finished".to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_command(cmd: CliCommand) -> Result<Command, String> {
     match cmd {
         CliCommand::Status
         | CliCommand::Watch
+        | CliCommand::Auth { .. }
         | CliCommand::Doctor { .. }
         | CliCommand::PairSoloist { .. } => unreachable!(),
         CliCommand::Health => Ok(Command::GetHealthAndTelemetry),
-        CliCommand::Auth {
-            client_id,
-            redirect_uri,
-        } => Ok(Command::StartOAuthLogin {
-            client_id,
-            redirect_uri,
-        }),
         CliCommand::Shutdown => Ok(Command::ShutdownDaemon),
         CliCommand::Play {
             context,
