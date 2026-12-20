@@ -147,7 +147,18 @@ async fn run(cli: Cli) -> Result<(), String> {
             client_id,
             redirect_uri,
             no_wait,
-        } => run_auth(&mut client, client_id, redirect_uri, no_wait, cli.json).await,
+            force,
+        } => {
+            run_auth(
+                &mut client,
+                client_id,
+                redirect_uri,
+                no_wait,
+                force,
+                cli.json,
+            )
+            .await
+        }
         CliCommand::Doctor {
             stage,
             live_playback,
@@ -256,8 +267,24 @@ async fn run_auth(
     client_id: Option<String>,
     redirect_uri: Option<String>,
     no_wait: bool,
+    force: bool,
     as_json: bool,
 ) -> Result<(), String> {
+    if !force && client.initial_snapshot().health.oauth_authenticated {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "authenticated": true,
+                    "message": "Already authenticated with Spotify OAuth"
+                })
+            );
+        } else {
+            println!("Already authenticated with Spotify OAuth (pass --force to re-authenticate).");
+        }
+        return Ok(());
+    }
+
     let (seq, data) = client
         .request(Command::StartOAuthLogin {
             client_id,

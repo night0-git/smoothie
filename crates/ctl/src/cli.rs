@@ -104,6 +104,10 @@ pub enum CliCommand {
         /// Print the authorization URL and exit immediately without waiting for the callback.
         #[arg(long)]
         no_wait: bool,
+
+        /// Start a fresh OAuth flow even if the daemon is already authenticated.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Run one-time Soloist API key setup and ZeroConf Connect pairing via `smoothied --pair-soloist`.
