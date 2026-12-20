@@ -374,4 +374,671 @@ mod tests {
         let err = read_frame::<_, ClientFrame>(&mut rx).await.unwrap_err();
         assert!(matches!(err, CodecError::UnexpectedEof));
     }
+
+    fn round_trip_frame<T>(msg: &T) -> T
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let wire = encode_frame(msg).expect("frame should encode");
+        assert!(wire.len() > FRAME_HEADER_BYTES);
+        let declared_len = u32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]) as usize;
+        assert_eq!(declared_len, wire.len() - FRAME_HEADER_BYTES);
+        let decoded: T = decode_payload(&wire[FRAME_HEADER_BYTES..]).expect("frame should decode");
+        assert_eq!(&decoded, msg);
+        decoded
+    }
+
+    fn command_tag(cmd: &Command) -> &'static str {
+        match cmd {
+            Command::GetSnapshot => "GetSnapshot",
+            Command::GetHealthAndTelemetry => "GetHealthAndTelemetry",
+            Command::StartOAuthLogin => "StartOAuthLogin",
+            Command::ShutdownDaemon => "ShutdownDaemon",
+            Command::PlayTracks { .. } => "PlayTracks",
+            Command::PlayContext { .. } => "PlayContext",
+            Command::Pause => "Pause",
+            Command::Resume => "Resume",
+            Command::TogglePlay => "TogglePlay",
+            Command::Next => "Next",
+            Command::Prev => "Prev",
+            Command::Seek { .. } => "Seek",
+            Command::SetVolume { .. } => "SetVolume",
+            Command::SetShuffle { .. } => "SetShuffle",
+            Command::SetRepeat { .. } => "SetRepeat",
+            Command::ListDevices => "ListDevices",
+            Command::ClaimLocal => "ClaimLocal",
+            Command::TransferTo { .. } => "TransferTo",
+            Command::ReconcileNow => "ReconcileNow",
+            Command::ListSessionSnapshots => "ListSessionSnapshots",
+            Command::ResumeSessionSnapshot { .. } => "ResumeSessionSnapshot",
+            Command::GetQueueSlice { .. } => "GetQueueSlice",
+            Command::QueueInsertNext { .. } => "QueueInsertNext",
+            Command::QueueAppend { .. } => "QueueAppend",
+            Command::QueueRemove { .. } => "QueueRemove",
+            Command::QueueMove { .. } => "QueueMove",
+            Command::QueueTransform { .. } => "QueueTransform",
+            Command::QueueSetLoopManual { .. } => "QueueSetLoopManual",
+            Command::QueueClearExternal => "QueueClearExternal",
+            Command::QueueUndo => "QueueUndo",
+            Command::QueueRedo => "QueueRedo",
+            Command::QueueSaveAsPlaylist { .. } => "QueueSaveAsPlaylist",
+            Command::SearchLibrary { .. } => "SearchLibrary",
+            Command::ListPlaylists => "ListPlaylists",
+            Command::GetPlaylistTracks { .. } => "GetPlaylistTracks",
+            Command::TriggerLibrarySync { .. } => "TriggerLibrarySync",
+            Command::SetPlaylistLocked { .. } => "SetPlaylistLocked",
+            Command::GetContextPrefs { .. } => "GetContextPrefs",
+            Command::SetContextPrefs { .. } => "SetContextPrefs",
+            Command::StageOpen { .. } => "StageOpen",
+            Command::StageGetTracks { .. } => "StageGetTracks",
+            Command::StageTransform { .. } => "StageTransform",
+            Command::StageSetOp { .. } => "StageSetOp",
+            Command::StageUndo { .. } => "StageUndo",
+            Command::StageRedo { .. } => "StageRedo",
+            Command::StagePreviewDiff { .. } => "StagePreviewDiff",
+            Command::StageCommit { .. } => "StageCommit",
+            Command::StageDiscard { .. } => "StageDiscard",
+        }
+    }
+
+    fn builder_op_tag(op: &BuilderOp) -> &'static str {
+        match op {
+            BuilderOp::KeepArtist { .. } => "KeepArtist",
+            BuilderOp::DropArtist { .. } => "DropArtist",
+            BuilderOp::KeepAlbum { .. } => "KeepAlbum",
+            BuilderOp::DropAlbum { .. } => "DropAlbum",
+            BuilderOp::FilterText { .. } => "FilterText",
+            BuilderOp::FilterDuration { .. } => "FilterDuration",
+            BuilderOp::FilterExplicit { .. } => "FilterExplicit",
+            BuilderOp::DedupeExact => "DedupeExact",
+            BuilderOp::DedupeSmart => "DedupeSmart",
+            BuilderOp::Sort { .. } => "Sort",
+            BuilderOp::Reverse => "Reverse",
+            BuilderOp::Shuffle { .. } => "Shuffle",
+            BuilderOp::InterleaveByArtist => "InterleaveByArtist",
+            BuilderOp::Slice { .. } => "Slice",
+        }
+    }
+
+    fn response_tag(data: &ResponseData) -> &'static str {
+        match data {
+            ResponseData::Ack => "Ack",
+            ResponseData::Snapshot(_) => "Snapshot",
+            ResponseData::Health(_) => "Health",
+            ResponseData::OAuthUrl { .. } => "OAuthUrl",
+            ResponseData::Devices(_) => "Devices",
+            ResponseData::SessionSnapshots(_) => "SessionSnapshots",
+            ResponseData::QueueSummary(_) => "QueueSummary",
+            ResponseData::QueueSlice(_) => "QueueSlice",
+            ResponseData::Tracks(_) => "Tracks",
+            ResponseData::Playlists(_) => "Playlists",
+            ResponseData::PlaylistCreated(_) => "PlaylistCreated",
+            ResponseData::ContextPrefs(_) => "ContextPrefs",
+            ResponseData::Stage(_) => "Stage",
+            ResponseData::StageDiff(_) => "StageDiff",
+        }
+    }
+
+    fn ipc_error_tag(err: &IpcError) -> &'static str {
+        match err {
+            IpcError::ProtocolVersionMismatch { .. } => "ProtocolVersionMismatch",
+            IpcError::NotAuthenticated => "NotAuthenticated",
+            IpcError::PlaylistLocked { .. } => "PlaylistLocked",
+            IpcError::ExternalQueueImmutable => "ExternalQueueImmutable",
+            IpcError::TransferInFlight => "TransferInFlight",
+            IpcError::SoloistExpired => "SoloistExpired",
+            IpcError::RateLimited { .. } => "RateLimited",
+            IpcError::NotFound { .. } => "NotFound",
+            IpcError::InvalidArgument { .. } => "InvalidArgument",
+            IpcError::BackendUnavailable { .. } => "BackendUnavailable",
+            IpcError::Internal { .. } => "Internal",
+        }
+    }
+
+    fn event_tag(ev: &Event) -> &'static str {
+        match ev {
+            Event::SyncStateChanged { .. } => "SyncStateChanged",
+            Event::PlaybackChanged(_) => "PlaybackChanged",
+            Event::PositionCorrected(_) => "PositionCorrected",
+            Event::QueueChanged(_) => "QueueChanged",
+            Event::LibrarySyncProgress(_) => "LibrarySyncProgress",
+            Event::PlaylistsUpdated { .. } => "PlaylistsUpdated",
+            Event::Notice { .. } => "Notice",
+        }
+    }
+
+    fn notice_code_tag(code: NoticeCode) -> &'static str {
+        match code {
+            NoticeCode::SoloistExpiringSoon => "SoloistExpiringSoon",
+            NoticeCode::SoloistExpired => "SoloistExpired",
+            NoticeCode::RateLimited => "RateLimited",
+            NoticeCode::TransferRejected => "TransferRejected",
+            NoticeCode::AuthRequired => "AuthRequired",
+            NoticeCode::LibrarySyncFailed => "LibrarySyncFailed",
+            NoticeCode::ClientResyncRequired => "ClientResyncRequired",
+        }
+    }
+
+    #[test]
+    fn exhaustive_command_and_builder_op_wire_round_trip() {
+        let artist = ArtistRef {
+            id: Some(ArtistId::from("art_1")),
+            name: "Artist One".to_owned(),
+        };
+        let album = AlbumRef {
+            id: Some(AlbumId::from("alb_1")),
+            name: "Album One".to_owned(),
+        };
+        let uri = TrackUri::from("spotify:track:synthetic_1");
+        let ctx = ContextUri::from("spotify:playlist:synthetic_pl_1");
+        let pl = crate::PlaylistId::from("synthetic_pl_1");
+        let stage = crate::StageId(7);
+        let prefs = ContextPlaybackPrefs {
+            shuffle: true,
+            repeat: RepeatMode::Track,
+            last_track_uri: Some(uri.clone()),
+            last_position_ms: 9_000,
+            has_saved_queue: true,
+        };
+
+        let all_ops = vec![
+            BuilderOp::KeepArtist {
+                artist: artist.clone(),
+            },
+            BuilderOp::DropArtist { artist },
+            BuilderOp::KeepAlbum {
+                album: album.clone(),
+            },
+            BuilderOp::DropAlbum { album },
+            BuilderOp::FilterText {
+                query: "synthetic".to_owned(),
+                keep: true,
+            },
+            BuilderOp::FilterDuration {
+                min_ms: Some(60_000),
+                max_ms: Some(300_000),
+            },
+            BuilderOp::FilterExplicit {
+                allow_explicit: false,
+            },
+            BuilderOp::DedupeExact,
+            BuilderOp::DedupeSmart,
+            BuilderOp::Sort {
+                by: SortField::Title,
+                descending: false,
+            },
+            BuilderOp::Reverse,
+            BuilderOp::Shuffle {
+                preserve_prefix: 1,
+                seed: Some(99),
+            },
+            BuilderOp::InterleaveByArtist,
+            BuilderOp::Slice {
+                start: 0,
+                len: Some(10),
+            },
+        ];
+
+        let mut seen_ops = std::collections::HashSet::new();
+        for op in &all_ops {
+            seen_ops.insert(builder_op_tag(op));
+            round_trip_frame(op);
+        }
+        assert_eq!(seen_ops.len(), 14);
+
+        for field in [
+            SortField::Title,
+            SortField::Artist,
+            SortField::Album,
+            SortField::Duration,
+            SortField::ReleaseYear,
+        ] {
+            let _ = match field {
+                SortField::Title => "Title",
+                SortField::Artist => "Artist",
+                SortField::Album => "Album",
+                SortField::Duration => "Duration",
+                SortField::ReleaseYear => "ReleaseYear",
+            };
+            round_trip_frame(&field);
+        }
+
+        for set_op in [
+            crate::PlaylistSetOp::Merge,
+            crate::PlaylistSetOp::Intersect,
+            crate::PlaylistSetOp::Subtract,
+        ] {
+            let _ = match set_op {
+                crate::PlaylistSetOp::Merge => "Merge",
+                crate::PlaylistSetOp::Intersect => "Intersect",
+                crate::PlaylistSetOp::Subtract => "Subtract",
+            };
+            round_trip_frame(&set_op);
+        }
+
+        for repeat in [RepeatMode::Off, RepeatMode::Context, RepeatMode::Track] {
+            let _ = match repeat {
+                RepeatMode::Off => "Off",
+                RepeatMode::Context => "Context",
+                RepeatMode::Track => "Track",
+            };
+            round_trip_frame(&repeat);
+        }
+
+        let all_commands = vec![
+            Command::GetSnapshot,
+            Command::GetHealthAndTelemetry,
+            Command::StartOAuthLogin,
+            Command::ShutdownDaemon,
+            Command::PlayTracks {
+                uris: vec![uri.clone()],
+                offset: 0,
+                position_ms: 1_500,
+            },
+            Command::PlayContext {
+                context_uri: ctx.clone(),
+                offset: Some(2),
+                position_ms: 3_000,
+                resume_saved: true,
+                apply_saved_prefs: false,
+            },
+            Command::Pause,
+            Command::Resume,
+            Command::TogglePlay,
+            Command::Next,
+            Command::Prev,
+            Command::Seek { position_ms: 4_500 },
+            Command::SetVolume { pct: 75 },
+            Command::SetShuffle { enabled: true },
+            Command::SetRepeat {
+                mode: RepeatMode::Context,
+            },
+            Command::ListDevices,
+            Command::ClaimLocal,
+            Command::TransferTo {
+                device_id: DeviceId::from("remote-dev-1"),
+                handoff_queue: true,
+            },
+            Command::ReconcileNow,
+            Command::ListSessionSnapshots,
+            Command::ResumeSessionSnapshot {
+                id: crate::SnapshotId(42),
+            },
+            Command::GetQueueSlice {
+                offset: 0,
+                limit: 50,
+            },
+            Command::QueueInsertNext {
+                uris: vec![uri.clone()],
+            },
+            Command::QueueAppend { uris: vec![uri] },
+            Command::QueueRemove {
+                indices: vec![0, 2],
+            },
+            Command::QueueMove { from: 1, to: 0 },
+            Command::QueueTransform {
+                ops: all_ops.clone(),
+            },
+            Command::QueueSetLoopManual { enabled: true },
+            Command::QueueClearExternal,
+            Command::QueueUndo,
+            Command::QueueRedo,
+            Command::QueueSaveAsPlaylist {
+                name: "Synthetic Queue".to_owned(),
+                public: false,
+            },
+            Command::SearchLibrary {
+                query: "synthetic".to_owned(),
+                limit: 20,
+            },
+            Command::ListPlaylists,
+            Command::GetPlaylistTracks {
+                playlist_id: pl.clone(),
+            },
+            Command::TriggerLibrarySync { force_full: true },
+            Command::SetPlaylistLocked {
+                playlist_id: pl.clone(),
+                locked: true,
+            },
+            Command::GetContextPrefs {
+                context_uri: ctx.clone(),
+            },
+            Command::SetContextPrefs {
+                context_uri: ctx,
+                prefs,
+            },
+            Command::StageOpen {
+                playlist_id: pl.clone(),
+            },
+            Command::StageGetTracks {
+                stage_id: stage,
+                offset: 0,
+                limit: 25,
+            },
+            Command::StageTransform {
+                stage_id: stage,
+                ops: all_ops,
+            },
+            Command::StageSetOp {
+                stage_id: stage,
+                op: crate::PlaylistSetOp::Merge,
+                other_playlist_id: pl,
+            },
+            Command::StageUndo { stage_id: stage },
+            Command::StageRedo { stage_id: stage },
+            Command::StagePreviewDiff { stage_id: stage },
+            Command::StageCommit { stage_id: stage },
+            Command::StageDiscard { stage_id: stage },
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        for (i, cmd) in all_commands.into_iter().enumerate() {
+            seen.insert(command_tag(&cmd));
+            round_trip_frame(&ClientFrame::Request {
+                id: (i as u64) + 1,
+                cmd,
+            });
+        }
+        assert_eq!(seen.len(), 48);
+    }
+
+    #[test]
+    fn exhaustive_response_event_and_error_wire_round_trip() {
+        let snap = sample_snapshot();
+        let track = sample_track();
+        let pl_summary = crate::PlaylistSummary {
+            id: crate::PlaylistId::from("synthetic_pl_1"),
+            name: "Synthetic Mix".to_owned(),
+            owner_name: "synthetic_user".to_owned(),
+            snapshot_id: "snap_1".to_owned(),
+            track_count: 10,
+            public: Some(false),
+            collaborative: false,
+            locked: true,
+            playback_prefs: None,
+            cover_url: Some("https://example.invalid/pl.jpg".to_owned()),
+        };
+
+        let all_responses = vec![
+            ResponseData::Ack,
+            ResponseData::Snapshot(Box::new(snap.clone())),
+            ResponseData::Health(snap.health.clone()),
+            ResponseData::OAuthUrl {
+                url: "https://accounts.example.invalid/authorize".to_owned(),
+            },
+            ResponseData::Devices(vec![crate::DeviceInfo {
+                id: DeviceId::from("dev_1"),
+                name: "Smoothie".to_owned(),
+                device_type: "Computer".to_owned(),
+                is_active: true,
+                is_local: true,
+                is_restricted: false,
+                volume_pct: Some(50),
+            }]),
+            ResponseData::SessionSnapshots(vec![crate::SessionSnapshotSummary {
+                id: crate::SnapshotId(1),
+                label: "Session One".to_owned(),
+                device_name: Some("Smoothie".to_owned()),
+                context_uri: Some(ContextUri::from("spotify:playlist:synthetic_pl_1")),
+                track: track.clone(),
+                position_ms: 12_000,
+                queue_len: 5,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+                loop_manual_only: false,
+                saved_at_ms: 1_700_000_000_000,
+            }]),
+            ResponseData::QueueSummary(snap.queue.clone()),
+            ResponseData::QueueSlice(crate::QueueSlice {
+                revision: 2,
+                offset: 0,
+                total_len: 3,
+                entries: vec![
+                    crate::QueueEntry {
+                        index: 0,
+                        layer: crate::QueueLayer::ExternalQueue,
+                        track: track.clone(),
+                    },
+                    crate::QueueEntry {
+                        index: 1,
+                        layer: crate::QueueLayer::Manual,
+                        track: track.clone(),
+                    },
+                    crate::QueueEntry {
+                        index: 2,
+                        layer: crate::QueueLayer::Context,
+                        track: track.clone(),
+                    },
+                ],
+            }),
+            ResponseData::Tracks(vec![track]),
+            ResponseData::Playlists(vec![pl_summary.clone()]),
+            ResponseData::PlaylistCreated(pl_summary),
+            ResponseData::ContextPrefs(Some(ContextPlaybackPrefs {
+                shuffle: false,
+                repeat: RepeatMode::Off,
+                last_track_uri: None,
+                last_position_ms: 0,
+                has_saved_queue: false,
+            })),
+            ResponseData::Stage(crate::StageSummary {
+                stage_id: crate::StageId(3),
+                playlist_id: crate::PlaylistId::from("synthetic_pl_1"),
+                track_count: 10,
+                locked: false,
+                can_undo: true,
+                can_redo: false,
+                dirty: true,
+            }),
+            ResponseData::StageDiff(crate::PlaylistDiffPreview {
+                stage_id: crate::StageId(3),
+                playlist_id: crate::PlaylistId::from("synthetic_pl_1"),
+                added: 2,
+                removed: 1,
+                moved: 1,
+                estimated_http_calls: 3,
+                preserves_added_at: true,
+                uses_naive_replace: false,
+            }),
+        ];
+
+        let mut seen_resp = std::collections::HashSet::new();
+        for (i, data) in all_responses.into_iter().enumerate() {
+            seen_resp.insert(response_tag(&data));
+            round_trip_frame(&ServerFrame::Response {
+                id: (i as u64) + 1,
+                seq: (i as u64) + 1,
+                result: Ok(data),
+            });
+        }
+        assert_eq!(seen_resp.len(), 14);
+
+        let all_errors = vec![
+            IpcError::ProtocolVersionMismatch {
+                client: 1,
+                daemon: 2,
+            },
+            IpcError::NotAuthenticated,
+            IpcError::PlaylistLocked {
+                playlist_id: crate::PlaylistId::from("synthetic_pl_1"),
+            },
+            IpcError::ExternalQueueImmutable,
+            IpcError::TransferInFlight,
+            IpcError::SoloistExpired,
+            IpcError::RateLimited {
+                retry_after_secs: 5,
+            },
+            IpcError::NotFound {
+                detail: "missing".to_owned(),
+            },
+            IpcError::InvalidArgument {
+                detail: "bad arg".to_owned(),
+            },
+            IpcError::BackendUnavailable {
+                detail: "offline".to_owned(),
+            },
+            IpcError::Internal {
+                detail: "fault".to_owned(),
+            },
+        ];
+
+        let mut seen_errs = std::collections::HashSet::new();
+        for (i, err) in all_errors.into_iter().enumerate() {
+            seen_errs.insert(ipc_error_tag(&err));
+            round_trip_frame(&ServerFrame::Response {
+                id: (i as u64) + 100,
+                seq: (i as u64) + 100,
+                result: Err(err),
+            });
+        }
+        assert_eq!(seen_errs.len(), 11);
+
+        let all_events = vec![
+            Event::SyncStateChanged {
+                state: SyncState::Reconciling,
+                active_device_id: Some(DeviceId::from("dev_1")),
+                active_context_uri: Some(ContextUri::from("spotify:playlist:synthetic_pl_1")),
+            },
+            Event::PlaybackChanged(Box::new(snap.playback.clone())),
+            Event::PositionCorrected(PositionAnchor {
+                position_ms: 15_000,
+                timestamp_ms: 1_700_000_000_000,
+                speed: 1.0,
+            }),
+            Event::QueueChanged(snap.queue.clone()),
+            Event::LibrarySyncProgress(LibrarySyncState {
+                phase: LibrarySyncPhase::Running,
+                synced_playlists: 2,
+                total_playlists: 5,
+                last_completed_ms: None,
+            }),
+            Event::PlaylistsUpdated {
+                changed_ids: vec![crate::PlaylistId::from("synthetic_pl_1")],
+            },
+            Event::Notice {
+                level: NoticeLevel::Error,
+                code: NoticeCode::RateLimited,
+                message: "rate limited".to_owned(),
+                retry_after_secs: Some(3),
+            },
+        ];
+
+        let mut seen_events = std::collections::HashSet::new();
+        for (i, event) in all_events.into_iter().enumerate() {
+            seen_events.insert(event_tag(&event));
+            round_trip_frame(&ServerFrame::Event {
+                seq: (i as u64) + 200,
+                event,
+            });
+        }
+        assert_eq!(seen_events.len(), 7);
+
+        let mut seen_codes = std::collections::HashSet::new();
+        for code in [
+            NoticeCode::SoloistExpiringSoon,
+            NoticeCode::SoloistExpired,
+            NoticeCode::RateLimited,
+            NoticeCode::TransferRejected,
+            NoticeCode::AuthRequired,
+            NoticeCode::LibrarySyncFailed,
+            NoticeCode::ClientResyncRequired,
+        ] {
+            seen_codes.insert(notice_code_tag(code));
+            round_trip_frame(&code);
+        }
+        assert_eq!(seen_codes.len(), 7);
+
+        for level in [NoticeLevel::Info, NoticeLevel::Warning, NoticeLevel::Error] {
+            let _ = match level {
+                NoticeLevel::Info => "Info",
+                NoticeLevel::Warning => "Warning",
+                NoticeLevel::Error => "Error",
+            };
+            round_trip_frame(&level);
+        }
+
+        for state in [
+            SyncState::Detached,
+            SyncState::RemoteActive,
+            SyncState::ClaimingLocal,
+            SyncState::LocalActive,
+            SyncState::TransferringOut,
+            SyncState::Reconciling,
+        ] {
+            let _ = match state {
+                SyncState::Detached => "Detached",
+                SyncState::RemoteActive => "RemoteActive",
+                SyncState::ClaimingLocal => "ClaimingLocal",
+                SyncState::LocalActive => "LocalActive",
+                SyncState::TransferringOut => "TransferringOut",
+                SyncState::Reconciling => "Reconciling",
+            };
+            round_trip_frame(&state);
+        }
+
+        for status in [
+            PlaybackStatus::Idle,
+            PlaybackStatus::Buffering,
+            PlaybackStatus::Playing,
+            PlaybackStatus::Paused,
+        ] {
+            let _ = match status {
+                PlaybackStatus::Idle => "Idle",
+                PlaybackStatus::Buffering => "Buffering",
+                PlaybackStatus::Playing => "Playing",
+                PlaybackStatus::Paused => "Paused",
+            };
+            round_trip_frame(&status);
+        }
+
+        for phase in [
+            LibrarySyncPhase::Idle,
+            LibrarySyncPhase::Running,
+            LibrarySyncPhase::Failed,
+        ] {
+            let _ = match phase {
+                LibrarySyncPhase::Idle => "Idle",
+                LibrarySyncPhase::Running => "Running",
+                LibrarySyncPhase::Failed => "Failed",
+            };
+            round_trip_frame(&phase);
+        }
+    }
+
+    #[test]
+    fn schema_evolution_defaults_and_encode_decode_error_guards() {
+        // Older wire payload omitting #[serde(default)] fields must decode cleanly.
+        #[derive(Serialize)]
+        struct MinimalHealth {
+            soloist_connected: bool,
+            oauth_authenticated: bool,
+            http_requests_total: u64,
+            http_bytes_rx: u64,
+            http_429_count: u64,
+            background_in_flight: usize,
+        }
+
+        let wire = encode_frame(&MinimalHealth {
+            soloist_connected: false,
+            oauth_authenticated: true,
+            http_requests_total: 3,
+            http_bytes_rx: 256,
+            http_429_count: 0,
+            background_in_flight: 0,
+        })
+        .unwrap();
+        let decoded: HealthTelemetry = decode_payload(&wire[FRAME_HEADER_BYTES..]).unwrap();
+        assert!(decoded.oauth_authenticated);
+        assert_eq!(decoded.soloist_device_id, None);
+        assert_eq!(decoded.soloist_expires_in_days, None);
+
+        // Encoding a payload larger than MAX_FRAME_BYTES fails with FrameTooLarge.
+        let oversized = vec![0u8; MAX_FRAME_BYTES + 16];
+        let err = encode_frame(&oversized).unwrap_err();
+        assert!(matches!(err, CodecError::FrameTooLarge { .. }));
+
+        // Corrupt MessagePack bytes fail with CodecError::Decode.
+        let bad = decode_payload::<ClientFrame>(&[0xFF, 0x00, 0xAB]).unwrap_err();
+        assert!(matches!(bad, CodecError::Decode(_)));
+    }
 }
