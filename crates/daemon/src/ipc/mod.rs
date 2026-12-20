@@ -1832,4 +1832,122 @@ mod tests {
             .unwrap();
         cleanup_endpoint(&endpoint);
     }
+
+    #[tokio::test]
+    async fn multi_client_concurrent_mutations_converge_to_identical_snapshot() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("converge");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        let mut opts_a = protocol::ConnectOptions::new(endpoint.clone(), true, "conv-a");
+        opts_a.auto_spawn = false;
+        let (client_a, mut events_a) = protocol::DaemonClient::connect_or_spawn(&opts_a)
+            .await
+            .unwrap()
+            .split();
+
+        let mut opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, "conv-b");
+        opts_b.auto_spawn = false;
+        let (client_b, mut events_b) = protocol::DaemonClient::connect_or_spawn(&opts_b)
+            .await
+            .unwrap()
+            .split();
+
+        // Concurrently mutate queue and playback options from both clients.
+        let (ra1, rb1, ra2, rb2, ra3, rb3) = tokio::join!(
+            client_a.request(Command::QueueAppend {
+                uris: vec![
+                    TrackUri::from("spotify:track:c1"),
+                    TrackUri::from("spotify:track:c2"),
+                ],
+            }),
+            client_b.request(Command::QueueInsertNext {
+                uris: vec![TrackUri::from("spotify:track:c3")],
+            }),
+            client_a.request(Command::SetShuffle { enabled: true }),
+            client_b.request(Command::SetRepeat {
+                mode: RepeatMode::Context,
+            }),
+            client_a.request(Command::QueueSetLoopManual { enabled: true }),
+            client_b.request(Command::QueueAppend {
+                uris: vec![TrackUri::from("spotify:track:c4")],
+            }),
+        );
+        for res in [ra1, rb1, ra2, rb2, ra3, rb3] {
+            assert!(res.is_ok(), "concurrent mutation failed: {res:?}");
+        }
+
+        // Both clients must observe the exact same converged snapshot and queue slice.
+        let (seq_a, snap_a) = client_a.request(Command::GetSnapshot).await.unwrap();
+        let (seq_b, snap_b) = client_b.request(Command::GetSnapshot).await.unwrap();
+        assert_eq!(seq_a, seq_b);
+        assert_eq!(snap_a, snap_b);
+        match &snap_a {
+            ResponseData::Snapshot(s) => {
+                assert_eq!(s.queue.manual_len, 4);
+                assert!(s.queue.loop_manual_only);
+                assert!(s.playback.shuffle);
+                assert_eq!(s.playback.repeat, RepeatMode::Context);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        let (_, slice_a) = client_a
+            .request(Command::GetQueueSlice {
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let (_, slice_b) = client_b
+            .request(Command::GetQueueSlice {
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(slice_a, slice_b);
+
+        // Both EventStreams must eventually observe the final manual_len == 4 QueueChanged event.
+        for stream in [&mut events_a, &mut events_b] {
+            let saw_final = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some((_seq, ev)) = stream.next().await {
+                    if matches!(ev, Event::QueueChanged(s) if s.manual_len == 4 && s.loop_manual_only)
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap();
+            assert!(saw_final);
+        }
+
+        assert_eq!(
+            client_a.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
 }
