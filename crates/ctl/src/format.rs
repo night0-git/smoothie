@@ -32,7 +32,10 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
         ResponseData::Tracks(tracks) => print_tracks(tracks),
         ResponseData::Playlists(playlists) => print_playlists(playlists),
         ResponseData::PlaylistCreated(pl) => {
-            println!("created playlist {} ({}) [{} tracks]", pl.name, pl.id, pl.track_count);
+            println!(
+                "created playlist {} ({}) [{} tracks]",
+                pl.name, pl.id, pl.track_count
+            );
         }
         ResponseData::ContextPrefs(prefs) => print_context_prefs(prefs.as_ref()),
         ResponseData::Stage(stage) => print_stage_summary(stage),
@@ -78,10 +81,7 @@ pub fn print_event(seq: u64, event: &Event, as_json: bool) {
         } => {
             println!(
                 "[seq {seq}] sync: {state:?} device={} context={}",
-                active_device_id
-                    .as_ref()
-                    .map(|d| d.as_str())
-                    .unwrap_or("-"),
+                active_device_id.as_ref().map(|d| d.as_str()).unwrap_or("-"),
                 active_context_uri
                     .as_ref()
                     .map(|c| c.as_str())
@@ -123,7 +123,10 @@ pub fn print_event(seq: u64, event: &Event, as_json: bool) {
             );
         }
         Event::PlaylistsUpdated { changed_ids } => {
-            println!("[seq {seq}] playlists_updated: {} changed", changed_ids.len());
+            println!(
+                "[seq {seq}] playlists_updated: {} changed",
+                changed_ids.len()
+            );
         }
         Event::Notice {
             level,
@@ -132,7 +135,9 @@ pub fn print_event(seq: u64, event: &Event, as_json: bool) {
             retry_after_secs,
         } => {
             if let Some(secs) = retry_after_secs {
-                println!("[seq {seq}] notice [{level:?}/{code:?}]: {message} (retry_after={secs}s)");
+                println!(
+                    "[seq {seq}] notice [{level:?}/{code:?}]: {message} (retry_after={secs}s)"
+                );
             } else {
                 println!("[seq {seq}] notice [{level:?}/{code:?}]: {message}");
             }
@@ -286,7 +291,12 @@ fn print_tracks(tracks: &[TrackSummary]) {
         return;
     }
     for (idx, track) in tracks.iter().enumerate() {
-        println!("  {:>4} {} ({})", idx, format_track_inline(track), track.uri);
+        println!(
+            "  {:>4} {} ({})",
+            idx,
+            format_track_inline(track),
+            track.uri
+        );
     }
 }
 
@@ -311,10 +321,7 @@ fn print_context_prefs(prefs: Option<&ContextPlaybackPrefs>) {
                 "shuffle={} repeat={} last_track={} last_pos={} saved_queue={}",
                 p.shuffle,
                 p.repeat,
-                p.last_track_uri
-                    .as_ref()
-                    .map(|u| u.as_str())
-                    .unwrap_or("-"),
+                p.last_track_uri.as_ref().map(|u| u.as_str()).unwrap_or("-"),
                 format_duration(p.last_position_ms),
                 p.has_saved_queue
             );
