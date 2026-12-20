@@ -3,6 +3,8 @@
 //! Clients (`ctl` and any future GUI) depend only on this crate so backend
 //! dependencies stay isolated inside `daemon`.
 
+#[cfg(feature = "client")]
+pub mod client;
 pub mod codec;
 pub mod command;
 pub mod error;
@@ -18,6 +20,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Upper bound for a single length-prefixed IPC frame payload (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(feature = "client")]
+pub use client::{ClientError, ConnectOptions, DAEMON_BIN_ENV, DaemonClient};
 pub use codec::{
     CodecError, FRAME_HEADER_BYTES, decode_payload, encode_frame, read_frame, write_frame,
 };

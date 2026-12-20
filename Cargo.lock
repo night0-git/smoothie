@@ -230,7 +230,6 @@ dependencies = [
  "clap",
  "protocol",
  "serde_json",
- "thiserror",
  "tokio",
 ]
 

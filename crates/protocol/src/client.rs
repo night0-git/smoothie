@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use protocol::{
+use thiserror::Error;
+
+use crate::{
     ClientFrame, CodecError, Command, DaemonSnapshot, Endpoint, Event, IpcError, IpcStream,
     PROTOCOL_VERSION, ResponseData, ServerFrame, default_lockfile, read_frame, write_frame,
 };
-use thiserror::Error;
+
+/// Environment variable overriding the `smoothied` executable path for on-demand spawning.
+pub const DAEMON_BIN_ENV: &str = "SMOOTHIE_DAEMON_BIN";
 
 const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(20);
@@ -52,15 +56,15 @@ pub struct ConnectOptions {
 }
 
 impl ConnectOptions {
-    /// Creates default connection options targeting `endpoint`.
-    pub fn new(endpoint: Endpoint, custom_endpoint: bool) -> Self {
+    /// Creates default connection options targeting `endpoint` for the named client.
+    pub fn new(endpoint: Endpoint, custom_endpoint: bool, client_name: impl Into<String>) -> Self {
         Self {
             endpoint,
             auto_spawn: true,
             daemon_bin: None,
             lockfile: default_lockfile(),
             connect_timeout: DEFAULT_SPAWN_TIMEOUT,
-            client_name: "smoothie-ctl".to_owned(),
+            client_name: client_name.into(),
             custom_endpoint,
         }
     }
@@ -230,7 +234,7 @@ async fn spawn_and_connect(
         return Ok(stream);
     }
 
-    let daemon_bin = resolve_daemon_bin(opts.daemon_bin.as_deref())?;
+    let daemon_bin = resolve_daemon_bin(opts.daemon_bin.as_deref());
     let mut cmd = ProcessCommand::new(&daemon_bin);
     if opts.custom_endpoint {
         match &opts.endpoint {
@@ -283,27 +287,43 @@ fn acquire_spawn_lock(path: &Path) -> Result<fs::File, ClientError> {
     Ok(file)
 }
 
-fn resolve_daemon_bin(explicit: Option<&Path>) -> Result<PathBuf, ClientError> {
+fn resolve_daemon_bin(explicit: Option<&Path>) -> PathBuf {
+    let env_bin = std::env::var_os(DAEMON_BIN_ENV).map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    resolve_daemon_bin_from(explicit, env_bin.as_deref(), current_exe.as_deref())
+}
+
+fn resolve_daemon_bin_from(
+    explicit: Option<&Path>,
+    env_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> PathBuf {
     if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
+        return path.to_path_buf();
     }
 
-    let bin_name = if cfg!(windows) {
-        "smoothied.exe"
-    } else {
-        "smoothied"
-    };
+    // Allows opt-in frontends built in separate target directories to locate a freshly built daemon.
+    if let Some(path) = env_bin.filter(|p| !p.as_os_str().is_empty()) {
+        return path.to_path_buf();
+    }
 
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    let bin_name = daemon_bin_name();
+    if let Some(dir) = current_exe.and_then(Path::parent) {
         let sibling = dir.join(bin_name);
         if sibling.is_file() {
-            return Ok(sibling);
+            return sibling;
         }
     }
 
-    Ok(PathBuf::from(bin_name))
+    PathBuf::from(bin_name)
+}
+
+const fn daemon_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "smoothied.exe"
+    } else {
+        "smoothied"
+    }
 }
 
 fn is_not_running_error(err: &io::Error) -> bool {
@@ -311,4 +331,200 @@ fn is_not_running_error(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_daemon_bin_prefers_explicit_then_env_then_fallback() {
+        let explicit = Path::new("/custom/bin/smoothied");
+        let env_path = Path::new("/dev/target/debug/smoothied");
+
+        assert_eq!(
+            resolve_daemon_bin_from(Some(explicit), Some(env_path), None),
+            explicit
+        );
+        assert_eq!(
+            resolve_daemon_bin_from(None, Some(env_path), None),
+            env_path
+        );
+        assert_eq!(
+            resolve_daemon_bin_from(None, Some(Path::new("")), None),
+            PathBuf::from(daemon_bin_name())
+        );
+        assert_eq!(
+            resolve_daemon_bin_from(None, None, None),
+            PathBuf::from(daemon_bin_name())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_client_buffers_interleaved_events_and_surfaces_daemon_errors() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::{
+            HealthTelemetry, IpcListener, LibrarySyncPhase, LibrarySyncState, NoticeCode,
+            NoticeLevel, PlaybackState, PlaybackStatus, QueueSummary, RepeatMode, SyncState,
+        };
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "smoothie-protocol-client-test-{}-{n}",
+            std::process::id()
+        ));
+        let endpoint = Endpoint::UnixSocket(dir.join("smoothied.sock"));
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+
+        let empty_snapshot = DaemonSnapshot {
+            sync_state: SyncState::Detached,
+            playback: PlaybackState {
+                status: PlaybackStatus::Idle,
+                is_local_active: false,
+                active_device_id: None,
+                context_uri: None,
+                item: None,
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            },
+            queue: QueueSummary {
+                revision: 0,
+                current: None,
+                external_len: 0,
+                manual_len: 0,
+                context_len: 0,
+                loop_manual_only: false,
+                dirty: false,
+                can_undo: false,
+                can_redo: false,
+            },
+            playlist_count: 0,
+            track_count: 0,
+            library_sync: LibrarySyncState {
+                phase: LibrarySyncPhase::Idle,
+                synced_playlists: 0,
+                total_playlists: 0,
+                last_completed_ms: None,
+            },
+            health: HealthTelemetry {
+                soloist_connected: false,
+                soloist_device_id: None,
+                soloist_expires_in_days: None,
+                oauth_authenticated: false,
+                http_requests_total: 0,
+                http_bytes_rx: 0,
+                http_429_count: 0,
+                background_in_flight: 0,
+            },
+        };
+
+        let server = tokio::spawn(async move {
+            let mut conn = listener.accept().await.unwrap();
+            let hello: ClientFrame = read_frame(&mut conn).await.unwrap().unwrap();
+            assert_eq!(
+                hello,
+                ClientFrame::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    client_name: "test-client".to_owned(),
+                }
+            );
+            write_frame(
+                &mut conn,
+                &ServerFrame::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_pid: 4242,
+                    seq: 5,
+                    snapshot: Box::new(empty_snapshot),
+                },
+            )
+            .await
+            .unwrap();
+
+            // Request 1: send an interleaved Event before the Response.
+            let req1: ClientFrame = read_frame(&mut conn).await.unwrap().unwrap();
+            assert_eq!(
+                req1,
+                ClientFrame::Request {
+                    id: 1,
+                    cmd: Command::Pause,
+                }
+            );
+            write_frame(
+                &mut conn,
+                &ServerFrame::Event {
+                    seq: 6,
+                    event: Event::Notice {
+                        level: NoticeLevel::Info,
+                        code: NoticeCode::AuthRequired,
+                        message: "interleaved".to_owned(),
+                        retry_after_secs: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            write_frame(
+                &mut conn,
+                &ServerFrame::Response {
+                    id: 1,
+                    seq: 6,
+                    result: Ok(ResponseData::Ack),
+                },
+            )
+            .await
+            .unwrap();
+
+            // Request 2: return structured IpcError.
+            let req2: ClientFrame = read_frame(&mut conn).await.unwrap().unwrap();
+            assert!(matches!(req2, ClientFrame::Request { id: 2, .. }));
+            write_frame(
+                &mut conn,
+                &ServerFrame::Response {
+                    id: 2,
+                    seq: 6,
+                    result: Err(IpcError::ExternalQueueImmutable),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut opts = ConnectOptions::new(endpoint, true, "test-client");
+        opts.auto_spawn = false;
+        let mut client = DaemonClient::connect_or_spawn(&opts).await.unwrap();
+        assert_eq!(client.daemon_pid(), 4242);
+        assert_eq!(client.welcome_seq(), 5);
+
+        let (seq, data) = client.request(Command::Pause).await.unwrap();
+        assert_eq!(seq, 6);
+        assert_eq!(data, ResponseData::Ack);
+
+        // Interleaved event was preserved for `next_event()`.
+        let (ev_seq, ev) = client.next_event().await.unwrap().unwrap();
+        assert_eq!(ev_seq, 6);
+        assert!(matches!(
+            ev,
+            Event::Notice {
+                code: NoticeCode::AuthRequired,
+                ..
+            }
+        ));
+
+        let err = client
+            .request(Command::QueueRemove { indices: vec![0] })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::Daemon(IpcError::ExternalQueueImmutable)
+        ));
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
