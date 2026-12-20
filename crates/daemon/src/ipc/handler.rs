@@ -254,7 +254,10 @@ where
             Command::GetHealthAndTelemetry => {
                 Ok(ResponseData::Health(self.health_telemetry().await))
             }
-            Command::StartOAuthLogin => self.handle_start_oauth_login().await,
+            Command::StartOAuthLogin {
+                client_id,
+                redirect_uri,
+            } => self.handle_start_oauth_login(client_id, redirect_uri).await,
             Command::ShutdownDaemon => {
                 self.persist_runtime_state();
                 trigger_shutdown = true;
@@ -681,20 +684,30 @@ where
         }
     }
 
-    async fn handle_start_oauth_login(&mut self) -> Result<ResponseData, IpcError> {
-        let client_id = self
-            .cfg
-            .oauth_client_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+    async fn handle_start_oauth_login(
+        &mut self,
+        client_id: Option<String>,
+        redirect_uri: Option<String>,
+    ) -> Result<ResponseData, IpcError> {
+        let resolved_client_id = client_id
+            .or_else(|| self.cfg.oauth_client_id.clone())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| IpcError::InvalidArgument {
                 detail: "missing Spotify client_id; pass --client-id or set SPOTIFY_CLIENT_ID"
                     .to_owned(),
             })?;
+        let resolved_redirect_uri = redirect_uri
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.cfg.oauth_redirect_uri.clone());
+
+        self.cfg.oauth_client_id = Some(resolved_client_id.clone());
+        self.cfg.oauth_redirect_uri = resolved_redirect_uri.clone();
 
         let (url, login_handle) = self
             .net
-            .start_oauth_login(client_id, self.cfg.oauth_redirect_uri.clone())
+            .start_oauth_login(resolved_client_id, resolved_redirect_uri)
             .await
             .map_err(map_net_err)?;
 

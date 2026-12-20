@@ -84,7 +84,15 @@ pub enum CliCommand {
     Watch,
 
     /// Start interactive Spotify OAuth 2.0 PKCE login and print the authorization URL.
-    Auth,
+    Auth {
+        /// Spotify Developer OAuth client ID (fallback: `SPOTIFY_CLIENT_ID` or daemon config).
+        #[arg(long, env = "SPOTIFY_CLIENT_ID")]
+        client_id: Option<String>,
+
+        /// OAuth redirect URI (fallback: `SPOTIFY_REDIRECT_URI` or daemon default).
+        #[arg(long, env = "SPOTIFY_REDIRECT_URI")]
+        redirect_uri: Option<String>,
+    },
 
     /// Run one-time Soloist API key setup and ZeroConf Connect pairing via `smoothied --pair-soloist`.
     PairSoloist {

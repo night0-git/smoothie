@@ -183,7 +183,13 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
         | CliCommand::Doctor { .. }
         | CliCommand::PairSoloist { .. } => unreachable!(),
         CliCommand::Health => Ok(Command::GetHealthAndTelemetry),
-        CliCommand::Auth => Ok(Command::StartOAuthLogin),
+        CliCommand::Auth {
+            client_id,
+            redirect_uri,
+        } => Ok(Command::StartOAuthLogin {
+            client_id,
+            redirect_uri,
+        }),
         CliCommand::Shutdown => Ok(Command::ShutdownDaemon),
         CliCommand::Play {
             context,

@@ -15,7 +15,12 @@ pub enum Command {
     // --- System & Auth ---
     GetSnapshot,
     GetHealthAndTelemetry,
-    StartOAuthLogin,
+    StartOAuthLogin {
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        redirect_uri: Option<String>,
+    },
     ShutdownDaemon,
 
     // --- Transport ---

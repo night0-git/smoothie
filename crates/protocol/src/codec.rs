@@ -392,7 +392,7 @@ mod tests {
         match cmd {
             Command::GetSnapshot => "GetSnapshot",
             Command::GetHealthAndTelemetry => "GetHealthAndTelemetry",
-            Command::StartOAuthLogin => "StartOAuthLogin",
+            Command::StartOAuthLogin { .. } => "StartOAuthLogin",
             Command::ShutdownDaemon => "ShutdownDaemon",
             Command::PlayTracks { .. } => "PlayTracks",
             Command::PlayContext { .. } => "PlayContext",
@@ -628,7 +628,10 @@ mod tests {
         let all_commands = vec![
             Command::GetSnapshot,
             Command::GetHealthAndTelemetry,
-            Command::StartOAuthLogin,
+            Command::StartOAuthLogin {
+                client_id: Some("synthetic-client-id".to_owned()),
+                redirect_uri: Some("http://127.0.0.1:8888/callback".to_owned()),
+            },
             Command::ShutdownDaemon,
             Command::PlayTracks {
                 uris: vec![uri.clone()],

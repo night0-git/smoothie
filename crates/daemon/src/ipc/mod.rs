@@ -1302,8 +1302,18 @@ mod tests {
             ResponseData::Health(h) if h.oauth_authenticated && h.soloist_connected
         ));
         assert!(matches!(
-            call_err!(Command::StartOAuthLogin),
+            call_err!(Command::StartOAuthLogin {
+                client_id: None,
+                redirect_uri: None,
+            }),
             IpcError::InvalidArgument { .. }
+        ));
+        assert!(matches!(
+            call_ok!(Command::StartOAuthLogin {
+                client_id: Some("synthetic-client-id".to_owned()),
+                redirect_uri: None,
+            }),
+            ResponseData::OAuthUrl { .. }
         ));
         match call_ok!(Command::ListDevices) {
             ResponseData::Devices(devs) => {
