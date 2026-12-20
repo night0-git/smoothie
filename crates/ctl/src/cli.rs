@@ -60,6 +60,26 @@ pub enum CliCommand {
     /// Show backend connectivity and HTTP egress telemetry counters.
     Health,
 
+    /// Run live diagnostic and end-to-end verification checks against `smoothied`.
+    Doctor {
+        /// Comma-separated stages: `all`, `health`, `remote`, `claim`, `queue`, `transfer`, `sync`.
+        /// Defaults to non-intrusive `health,sync` unless `--live-playback` is set.
+        #[arg(long)]
+        stage: Option<String>,
+
+        /// Run the full live playback, queue, and device transfer suite (`--stage all`).
+        #[arg(long)]
+        live_playback: bool,
+
+        /// Optional remote Spotify Connect device name or ID for transfer verification.
+        #[arg(long)]
+        remote_device: Option<String>,
+
+        /// Exit with code 0 even when one or more checks fail.
+        #[arg(long)]
+        no_fail_exit: bool,
+    },
+
     /// Stream live daemon events (`--json` prints one JSON object per line).
     Watch,
 

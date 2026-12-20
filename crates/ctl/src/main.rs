@@ -4,6 +4,7 @@
 //! MessagePack local IPC and spawning the daemon on demand when not already running.
 
 mod cli;
+mod doctor;
 mod format;
 
 use std::process::ExitCode;
@@ -17,6 +18,7 @@ use protocol::{
 use crate::cli::{
     Cli, CliCommand, LibrarySubcommand, QueueSubcommand, SnapshotSubcommand, StageSubcommand,
 };
+use crate::doctor::{DoctorOptions, DoctorStage, run_doctor};
 use crate::format::{print_event, print_response, print_welcome_snapshot};
 
 #[tokio::main]
@@ -55,6 +57,28 @@ async fn run(cli: Cli) -> Result<(), String> {
         CliCommand::Watch => run_watch(&mut client, cli.json)
             .await
             .map_err(|e| e.to_string()),
+        CliCommand::Doctor {
+            stage,
+            live_playback,
+            remote_device,
+            no_fail_exit,
+        } => {
+            let stages = match stage {
+                Some(raw) => DoctorStage::parse_list(&raw)?,
+                None if live_playback => DoctorStage::ALL.to_vec(),
+                None => DoctorStage::SAFE_DEFAULT.to_vec(),
+            };
+            run_doctor(
+                client,
+                DoctorOptions {
+                    stages,
+                    remote_device,
+                    as_json: cli.json,
+                    no_fail_exit,
+                },
+            )
+            .await
+        }
         other => {
             let cmd = build_command(other)?;
             let (seq, data) = client.request(cmd).await.map_err(|e| e.to_string())?;
@@ -106,7 +130,7 @@ async fn run_watch(client: &mut DaemonClient, as_json: bool) -> Result<(), Clien
 
 fn build_command(cmd: CliCommand) -> Result<Command, String> {
     match cmd {
-        CliCommand::Status | CliCommand::Watch => unreachable!(),
+        CliCommand::Status | CliCommand::Watch | CliCommand::Doctor { .. } => unreachable!(),
         CliCommand::Health => Ok(Command::GetHealthAndTelemetry),
         CliCommand::Auth => Ok(Command::StartOAuthLogin),
         CliCommand::Shutdown => Ok(Command::ShutdownDaemon),
