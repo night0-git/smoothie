@@ -41,6 +41,9 @@ async fn main() -> ExitCode {
 /// `smoothied` child processes see values from the file.
 fn preload_from_env_arg() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(());
+    }
     let Some(path) = extract_from_env_path(&args) else {
         return Ok(());
     };
@@ -602,6 +605,45 @@ mod tests {
                 "custom.env".to_owned(),
             ]),
             Some(std::path::PathBuf::from("custom.env"))
+        );
+
+        // Mutually exclusive / dependent option guards.
+        assert!(
+            Cli::try_parse_from(["smoothie-ctl", "--from-env", "--env-file", "a", "status"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "smoothie-ctl",
+                "doctor",
+                "--stage",
+                "all",
+                "--live-playback"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "smoothie-ctl",
+                "play",
+                "--context",
+                "spotify:playlist:1",
+                "spotify:track:1"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["smoothie-ctl", "play", "--resume-saved", "spotify:track:1"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["smoothie-ctl", "volume", "101"]).is_err());
+        assert!(Cli::try_parse_from(["smoothie-ctl", "queue", "transform", "--desc"]).is_err());
+        assert!(
+            Cli::try_parse_from(["smoothie-ctl", "queue", "transform", "--seed", "1"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["smoothie-ctl", "queue", "transform", "--slice-len", "5"])
+                .is_err()
         );
     }
 }

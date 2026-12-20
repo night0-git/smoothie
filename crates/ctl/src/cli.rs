@@ -16,31 +16,51 @@ use protocol::{
 )]
 pub struct Cli {
     /// Override Unix domain socket path.
-    #[arg(long, global = true, conflicts_with = "pipe")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "pipe",
+        help_heading = "Global Options"
+    )]
     pub socket: Option<PathBuf>,
 
     /// Override Windows named pipe name.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub pipe: Option<String>,
 
     /// Emit machine-readable JSON output (NDJSON for `watch`).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub json: bool,
 
     /// Do not auto-spawn `smoothied` when no daemon is listening.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub no_spawn: bool,
 
     /// Explicit path to the `smoothied` executable used for auto-spawning.
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        env = "SMOOTHIE_DAEMON_BIN",
+        help_heading = "Global Options"
+    )]
     pub daemon_bin: Option<PathBuf>,
 
     /// Load `KEY=VALUE` pairs from `.env` in the current directory before running.
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "env_file",
+        help_heading = "Global Options"
+    )]
     pub from_env: bool,
 
     /// Load `KEY=VALUE` pairs from an explicit env file path before running.
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help_heading = "Global Options"
+    )]
     pub env_file: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -72,7 +92,7 @@ pub enum CliCommand {
     Doctor {
         /// Comma-separated stages: `all`, `health`, `remote`, `claim`, `queue`, `transfer`, `sync`.
         /// Defaults to non-intrusive `health,sync` unless `--live-playback` is set.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "live_playback")]
         stage: Option<String>,
 
         /// Run the full live playback, queue, and device transfer suite (`--stage all`).
@@ -120,8 +140,8 @@ pub enum CliCommand {
         #[arg(long)]
         device_name: Option<String>,
 
-        /// Explicit path to the Soloist executable.
-        #[arg(long)]
+        /// Explicit path to the Soloist executable (fallback: `SOLOIST_BIN`).
+        #[arg(long, env = "SOLOIST_BIN")]
         soloist_bin: Option<PathBuf>,
 
         /// Soloist API key (fallback: `SPOTIFY_SOLOIST_KEY`).
@@ -135,7 +155,7 @@ pub enum CliCommand {
     /// Start playing track URIs or a Spotify context URI (`--context`).
     Play {
         /// Spotify context URI (`spotify:playlist:...`, `spotify:album:...`, etc.).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "uris")]
         context: Option<String>,
 
         /// Explicit track URIs to play when `--context` is not provided.
@@ -150,11 +170,11 @@ pub enum CliCommand {
         position_ms: u64,
 
         /// Restore the saved track, position, and queue for `--context` when available.
-        #[arg(long)]
+        #[arg(long, requires = "context", conflicts_with = "uris")]
         resume_saved: bool,
 
         /// Skip applying saved per-context shuffle/repeat preferences.
-        #[arg(long)]
+        #[arg(long, requires = "context", conflicts_with = "uris")]
         no_saved_prefs: bool,
     },
 
@@ -177,7 +197,10 @@ pub enum CliCommand {
     Seek { position_ms: u64 },
 
     /// Set playback volume (`0..=100`).
-    Volume { pct: u8 },
+    Volume {
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        pct: u8,
+    },
 
     /// Enable or disable shuffle (`on` / `off`).
     Shuffle { state: ToggleArg },
@@ -468,7 +491,7 @@ pub struct TransformArgs {
     pub sort: Option<SortArg>,
 
     /// Reverse sort direction when `--sort` is specified.
-    #[arg(long)]
+    #[arg(long, requires = "sort")]
     pub desc: bool,
 
     /// Reverse track order.
@@ -480,11 +503,11 @@ pub struct TransformArgs {
     pub shuffle: bool,
 
     /// Number of leading tracks preserved before shuffling.
-    #[arg(long, default_value_t = 0)]
-    pub preserve_prefix: usize,
+    #[arg(long, requires = "shuffle")]
+    pub preserve_prefix: Option<usize>,
 
     /// Optional deterministic seed for `--shuffle`.
-    #[arg(long)]
+    #[arg(long, requires = "shuffle")]
     pub seed: Option<u64>,
 
     /// Spread tracks by the same artist evenly.
@@ -496,7 +519,7 @@ pub struct TransformArgs {
     pub slice_start: Option<usize>,
 
     /// Slice length (used with `--slice-start`).
-    #[arg(long)]
+    #[arg(long, requires = "slice_start")]
     pub slice_len: Option<usize>,
 }
 
@@ -564,7 +587,7 @@ impl TransformArgs {
         }
         if self.shuffle {
             ops.push(BuilderOp::Shuffle {
-                preserve_prefix: self.preserve_prefix,
+                preserve_prefix: self.preserve_prefix.unwrap_or(0),
                 seed: self.seed,
             });
         }
