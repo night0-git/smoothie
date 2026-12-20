@@ -386,7 +386,7 @@ async fn spawn_and_connect(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         ClientError::SpawnFailed(format!("could not launch {}: {e}", daemon_bin.display()))
     })?;
 
@@ -396,10 +396,22 @@ async fn spawn_and_connect(
         match IpcStream::connect(&opts.endpoint).await {
             Ok(stream) => return Ok(stream),
             Err(err) if Instant::now() < deadline && is_not_running_error(&err) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(ClientError::SpawnFailed(format!(
+                        "{} exited before accepting connections: {status}",
+                        daemon_bin.display()
+                    )));
+                }
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(CONNECT_RETRY_MAX);
             }
             Err(_) if Instant::now() >= deadline => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(ClientError::SpawnFailed(format!(
+                        "{} exited before accepting connections: {status}",
+                        daemon_bin.display()
+                    )));
+                }
                 return Err(ClientError::SpawnTimeout {
                     endpoint: format!("{:?}", opts.endpoint),
                 });
@@ -796,6 +808,156 @@ mod tests {
         assert_eq!(data, ResponseData::Ack);
 
         drop(handle);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_spawn_fails_fast_on_missing_or_exiting_binary_and_releases_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("smoothie-client-spawn-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = Endpoint::UnixSocket(dir.join("missing.sock"));
+        let lockfile = dir.join("spawn.lock");
+
+        // 1. Missing binary returns SpawnFailed immediately.
+        let mut opts = ConnectOptions::new(endpoint.clone(), true, "spawn-fail-client");
+        opts.auto_spawn = true;
+        opts.lockfile = lockfile.clone();
+        opts.daemon_bin = Some(dir.join("does-not-exist-smoothied"));
+        opts.connect_timeout = Duration::from_secs(5);
+        let err = DaemonClient::connect_or_spawn(&opts).await.err().unwrap();
+        assert!(matches!(err, ClientError::SpawnFailed(_)));
+
+        // 2. Binary that exits immediately fails fast with SpawnFailed instead of waiting 5s.
+        #[cfg(unix)]
+        {
+            opts.daemon_bin = Some(PathBuf::from("/bin/false"));
+            let t0 = Instant::now();
+            let err = DaemonClient::connect_or_spawn(&opts).await.err().unwrap();
+            assert!(
+                matches!(err, ClientError::SpawnFailed(ref msg) if msg.contains("exited before accepting connections")),
+                "expected fast SpawnFailed, got {err:?}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "expected fail-fast (<2s), took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 3. Spawn lockfile was released cleanly and can be re-acquired immediately.
+        let lock_handle = acquire_spawn_lock(&lockfile).unwrap();
+        drop(lock_handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_snapshot() -> DaemonSnapshot {
+        use crate::{
+            HealthTelemetry, LibrarySyncPhase, LibrarySyncState, PlaybackState, PlaybackStatus,
+            QueueSummary, RepeatMode, SyncState,
+        };
+        DaemonSnapshot {
+            sync_state: SyncState::Detached,
+            playback: PlaybackState {
+                status: PlaybackStatus::Idle,
+                is_local_active: false,
+                active_device_id: None,
+                context_uri: None,
+                item: None,
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            },
+            queue: QueueSummary {
+                revision: 0,
+                current: None,
+                external_len: 0,
+                manual_len: 0,
+                context_len: 0,
+                loop_manual_only: false,
+                dirty: false,
+                can_undo: false,
+                can_redo: false,
+            },
+            playlist_count: 0,
+            track_count: 0,
+            library_sync: LibrarySyncState {
+                phase: LibrarySyncPhase::Idle,
+                synced_playlists: 0,
+                total_playlists: 0,
+                last_completed_ms: None,
+            },
+            health: HealthTelemetry {
+                soloist_connected: false,
+                soloist_device_id: None,
+                soloist_expires_in_days: None,
+                oauth_authenticated: false,
+                http_requests_total: 0,
+                http_bytes_rx: 0,
+                http_429_count: 0,
+                background_in_flight: 0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_spawn_lockfile_serializes_racing_clients_onto_existing_daemon() {
+        let dir =
+            std::env::temp_dir().join(format!("smoothie-client-spawn-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = Endpoint::UnixSocket(dir.join("race.sock"));
+        let lockfile = dir.join("race.lock");
+
+        // Hold the spawn lock as if an initial spawner is starting smoothied, bind the socket,
+        // then release the lock. Both racing clients should attach without attempting to spawn
+        // the deliberately non-existent daemon_bin.
+        let held_lock = acquire_spawn_lock(&lockfile).unwrap();
+        let mut listener = crate::IpcListener::bind(&endpoint).unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut conn = listener.accept().await.unwrap();
+                let hello: ClientFrame = read_frame(&mut conn).await.unwrap().unwrap();
+                assert!(matches!(hello, ClientFrame::Hello { .. }));
+                write_frame(
+                    &mut conn,
+                    &ServerFrame::Welcome {
+                        protocol_version: PROTOCOL_VERSION,
+                        daemon_pid: 7777,
+                        seq: 1,
+                        snapshot: Box::new(test_snapshot()),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut opts = ConnectOptions::new(endpoint, true, "racing-client");
+        opts.auto_spawn = true;
+        opts.lockfile = lockfile;
+        opts.daemon_bin = Some(dir.join("must-not-be-spawned"));
+
+        let opts_a = opts.clone();
+        let opts_b = opts;
+        let client_a = tokio::spawn(async move { DaemonClient::connect_or_spawn(&opts_a).await });
+        let client_b = tokio::spawn(async move { DaemonClient::connect_or_spawn(&opts_b).await });
+
+        // Brief delay so both tasks contend on the lockfile, then release.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(held_lock);
+
+        let a = client_a.await.unwrap().unwrap();
+        let b = client_b.await.unwrap().unwrap();
+        assert_eq!(a.daemon_pid(), 7777);
+        assert_eq!(b.daemon_pid(), 7777);
+
+        drop(a);
+        drop(b);
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
