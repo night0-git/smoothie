@@ -31,6 +31,7 @@ use crate::playback::backend::{
 pub const SOLOIST_EXPIRED_EXIT_CODE: i32 = 10;
 
 const LISTENING_LINE: &str = "websocket server listening on ";
+const REGISTERED_LINE: &str = "hm://connect-state/v1/cluster";
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const FETCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -67,6 +68,7 @@ struct SoloistRuntime {
     device_id: RwLock<Option<DeviceId>>,
     expires_in_days: RwLock<Option<i32>>,
     connected: AtomicBool,
+    registered: AtomicBool,
     cmd_tx: mpsc::UnboundedSender<Value>,
     event_tx: broadcast::Sender<BackendEvent>,
     child: Mutex<Option<Child>>,
@@ -131,6 +133,7 @@ impl SoloistBackend {
             device_id: RwLock::new(None),
             expires_in_days: RwLock::new(None),
             connected: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),
@@ -209,6 +212,7 @@ impl SoloistBackend {
             device_id: RwLock::new(device_id),
             expires_in_days: RwLock::new(expires_in_days),
             connected: AtomicBool::new(false),
+            registered: AtomicBool::new(true),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),
@@ -246,6 +250,10 @@ impl PlaybackBackend for SoloistBackend {
 
     fn is_connected(&self) -> bool {
         self.rt.connected.load(Ordering::Acquire)
+    }
+
+    fn is_registered(&self) -> bool {
+        self.rt.connected.load(Ordering::Acquire) && self.rt.registered.load(Ordering::Acquire)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
@@ -439,6 +447,9 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
         if line.contains(LISTENING_LINE) {
             listening.notify_waiters();
         }
+        if line.contains(REGISTERED_LINE) {
+            rt.registered.store(true, Ordering::Release);
+        }
         let mut ready_updated = false;
         if let Some(days) = parse_expires_in_days(&line)
             && let Ok(mut g) = rt.expires_in_days.write()
@@ -489,6 +500,22 @@ async fn spawn_ws_loop(
                             if let Ok(payload) = serde_json::from_str::<Value>(&text)
                                 && let Some(event) = parse_ws_event(&payload)
                             {
+                                if matches!(
+                                    &event,
+                                    BackendEvent::DeviceChanged { is_active: true }
+                                        | BackendEvent::AuthState {
+                                            is_active: true,
+                                            ..
+                                        }
+                                        | BackendEvent::PlaybackState(
+                                            BackendPlaybackSnapshot {
+                                                is_active: true,
+                                                ..
+                                            }
+                                        )
+                                ) {
+                                    rt.registered.store(true, Ordering::Release);
+                                }
                                 let _ = rt.event_tx.send(event);
                             }
                         }
@@ -505,6 +532,7 @@ async fn spawn_ws_loop(
         };
 
         rt.connected.store(false, Ordering::Release);
+        rt.registered.store(false, Ordering::Release);
         // Check whether the child process exited with the expiry code before reporting disconnect.
         let expired = if let Some(child) = rt.child.lock().await.as_mut() {
             matches!(

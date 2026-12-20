@@ -1068,7 +1068,7 @@ where
             self.backend.device_id()
         } else {
             self.playback.active_device_id.clone().or_else(|| {
-                if self.backend_logged_in {
+                if self.backend_logged_in && self.backend.is_registered() {
                     self.backend.device_id()
                 } else {
                     None

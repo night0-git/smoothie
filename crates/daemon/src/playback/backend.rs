@@ -111,6 +111,12 @@ pub trait PlaybackBackend: Send + Sync {
     /// Returns true while the local control transport is connected.
     fn is_connected(&self) -> bool;
 
+    /// Returns true once the local device has registered on Spotify Connect and can be targeted
+    /// by Web API playback commands.
+    fn is_registered(&self) -> bool {
+        self.is_connected()
+    }
+
     /// Subscribes to the broadcast stream of backend events.
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
 

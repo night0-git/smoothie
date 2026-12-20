@@ -129,6 +129,10 @@ where
         self.current().is_some_and(|b| b.is_connected())
     }
 
+    fn is_registered(&self) -> bool {
+        self.current().is_some_and(|b| b.is_registered())
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
         self.inner.event_tx.subscribe()
     }
