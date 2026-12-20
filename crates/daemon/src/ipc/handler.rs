@@ -48,7 +48,7 @@ pub(crate) struct DaemonCore<B, N> {
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
     shutdown_tx: watch::Sender<bool>,
     sync_task: Option<tokio::task::JoinHandle<()>>,
-    oauth_task: Option<tokio::task::JoinHandle<()>>,
+    oauth_task: Option<(tokio::task::JoinHandle<()>, tokio::task::AbortHandle)>,
     reconcile_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -637,8 +637,9 @@ where
         if let Some(handle) = self.sync_task.take() {
             handle.abort();
         }
-        if let Some(handle) = self.oauth_task.take() {
-            handle.abort();
+        if let Some((wrapper, login_abort)) = self.oauth_task.take() {
+            login_abort.abort();
+            wrapper.abort();
         }
         if let Some(handle) = self.reconcile_task.take() {
             handle.abort();
@@ -705,25 +706,35 @@ where
         self.cfg.oauth_client_id = Some(resolved_client_id.clone());
         self.cfg.oauth_redirect_uri = resolved_redirect_uri.clone();
 
+        // Cancel and drain any previous in-flight OAuth callback listener before re-binding
+        // the redirect port so consecutive `auth` calls never fail with Address already in use.
+        if let Some((wrapper, login_abort)) = self.oauth_task.take() {
+            login_abort.abort();
+            let _ = wrapper.await;
+        }
+
         let (url, login_handle) = self
             .net
             .start_oauth_login(resolved_client_id, resolved_redirect_uri)
             .await
             .map_err(map_net_err)?;
 
-        if let Some(prev) = self.oauth_task.take() {
-            prev.abort();
-        }
+        let login_abort = login_handle.abort_handle();
         let tx = self.internal_tx.clone();
-        self.oauth_task = Some(tokio::spawn(async move {
-            let outcome = match login_handle.await {
-                Ok(res) => res,
-                Err(err) => Err(NetError::AuthFailed(format!(
-                    "oauth callback task failed: {err}"
-                ))),
-            };
-            let _ = tx.send(InternalMsg::OAuthCompleted(outcome));
-        }));
+        let wrapper = tokio::spawn(async move {
+            match login_handle.await {
+                Ok(res) => {
+                    let _ = tx.send(InternalMsg::OAuthCompleted(res));
+                }
+                Err(err) if err.is_cancelled() => {}
+                Err(err) => {
+                    let _ = tx.send(InternalMsg::OAuthCompleted(Err(NetError::AuthFailed(
+                        format!("oauth callback task failed: {err}"),
+                    ))));
+                }
+            }
+        });
+        self.oauth_task = Some((wrapper, login_abort));
 
         Ok(ResponseData::OAuthUrl { url })
     }
