@@ -29,6 +29,7 @@ struct CliArgs {
     enable_soloist: bool,
     pair_soloist_only: bool,
     auto_sync_on_start: bool,
+    verbose: bool,
     show_help: bool,
 }
 
@@ -46,6 +47,7 @@ impl CliArgs {
         let mut enable_soloist = true;
         let mut pair_soloist_only = false;
         let mut auto_sync_on_start = true;
+        let mut verbose = false;
         let mut show_help = false;
 
         let mut args = env::args().skip(1);
@@ -92,6 +94,9 @@ impl CliArgs {
                 "--no-auto-sync" => {
                     auto_sync_on_start = false;
                 }
+                "-v" | "--verbose" => {
+                    verbose = true;
+                }
                 other => {
                     return Err(format!("unknown argument: {other}"));
                 }
@@ -110,6 +115,7 @@ impl CliArgs {
             enable_soloist,
             pair_soloist_only,
             auto_sync_on_start,
+            verbose,
             show_help,
         })
     }
@@ -138,6 +144,7 @@ fn print_usage() {
          \t--redirect-uri <URI>   OAuth redirect URI (fallback: SPOTIFY_REDIRECT_URI)\n\
          \t--no-soloist           Start without launching a local Soloist playback process\n\
          \t--no-auto-sync         Skip automatic background library delta sync on startup\n\
+         \t-v, --verbose          Print detailed daemon, IPC, sync, and Soloist logs to stderr\n\
          \t-h, --help             Show this help message"
     );
 }
@@ -167,6 +174,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: CliArgs) -> Result<(), String> {
+    daemon::log::init_from_env(cli.verbose);
     if cli.pair_soloist_only {
         let mut soloist_cfg = SoloistConfig::with_dirs(
             cli.data_dir.join("soloist-data"),
@@ -200,6 +208,15 @@ async fn run(cli: CliArgs) -> Result<(), String> {
     // 2. Bind local IPC immediately so clients can browse/search SQLite and edit queues right away.
     let listener = IpcListener::bind(&cli.endpoint)
         .map_err(|e| format!("failed to bind IPC endpoint {:?}: {e}", cli.endpoint))?;
+    daemon::log::info(
+        "daemon",
+        format!(
+            "listening on {:?} (data_dir={}, verbose={})",
+            cli.endpoint,
+            cli.data_dir.display(),
+            daemon::log::is_verbose()
+        ),
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     spawn_signal_watcher(shutdown_tx.clone());
@@ -226,11 +243,21 @@ async fn run(cli: CliArgs) -> Result<(), String> {
                             if *boot_shutdown.borrow() {
                                 soloist.shutdown().await;
                             } else {
+                                daemon::log::info(
+                                    "soloist",
+                                    format!(
+                                        "attached (device_id={:?})",
+                                        soloist.device_id()
+                                    ),
+                                );
                                 backend_c.attach(soloist).await;
                             }
                         }
                         Err(err) => {
-                            eprintln!("smoothied: local playback backend unavailable: {err}");
+                            daemon::log::info(
+                                "soloist",
+                                format!("local playback backend unavailable: {err}"),
+                            );
                             backend_c.emit_startup_failure(&err);
                         }
                     }

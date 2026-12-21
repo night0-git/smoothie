@@ -5,6 +5,7 @@
 
 pub mod builder;
 pub mod ipc;
+pub mod log;
 pub mod net;
 pub mod playback;
 pub mod store;

@@ -201,8 +201,9 @@ async fn handle_client_connection(
     match first_frame {
         ClientFrame::Hello {
             protocol_version,
-            client_name: _,
+            client_name,
         } => {
+            crate::log::info("ipc", format!("client connected: {client_name}"));
             if protocol_version != PROTOCOL_VERSION {
                 let err_frame = ServerFrame::Response {
                     id: 0,

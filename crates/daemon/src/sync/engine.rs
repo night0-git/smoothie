@@ -287,6 +287,15 @@ where
                 self.emit_playback_changed();
             }
             BackendEvent::TrackChanged(item) => {
+                crate::log::debug(
+                    "sync",
+                    format!(
+                        "TrackChanged uri={:?} sync={:?} queue_dirty={}",
+                        item.as_ref().map(|t| t.uri.as_str()),
+                        self.sync_state,
+                        self.queue.is_dirty()
+                    ),
+                );
                 self.playback.item = item.clone();
                 self.emit_playback_changed();
 
@@ -295,6 +304,10 @@ where
                     && let Some(track) = &item
                 {
                     if self.queue.is_dirty() {
+                        crate::log::info(
+                            "sync",
+                            format!("flushing dirty local queue at track boundary {}", track.uri),
+                        );
                         let _ = self.flush_dirty_queue_at_boundary(track).await;
                     } else if self.queue.reconcile_backend_track(track) {
                         self.emit_queue_changed();
@@ -1139,6 +1152,15 @@ where
 
     fn set_sync_state(&mut self, next: SyncState) {
         if self.sync_state != next {
+            crate::log::info(
+                "sync",
+                format!(
+                    "{:?} -> {:?} (active_device={:?})",
+                    self.sync_state,
+                    next,
+                    self.playback.active_device_id().map(DeviceId::as_str)
+                ),
+            );
             self.sync_state = next;
             if !self.suppressing_broadcasts {
                 self.emit_always(Event::SyncStateChanged {

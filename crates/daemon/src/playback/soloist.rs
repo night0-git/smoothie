@@ -565,13 +565,14 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let cleaned = strip_ansi(&line).trim().to_owned();
-        if !cleaned.is_empty()
-            && let Ok(mut buf) = recent_output.lock()
-        {
-            if buf.len() == RECENT_STDIO_LINES {
-                buf.pop_front();
+        if !cleaned.is_empty() {
+            crate::log::debug("soloist", &cleaned);
+            if let Ok(mut buf) = recent_output.lock() {
+                if buf.len() == RECENT_STDIO_LINES {
+                    buf.pop_front();
+                }
+                buf.push_back(cleaned);
             }
-            buf.push_back(cleaned);
         }
         if line.contains(LISTENING_LINE) {
             listening.notify_waiters();

@@ -171,6 +171,9 @@ where
 
     /// Forwards an incoming `BackendEvent` into `SyncEngine` and persists context state changes.
     pub(crate) async fn on_backend_event(&mut self, event: BackendEvent) {
+        if crate::log::is_verbose() {
+            crate::log::debug("backend", format!("{event:?}"));
+        }
         // These lifecycle events change local backend availability or device metadata in
         // `HealthTelemetry`; push `Event::HealthChanged` so clients update without probing.
         let broadcast_health = matches!(
@@ -242,7 +245,20 @@ where
             Err(unhandled) => unhandled,
         };
 
+        let cmd_label = if crate::log::is_verbose() {
+            Some(format!("{cmd:?}"))
+        } else {
+            None
+        };
+        let started = std::time::Instant::now();
         let (reply_seq, res, should_shutdown) = self.handle_command(cmd).await;
+        if let Some(label) = cmd_label {
+            let status = if res.is_ok() { "ok" } else { "err" };
+            crate::log::debug(
+                "ipc",
+                format!("{label} -> {status} ({} ms)", started.elapsed().as_millis()),
+            );
+        }
         let _ = reply.send((reply_seq, res));
         should_shutdown
     }
