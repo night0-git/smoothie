@@ -384,6 +384,8 @@ pub enum LibrarySubcommand {
     Playlists,
     /// List cached tracks inside a playlist.
     Tracks { playlist_id: String },
+    /// List locally synced Liked Songs.
+    Liked,
     /// Trigger background delta library synchronization (`--full` forces full refresh).
     Sync {
         #[arg(long)]

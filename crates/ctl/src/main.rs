@@ -463,6 +463,7 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
             LibrarySubcommand::Tracks { playlist_id } => Ok(Command::GetPlaylistTracks {
                 playlist_id: PlaylistId::from(playlist_id),
             }),
+            LibrarySubcommand::Liked => Ok(Command::GetLikedTracks),
             LibrarySubcommand::Sync { full } => {
                 Ok(Command::TriggerLibrarySync { force_full: full })
             }
