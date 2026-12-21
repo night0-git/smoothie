@@ -5,10 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use protocol::{ConnectOptions, DaemonClient, Endpoint, Event, EventStream};
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +120,8 @@ pub struct DaemonSpawnConfig {
 /// Managed real `smoothied` OS child process that is killed automatically on drop.
 pub struct DaemonProcess {
     child: Child,
+    stderr_log: Arc<Mutex<String>>,
+    _stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DaemonProcess {
@@ -168,12 +172,27 @@ impl DaemonProcess {
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().expect("spawn smoothied binary");
+        let stderr_log = Arc::new(Mutex::new(String::new()));
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let log = Arc::clone(&stderr_log);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let mut buf = log.lock().unwrap();
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            })
+        });
 
         // Poll IPC readiness deterministically (fail fast if smoothied exits early).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                panic!("smoothied exited before IPC bind: {status}");
+                panic!(
+                    "smoothied exited before IPC bind ({status}): {}",
+                    stderr_log.lock().unwrap()
+                );
             }
             if DaemonClient::connect_or_spawn(&env.connect_options("e2e-probe", false))
                 .await
@@ -183,12 +202,22 @@ impl DaemonProcess {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for smoothied IPC readiness"
+                "timed out waiting for smoothied IPC readiness; stderr: {}",
+                stderr_log.lock().unwrap()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        Self { child }
+        Self {
+            child,
+            stderr_log,
+            _stderr_task: stderr_task,
+        }
+    }
+
+    /// Returns all stderr output captured from `smoothied` so far.
+    pub fn stderr(&self) -> String {
+        self.stderr_log.lock().unwrap().clone()
     }
 
     /// Waits for `smoothied` to exit cleanly within `timeout`.

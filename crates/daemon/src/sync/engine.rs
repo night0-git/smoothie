@@ -165,8 +165,14 @@ where
     }
 
     /// Captures durable per-context resume state (shuffle, repeat, last track, position,
-    /// and upcoming queue) whenever playback is attached to a non-synthetic `ContextUri`.
+    /// and upcoming queue) whenever local playback is attached to a non-synthetic `ContextUri`.
+    ///
+    /// Skipped when `SyncState != LocalActive` so merely observing a remote Connect device never
+    /// overwrites locally saved per-context preferences or resume checkpoints on shutdown.
     pub fn capture_context_resume_state(&self) -> Option<(ContextUri, ContextResumeWrite)> {
+        if self.sync_state != SyncState::LocalActive {
+            return None;
+        }
         let ctx = self.playback.context_uri.clone()?;
         if is_synthetic_webapi_context(Some(&ctx)) {
             return None;
