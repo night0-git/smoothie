@@ -1,0 +1,16 @@
+//! Spotify catalog & context view service skeleton.
+//!
+//! Planned responsibilities: fetch Album, Artist (profile + albums), external Playlist, Track,
+//! Show/Episode pages, and online Catalog Search (`GET /search`, 10-result Personal tier cap)
+//! through `daemon::net` on `PriorityLane::Interactive` without blocking the core actor loop.
+
+/// Service placeholder for Spotify catalog views and online catalog search.
+#[derive(Debug, Default)]
+pub struct CatalogService;
+
+impl CatalogService {
+    /// Creates an idle `CatalogService` with no cold-start network I/O.
+    pub fn new() -> Self {
+        Self
+    }
+}

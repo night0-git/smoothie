@@ -272,8 +272,8 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         oauth_client_id,
         oauth_redirect_uri: cli.oauth_redirect_uri,
         auto_sync_on_start: cli.auto_sync_on_start,
-        #[cfg(feature = "utilities")]
-        utilities: daemon::utilities::UtilityConfig::from_cache_dir(&cli.cache_dir),
+        #[cfg(feature = "extras")]
+        extras: daemon::extras::ExtrasConfig::from_cache_dir(&cli.cache_dir),
         ..DaemonConfig::default()
     };
 

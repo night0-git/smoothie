@@ -30,8 +30,8 @@ pub struct DaemonConfig {
     pub oauth_redirect_uri: String,
     pub auto_sync_on_start: bool,
     pub broadcast_capacity: usize,
-    #[cfg(feature = "utilities")]
-    pub utilities: crate::utilities::UtilityConfig,
+    #[cfg(feature = "extras")]
+    pub extras: crate::extras::ExtrasConfig,
 }
 
 impl Default for DaemonConfig {
@@ -43,8 +43,8 @@ impl Default for DaemonConfig {
                 .unwrap_or_else(|_| DEFAULT_OAUTH_REDIRECT_URI.to_owned()),
             auto_sync_on_start: true,
             broadcast_capacity: EVENT_BROADCAST_CAPACITY,
-            #[cfg(feature = "utilities")]
-            utilities: crate::utilities::UtilityConfig::default(),
+            #[cfg(feature = "extras")]
+            extras: crate::extras::ExtrasConfig::default(),
         }
     }
 }

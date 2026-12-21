@@ -1,11 +1,14 @@
-//! Optional non-core daemon utilities isolated from the playback, sync, and builder core.
+//! Optional non-core daemon extras isolated from the playback, sync, and builder core.
 //!
 //! Core subsystems (`playback`, `sync`, `builder`, `store`, `net`) must never depend on this
-//! module. Utility commands are dispatched from `ipc` off the single-owner actor loop so slow
-//! external I/O (CDN cover downloads, lyrics providers, catalog lookups) cannot stall interactive
-//! transport or queue mutations.
+//! module. Extras commands are dispatched from `ipc` off the single-owner actor loop so slow
+//! external I/O (catalog views, browse/history, CDN cover downloads, lyrics providers) cannot
+//! stall interactive transport or queue mutations.
 
 pub mod art;
+pub mod browse;
+pub mod catalog;
+pub mod history;
 pub mod lyrics;
 pub mod profile;
 
@@ -17,6 +20,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::net::NetClient;
 
 use self::art::ArtCacheService;
+use self::browse::BrowseService;
+use self::catalog::CatalogService;
+use self::history::HistoryService;
 use self::lyrics::LyricsService;
 use self::profile::ProfileService;
 
@@ -26,12 +32,12 @@ pub const DEFAULT_ART_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Default concurrency cap for external CDN cover art downloads.
 pub const DEFAULT_ART_MAX_CONCURRENCY: usize = 4;
 
-/// Reply channel handed off from `ipc::server` for detached async utility responses.
-pub type UtilityReply = oneshot::Sender<(u64, Result<ResponseData, IpcError>)>;
+/// Reply channel handed off from `ipc::server` for detached async extras responses.
+pub type ExtrasReply = oneshot::Sender<(u64, Result<ResponseData, IpcError>)>;
 
-/// Runtime configuration for optional daemon utilities.
+/// Runtime configuration for optional daemon extras.
 #[derive(Debug, Clone)]
-pub struct UtilityConfig {
+pub struct ExtrasConfig {
     pub art_cache_dir: PathBuf,
     pub art_cache_max_bytes: u64,
     pub art_max_concurrency: usize,
@@ -39,8 +45,8 @@ pub struct UtilityConfig {
     pub lyrics_enabled: bool,
 }
 
-impl UtilityConfig {
-    /// Derives disposable utility cache paths beneath `cache_dir`.
+impl ExtrasConfig {
+    /// Derives disposable extras cache paths beneath `cache_dir`.
     pub fn from_cache_dir(cache_dir: &Path) -> Self {
         Self {
             art_cache_dir: cache_dir.join("art"),
@@ -52,30 +58,37 @@ impl UtilityConfig {
     }
 }
 
-impl Default for UtilityConfig {
+impl Default for ExtrasConfig {
     fn default() -> Self {
         Self::from_cache_dir(&std::env::temp_dir().join("smoothie-cache"))
     }
 }
 
-/// Asynchronous utility completions delivered back to `DaemonCore` for persistence or fan-out.
+/// Asynchronous extras completions delivered back to `DaemonCore` for persistence or fan-out.
 #[derive(Debug)]
-pub enum UtilityMsg {}
+pub enum ExtrasMsg {}
 
-/// Coordinator owning non-core utility services (`profile`, `art`, `lyrics`).
-pub struct UtilityHub<N> {
+/// Coordinator owning non-core extras services (`profile`, `catalog`, `history`, `browse`, `art`,
+/// `lyrics`).
+pub struct ExtrasHub<N> {
     net: N,
-    cfg: UtilityConfig,
-    notify_tx: mpsc::UnboundedSender<UtilityMsg>,
+    cfg: ExtrasConfig,
+    notify_tx: mpsc::UnboundedSender<ExtrasMsg>,
     profile: ProfileService,
+    catalog: CatalogService,
+    history: HistoryService,
+    browse: BrowseService,
     art: ArtCacheService,
     lyrics: LyricsService,
 }
 
-impl<N: NetClient + Clone + Send + Sync + 'static> UtilityHub<N> {
-    /// Creates a new `UtilityHub` without blocking cold-start IPC bind on network or disk I/O.
-    pub fn new(net: N, cfg: UtilityConfig, notify_tx: mpsc::UnboundedSender<UtilityMsg>) -> Self {
+impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
+    /// Creates a new `ExtrasHub` without blocking cold-start IPC bind on network or disk I/O.
+    pub fn new(net: N, cfg: ExtrasConfig, notify_tx: mpsc::UnboundedSender<ExtrasMsg>) -> Self {
         let profile = ProfileService::new();
+        let catalog = CatalogService::new();
+        let history = HistoryService::new();
+        let browse = BrowseService::new();
         let art = ArtCacheService::new(
             cfg.art_cache_dir.clone(),
             cfg.art_cache_max_bytes,
@@ -87,13 +100,16 @@ impl<N: NetClient + Clone + Send + Sync + 'static> UtilityHub<N> {
             cfg,
             notify_tx,
             profile,
+            catalog,
+            history,
+            browse,
             art,
             lyrics,
         }
     }
 
-    /// Returns the active utility configuration.
-    pub fn config(&self) -> &UtilityConfig {
+    /// Returns the active extras configuration.
+    pub fn config(&self) -> &ExtrasConfig {
         &self.cfg
     }
 
@@ -102,21 +118,27 @@ impl<N: NetClient + Clone + Send + Sync + 'static> UtilityHub<N> {
         let _ = (&self.net, &self.notify_tx, &self.profile);
     }
 
-    /// Attempts to claim and execute a utility `Command` asynchronously off the `DaemonCore` loop.
+    /// Attempts to claim and execute an extras `Command` asynchronously off the `DaemonCore` loop.
     ///
-    /// Returns `Ok(())` when a utility service took ownership of `reply`, or `Err((cmd, reply))`
+    /// Returns `Ok(())` when an extras service took ownership of `reply`, or `Err((cmd, reply))`
     /// when `cmd` belongs to the core daemon router.
     pub fn try_dispatch(
         &self,
         cmd: Command,
         _seq: u64,
-        reply: UtilityReply,
-    ) -> Result<(), (Command, UtilityReply)> {
-        let _ = (&self.art, &self.lyrics);
+        reply: ExtrasReply,
+    ) -> Result<(), (Command, ExtrasReply)> {
+        let _ = (
+            &self.catalog,
+            &self.history,
+            &self.browse,
+            &self.art,
+            &self.lyrics,
+        );
         Err((cmd, reply))
     }
 
-    /// Cancels any background utility work during daemon shutdown.
+    /// Cancels any background extras work during daemon shutdown.
     pub fn shutdown(&mut self) {}
 }
 
@@ -127,8 +149,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn utility_config_places_disposable_caches_under_cache_dir() {
-        let cfg = UtilityConfig::from_cache_dir(Path::new("/var/cache/smoothie"));
+    fn extras_config_places_disposable_caches_under_cache_dir() {
+        let cfg = ExtrasConfig::from_cache_dir(Path::new("/var/cache/smoothie"));
         assert_eq!(cfg.art_cache_dir, Path::new("/var/cache/smoothie/art"));
         assert_eq!(
             cfg.lyrics_cache_path,

@@ -36,8 +36,8 @@ pub(crate) struct DaemonCore<B, N> {
     sync: SyncEngine<B, N>,
     sync_event_rx: mpsc::UnboundedReceiver<Event>,
     net: N,
-    #[cfg(feature = "utilities")]
-    utilities: crate::utilities::UtilityHub<N>,
+    #[cfg(feature = "extras")]
+    extras: crate::extras::ExtrasHub<N>,
     cfg: DaemonConfig,
     library_sync: LibrarySyncState,
     library_sync_running: bool,
@@ -66,9 +66,7 @@ where
         seq: Arc<AtomicU64>,
         broadcast_tx: broadcast::Sender<(u64, Event)>,
         internal_tx: mpsc::UnboundedSender<InternalMsg>,
-        #[cfg(feature = "utilities")] utility_tx: mpsc::UnboundedSender<
-            crate::utilities::UtilityMsg,
-        >,
+        #[cfg(feature = "extras")] extras_tx: mpsc::UnboundedSender<crate::extras::ExtrasMsg>,
         shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let scratch_id = store.get_scratch_playlist_id().ok().flatten();
@@ -82,9 +80,8 @@ where
             sync_event_tx,
         );
 
-        #[cfg(feature = "utilities")]
-        let utilities =
-            crate::utilities::UtilityHub::new(net.clone(), cfg.utilities.clone(), utility_tx);
+        #[cfg(feature = "extras")]
+        let extras = crate::extras::ExtrasHub::new(net.clone(), cfg.extras.clone(), extras_tx);
 
         Self {
             store,
@@ -92,8 +89,8 @@ where
             sync,
             sync_event_rx,
             net,
-            #[cfg(feature = "utilities")]
-            utilities,
+            #[cfg(feature = "extras")]
+            extras,
             cfg,
             library_sync: LibrarySyncState {
                 phase: LibrarySyncPhase::Idle,
@@ -239,8 +236,8 @@ where
         cmd: Command,
         reply: oneshot::Sender<(u64, Result<ResponseData, IpcError>)>,
     ) -> bool {
-        #[cfg(feature = "utilities")]
-        let (cmd, reply) = match self.utilities.try_dispatch(cmd, self.current_seq(), reply) {
+        #[cfg(feature = "extras")]
+        let (cmd, reply) = match self.extras.try_dispatch(cmd, self.current_seq(), reply) {
             Ok(()) => return false,
             Err(unhandled) => unhandled,
         };
@@ -608,8 +605,8 @@ where
                     message: "Spotify OAuth authentication succeeded".to_owned(),
                     retry_after_secs: None,
                 });
-                #[cfg(feature = "utilities")]
-                self.utilities.on_authenticated();
+                #[cfg(feature = "extras")]
+                self.extras.on_authenticated();
                 let _ = self.trigger_library_sync(false);
                 if self.sync.sync_state() == protocol::SyncState::Detached {
                     self.spawn_initial_reconcile();
@@ -630,8 +627,8 @@ where
         }
     }
 
-    #[cfg(feature = "utilities")]
-    pub(crate) fn handle_utility_msg(&mut self, msg: crate::utilities::UtilityMsg) {
+    #[cfg(feature = "extras")]
+    pub(crate) fn handle_extras_msg(&mut self, msg: crate::extras::ExtrasMsg) {
         match msg {}
     }
 
@@ -670,8 +667,8 @@ where
         if let Some(handle) = self.reconcile_task.take() {
             handle.abort();
         }
-        #[cfg(feature = "utilities")]
-        self.utilities.shutdown();
+        #[cfg(feature = "extras")]
+        self.extras.shutdown();
         self.sync.backend().shutdown().await;
     }
 
