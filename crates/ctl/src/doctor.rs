@@ -27,6 +27,7 @@ pub enum DoctorStage {
     Queue,
     Transfer,
     Sync,
+    Extras,
 }
 
 impl DoctorStage {
@@ -37,6 +38,7 @@ impl DoctorStage {
         Self::Queue,
         Self::Transfer,
         Self::Sync,
+        Self::Extras,
     ];
 
     pub const SAFE_DEFAULT: &'static [Self] = &[Self::Health, Self::Sync];
@@ -56,9 +58,10 @@ impl DoctorStage {
                 "queue" => Self::Queue,
                 "transfer" => Self::Transfer,
                 "sync" => Self::Sync,
+                "extras" => Self::Extras,
                 other => {
                     return Err(format!(
-                        "unknown doctor stage '{other}' (expected all, health, remote, claim, queue, transfer, sync)"
+                        "unknown doctor stage '{other}' (expected all, health, remote, claim, queue, transfer, sync, extras)"
                     ));
                 }
             };
@@ -356,6 +359,7 @@ pub async fn run_doctor(client: DaemonClient, opts: DoctorOptions) -> Result<(),
             DoctorStage::Queue => stage_queue(&mut session, &mut ctx).await,
             DoctorStage::Transfer => stage_transfer(&mut session, &mut ctx).await,
             DoctorStage::Sync => stage_sync(&mut session, &mut ctx).await,
+            DoctorStage::Extras => stage_extras(&mut session).await,
         }
     }
 
@@ -1404,6 +1408,296 @@ async fn ensure_sample_tracks(session: &DoctorSession, ctx: &mut RunContext) {
     }
 }
 
+async fn stage_extras(session: &mut DoctorSession) {
+    let mut sample_art_url: Option<String> = None;
+    let mut sample_track: Option<TrackSummary> = None;
+
+    // 1. User profile (`GET /me`).
+    let t0 = Instant::now();
+    match session
+        .request(Command::GetUserProfile {
+            force_refresh: false,
+        })
+        .await
+    {
+        Ok((_, ResponseData::UserProfile(Some(profile)))) => {
+            if sample_art_url.is_none() {
+                sample_art_url = profile.avatar_url.clone();
+            }
+            session.record(
+                "extras",
+                "get_user_profile",
+                CheckStatus::Pass,
+                t0.elapsed(),
+                format!(
+                    "id={} product={}",
+                    profile.id,
+                    profile.product.as_deref().unwrap_or("-")
+                ),
+            );
+        }
+        Ok((_, ResponseData::UserProfile(None))) => {
+            session.record(
+                "extras",
+                "get_user_profile",
+                CheckStatus::Fail,
+                t0.elapsed(),
+                "GetUserProfile returned None",
+            );
+        }
+        Ok((_, other)) => {
+            session.record(
+                "extras",
+                "get_user_profile",
+                CheckStatus::Fail,
+                t0.elapsed(),
+                format!("unexpected reply: {other:?}"),
+            );
+        }
+        Err(err) => {
+            session.record(
+                "extras",
+                "get_user_profile",
+                CheckStatus::Fail,
+                t0.elapsed(),
+                err,
+            );
+        }
+    }
+
+    // 2. Browse Home shelves.
+    let t0 = Instant::now();
+    match session
+        .request(Command::GetBrowseHome {
+            force_refresh: false,
+        })
+        .await
+    {
+        Ok((_, ResponseData::BrowseHome(home))) => {
+            if home.shelves.is_empty() {
+                session.record(
+                    "extras",
+                    "get_browse_home",
+                    CheckStatus::Fail,
+                    t0.elapsed(),
+                    "BrowseHome returned 0 shelves",
+                );
+            } else {
+                for shelf in &home.shelves {
+                    for item in &shelf.items {
+                        if let protocol::BrowseItem::Track(tr) = item {
+                            if sample_track.is_none() {
+                                sample_track = Some(tr.clone());
+                            }
+                            if sample_art_url.is_none() {
+                                sample_art_url = tr.cover_url.clone();
+                            }
+                        }
+                    }
+                }
+                session.record(
+                    "extras",
+                    "get_browse_home",
+                    CheckStatus::Pass,
+                    t0.elapsed(),
+                    format!("{} shelves loaded", home.shelves.len()),
+                );
+            }
+        }
+        Ok((_, other)) => {
+            session.record(
+                "extras",
+                "get_browse_home",
+                CheckStatus::Fail,
+                t0.elapsed(),
+                format!("unexpected reply: {other:?}"),
+            );
+        }
+        Err(err) => {
+            session.record(
+                "extras",
+                "get_browse_home",
+                CheckStatus::Fail,
+                t0.elapsed(),
+                err,
+            );
+        }
+    }
+
+    // 3. Online catalog search (`GET /search`, Personal tier limit <= 10).
+    let t0 = Instant::now();
+    match session
+        .request(Command::SearchCatalog {
+            query: "ambient".to_owned(),
+            limit: 5,
+        })
+        .await
+    {
+        Ok((_, ResponseData::CatalogSearch(res))) => {
+            if sample_track.is_none() {
+                sample_track = res.tracks.first().cloned();
+            }
+            if sample_art_url.is_none() {
+                sample_art_url = res
+                    .tracks
+                    .first()
+                    .and_then(|t| t.cover_url.clone())
+                    .or_else(|| res.albums.first().and_then(|a| a.cover_url.clone()));
+            }
+            let total =
+                res.tracks.len() + res.albums.len() + res.artists.len() + res.playlists.len();
+            if total > 0 {
+                session.record(
+                    "extras",
+                    "search_catalog",
+                    CheckStatus::Pass,
+                    t0.elapsed(),
+                    format!(
+                        "tracks={} albums={} artists={} playlists={}",
+                        res.tracks.len(),
+                        res.albums.len(),
+                        res.artists.len(),
+                        res.playlists.len()
+                    ),
+                );
+            } else {
+                session.record(
+                    "extras",
+                    "search_catalog",
+                    CheckStatus::Fail,
+                    t0.elapsed(),
+                    "SearchCatalog returned 0 results",
+                );
+            }
+        }
+        Ok((_, other)) => {
+            session.record(
+                "extras",
+                "search_catalog",
+                CheckStatus::Fail,
+                t0.elapsed(),
+                format!("unexpected reply: {other:?}"),
+            );
+        }
+        Err(err) => {
+            session.record(
+                "extras",
+                "search_catalog",
+                CheckStatus::Fail,
+                t0.elapsed(),
+                err,
+            );
+        }
+    }
+
+    // 4. Daemon-owned cover art cache (`GetCoverArt`).
+    let t0 = Instant::now();
+    if let Some(url) = sample_art_url {
+        match session.request(Command::GetCoverArt { url }).await {
+            Ok((_, ResponseData::CoverArtPath { path, .. })) if path.is_file() => {
+                session.record(
+                    "extras",
+                    "get_cover_art",
+                    CheckStatus::Pass,
+                    t0.elapsed(),
+                    format!("cached at {}", path.display()),
+                );
+            }
+            Ok((_, other)) => {
+                session.record(
+                    "extras",
+                    "get_cover_art",
+                    CheckStatus::Fail,
+                    t0.elapsed(),
+                    format!("invalid cover art reply or missing file: {other:?}"),
+                );
+            }
+            Err(err) => {
+                session.record(
+                    "extras",
+                    "get_cover_art",
+                    CheckStatus::Fail,
+                    t0.elapsed(),
+                    err,
+                );
+            }
+        }
+    } else {
+        session.record(
+            "extras",
+            "get_cover_art",
+            CheckStatus::Skip,
+            t0.elapsed(),
+            "no sample artwork URL available",
+        );
+    }
+
+    // 5. Synced lyrics (`GetLyrics` via LRCLIB + `lyrics.db`).
+    let t0 = Instant::now();
+    if let Some(track) = sample_track {
+        let artist = track
+            .artists
+            .first()
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        match session
+            .request(Command::GetLyrics {
+                track_uri: track.uri,
+                title: track.name,
+                artist,
+                album: Some(track.album.name),
+                duration_ms: Some(track.duration_ms),
+                force_refresh: false,
+            })
+            .await
+        {
+            Ok((_, ResponseData::Lyrics(Some(l)))) => {
+                session.record(
+                    "extras",
+                    "get_lyrics",
+                    CheckStatus::Pass,
+                    t0.elapsed(),
+                    format!(
+                        "source={} synced={} instrumental={}",
+                        l.source,
+                        l.synced.len(),
+                        l.instrumental
+                    ),
+                );
+            }
+            Ok((_, ResponseData::Lyrics(None))) => {
+                session.record(
+                    "extras",
+                    "get_lyrics",
+                    CheckStatus::Pass,
+                    t0.elapsed(),
+                    "provider returned 404 (cached negative hit)",
+                );
+            }
+            Ok((_, other)) => {
+                session.record(
+                    "extras",
+                    "get_lyrics",
+                    CheckStatus::Fail,
+                    t0.elapsed(),
+                    format!("unexpected reply: {other:?}"),
+                );
+            }
+            Err(err) => {
+                session.record("extras", "get_lyrics", CheckStatus::Fail, t0.elapsed(), err);
+            }
+        }
+    } else {
+        session.record(
+            "extras",
+            "get_lyrics",
+            CheckStatus::Skip,
+            t0.elapsed(),
+            "no sample track available",
+        );
+    }
+}
+
 fn pick_remote_device(devices: &[DeviceInfo], override_spec: Option<&str>) -> Option<DeviceInfo> {
     if let Some(spec) = override_spec {
         return devices
@@ -1600,8 +1894,8 @@ mod tests {
     fn parses_doctor_stage_lists() {
         assert_eq!(DoctorStage::parse_list("all").unwrap(), DoctorStage::ALL);
         assert_eq!(
-            DoctorStage::parse_list("health, sync, health").unwrap(),
-            vec![DoctorStage::Health, DoctorStage::Sync]
+            DoctorStage::parse_list("health, sync, extras, health").unwrap(),
+            vec![DoctorStage::Health, DoctorStage::Sync, DoctorStage::Extras]
         );
         assert!(DoctorStage::parse_list("invalid").is_err());
     }
