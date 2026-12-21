@@ -67,6 +67,62 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
             }
         }
         ResponseData::Lyrics(None) => println!("lyrics: (not found)"),
+        ResponseData::BrowseHome(home) => {
+            if home.shelves.is_empty() {
+                println!("browse: (empty)");
+            } else {
+                for shelf in &home.shelves {
+                    println!(
+                        "shelf [{}] {} ({} items)",
+                        shelf.id,
+                        shelf.title,
+                        shelf.items.len()
+                    );
+                }
+            }
+        }
+        ResponseData::AlbumDetail(detail) => {
+            println!(
+                "album: {} ({}) [{} tracks]",
+                detail.album.name,
+                detail.album.id,
+                detail.tracks.len()
+            );
+            print_tracks(&detail.tracks);
+        }
+        ResponseData::ArtistDetail(detail) => {
+            println!(
+                "artist: {} ({}) [{} releases]",
+                detail.artist.name,
+                detail.artist.id,
+                detail.albums.len()
+            );
+            for alb in &detail.albums {
+                println!("  {} ({})", alb.name, alb.id);
+            }
+        }
+        ResponseData::PlaylistDetail(detail) => {
+            println!(
+                "playlist: {} ({}) [{} tracks]",
+                detail.playlist.name,
+                detail.playlist.id,
+                detail.tracks.len()
+            );
+            print_tracks(&detail.tracks);
+        }
+        ResponseData::Track(track) => {
+            println!("track: {}", format_track_inline(track));
+        }
+        ResponseData::CatalogSearch(res) => {
+            println!(
+                "catalog search {:?}: {} tracks, {} albums, {} artists, {} playlists",
+                res.query,
+                res.tracks.len(),
+                res.albums.len(),
+                res.artists.len(),
+                res.playlists.len()
+            );
+        }
         ResponseData::OAuthUrl { url } => {
             println!("Open this URL to authorize Smoothie:\n{url}");
         }

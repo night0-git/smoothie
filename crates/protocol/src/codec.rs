@@ -413,6 +413,12 @@ mod tests {
             Command::GetUserProfile { .. } => "GetUserProfile",
             Command::GetCoverArt { .. } => "GetCoverArt",
             Command::GetLyrics { .. } => "GetLyrics",
+            Command::GetBrowseHome { .. } => "GetBrowseHome",
+            Command::GetAlbum { .. } => "GetAlbum",
+            Command::GetArtist { .. } => "GetArtist",
+            Command::GetExternalPlaylist { .. } => "GetExternalPlaylist",
+            Command::GetTrack { .. } => "GetTrack",
+            Command::SearchCatalog { .. } => "SearchCatalog",
             Command::StartOAuthLogin { .. } => "StartOAuthLogin",
             Command::ShutdownDaemon => "ShutdownDaemon",
             Command::PlayTracks { .. } => "PlayTracks",
@@ -490,6 +496,12 @@ mod tests {
             ResponseData::UserProfile(_) => "UserProfile",
             ResponseData::CoverArtPath { .. } => "CoverArtPath",
             ResponseData::Lyrics(_) => "Lyrics",
+            ResponseData::BrowseHome(_) => "BrowseHome",
+            ResponseData::AlbumDetail(_) => "AlbumDetail",
+            ResponseData::ArtistDetail(_) => "ArtistDetail",
+            ResponseData::PlaylistDetail(_) => "PlaylistDetail",
+            ResponseData::Track(_) => "Track",
+            ResponseData::CatalogSearch(_) => "CatalogSearch",
             ResponseData::OAuthUrl { .. } => "OAuthUrl",
             ResponseData::Devices(_) => "Devices",
             ResponseData::SessionSnapshots(_) => "SessionSnapshots",
@@ -785,6 +797,25 @@ mod tests {
                 duration_ms: Some(180_000),
                 force_refresh: false,
             },
+            Command::GetBrowseHome {
+                force_refresh: false,
+            },
+            Command::GetAlbum {
+                album_id: AlbumId::from("alb_1"),
+            },
+            Command::GetArtist {
+                artist_id: ArtistId::from("art_1"),
+            },
+            Command::GetExternalPlaylist {
+                playlist_id: crate::PlaylistId::from("synthetic_pl_ext"),
+            },
+            Command::GetTrack {
+                track_id: "synthetic_1".to_owned(),
+            },
+            Command::SearchCatalog {
+                query: "synthetic".to_owned(),
+                limit: 10,
+            },
         ];
 
         let mut seen = std::collections::HashSet::new();
@@ -795,7 +826,7 @@ mod tests {
                 cmd,
             });
         }
-        assert_eq!(seen.len(), 53);
+        assert_eq!(seen.len(), 59);
     }
 
     #[test]
@@ -913,6 +944,99 @@ mod tests {
                 plain: Some("Synthetic line one".to_owned()),
                 source: "lrclib".to_owned(),
             })),
+            ResponseData::BrowseHome(crate::BrowseHome {
+                shelves: vec![crate::BrowseShelf {
+                    id: "recently_played".to_owned(),
+                    title: "Recently Played".to_owned(),
+                    items: vec![
+                        crate::BrowseItem::Track(sample_track()),
+                        crate::BrowseItem::Album(crate::AlbumSummary {
+                            id: AlbumId::from("alb_1"),
+                            name: "Album One".to_owned(),
+                            artists: vec![ArtistRef {
+                                id: Some(ArtistId::from("art_1")),
+                                name: "Artist One".to_owned(),
+                            }],
+                            release_year: Some(2024),
+                            total_tracks: 10,
+                            cover_url: Some("https://example.invalid/alb.jpg".to_owned()),
+                        }),
+                        crate::BrowseItem::Artist(crate::ArtistSummary {
+                            id: ArtistId::from("art_1"),
+                            name: "Artist One".to_owned(),
+                            image_url: Some("https://example.invalid/art.jpg".to_owned()),
+                        }),
+                        crate::BrowseItem::Playlist(crate::PlaylistSummary {
+                            id: crate::PlaylistId::from("synthetic_pl_1"),
+                            name: "Synthetic Mix".to_owned(),
+                            owner_name: "synthetic_user".to_owned(),
+                            snapshot_id: "snap_1".to_owned(),
+                            track_count: 10,
+                            public: Some(false),
+                            collaborative: false,
+                            locked: false,
+                            playback_prefs: None,
+                            cover_url: None,
+                        }),
+                    ],
+                }],
+                fetched_at_ms: 1_700_000_000_000,
+            }),
+            ResponseData::AlbumDetail(crate::AlbumDetail {
+                album: crate::AlbumSummary {
+                    id: AlbumId::from("alb_1"),
+                    name: "Album One".to_owned(),
+                    artists: vec![ArtistRef {
+                        id: Some(ArtistId::from("art_1")),
+                        name: "Artist One".to_owned(),
+                    }],
+                    release_year: Some(2024),
+                    total_tracks: 1,
+                    cover_url: Some("https://example.invalid/alb.jpg".to_owned()),
+                },
+                album_type: Some("album".to_owned()),
+                label: Some("Synthetic Records".to_owned()),
+                tracks: vec![sample_track()],
+            }),
+            ResponseData::ArtistDetail(crate::ArtistDetail {
+                artist: crate::ArtistSummary {
+                    id: ArtistId::from("art_1"),
+                    name: "Artist One".to_owned(),
+                    image_url: Some("https://example.invalid/art.jpg".to_owned()),
+                },
+                albums: vec![crate::AlbumSummary {
+                    id: AlbumId::from("alb_1"),
+                    name: "Album One".to_owned(),
+                    artists: vec![],
+                    release_year: Some(2024),
+                    total_tracks: 10,
+                    cover_url: None,
+                }],
+            }),
+            ResponseData::PlaylistDetail(crate::PlaylistDetail {
+                playlist: crate::PlaylistSummary {
+                    id: crate::PlaylistId::from("synthetic_pl_ext"),
+                    name: "External Mix".to_owned(),
+                    owner_name: "synthetic_owner".to_owned(),
+                    snapshot_id: "snap_ext".to_owned(),
+                    track_count: 1,
+                    public: Some(true),
+                    collaborative: false,
+                    locked: false,
+                    playback_prefs: None,
+                    cover_url: None,
+                },
+                description: Some("Synthetic playlist description".to_owned()),
+                tracks: vec![sample_track()],
+            }),
+            ResponseData::Track(sample_track()),
+            ResponseData::CatalogSearch(crate::CatalogSearchResults {
+                query: "synthetic".to_owned(),
+                tracks: vec![sample_track()],
+                albums: vec![],
+                artists: vec![],
+                playlists: vec![],
+            }),
         ];
 
         let mut seen_resp = std::collections::HashSet::new();
@@ -924,7 +1048,7 @@ mod tests {
                 result: Ok(data),
             });
         }
-        assert_eq!(seen_resp.len(), 18);
+        assert_eq!(seen_resp.len(), 24);
 
         let all_errors = vec![
             IpcError::ProtocolVersionMismatch {

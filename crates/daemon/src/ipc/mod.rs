@@ -560,6 +560,72 @@ mod tests {
             Ok(vec![false; uris.len()])
         }
 
+        async fn get_top_tracks(
+            &self,
+            _time_range: &str,
+            _limit: usize,
+            _lane: PriorityLane,
+        ) -> Result<Vec<TrackSummary>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_top_artists(
+            &self,
+            _time_range: &str,
+            _limit: usize,
+            _lane: PriorityLane,
+        ) -> Result<Vec<protocol::ArtistSummary>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_saved_albums(
+            &self,
+            _limit: usize,
+            _offset: usize,
+            _lane: PriorityLane,
+        ) -> Result<Vec<protocol::AlbumSummary>, NetError> {
+            Ok(Vec::new())
+        }
+
+        async fn get_album_detail(
+            &self,
+            _album_id: &AlbumId,
+            _lane: PriorityLane,
+        ) -> Result<protocol::AlbumDetail, NetError> {
+            Err(NetError::NotAuthenticated)
+        }
+
+        async fn get_artist_detail(
+            &self,
+            _artist_id: &protocol::ArtistId,
+            _lane: PriorityLane,
+        ) -> Result<protocol::ArtistDetail, NetError> {
+            Err(NetError::NotAuthenticated)
+        }
+
+        async fn get_playlist_detail(
+            &self,
+            _playlist_id: &PlaylistId,
+            _lane: PriorityLane,
+        ) -> Result<protocol::PlaylistDetail, NetError> {
+            Err(NetError::NotAuthenticated)
+        }
+
+        async fn search_catalog(
+            &self,
+            query: &str,
+            _limit: usize,
+            _lane: PriorityLane,
+        ) -> Result<protocol::CatalogSearchResults, NetError> {
+            Ok(protocol::CatalogSearchResults {
+                query: query.to_owned(),
+                tracks: Vec::new(),
+                albums: Vec::new(),
+                artists: Vec::new(),
+                playlists: Vec::new(),
+            })
+        }
+
         async fn search_tracks(
             &self,
             _query: &str,

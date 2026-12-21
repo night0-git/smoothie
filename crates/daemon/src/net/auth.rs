@@ -32,6 +32,7 @@ pub const WEBAPI_SCOPES: &str = concat!(
     "user-modify-playback-state ",
     "user-read-currently-playing ",
     "user-read-recently-played ",
+    "user-top-read ",
     "playlist-read-private ",
     "playlist-read-collaborative ",
     "playlist-modify-private ",

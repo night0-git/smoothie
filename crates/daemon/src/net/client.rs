@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use protocol::{
-    AlbumId, AlbumRef, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistId, RepeatMode,
-    TrackSummary, TrackUri, UserProfile,
+    AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary,
+    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistDetail, PlaylistId,
+    PlaylistSummary, RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
 use reqwest::{Client, Method, header};
 use serde_json::{Value, json};
@@ -14,9 +15,9 @@ use crate::builder::{PlaylistWriteOp, WritePlan};
 use crate::net::NetError;
 use crate::net::api::{
     NetClient, PLAYLIST_ITEMS_FIELDS, RemotePlayback, RemotePlaylistMeta, RemoteQueue,
-    parse_device_value, parse_playlist_item_entry, parse_playlist_meta_value,
-    parse_remote_playback, parse_remote_queue, parse_track_value, parse_track_with_album_fallback,
-    parse_user_profile,
+    parse_album_summary, parse_artist_summary, parse_device_value, parse_playlist_item_entry,
+    parse_playlist_meta_value, parse_remote_playback, parse_remote_queue, parse_track_value,
+    parse_track_with_album_fallback, parse_user_profile,
 };
 use crate::net::auth::AuthManager;
 use crate::net::scheduler::{
@@ -31,7 +32,9 @@ const LIKED_TRACKS_PAGE_LIMIT: usize = 50;
 const ALBUM_TRACKS_PAGE_LIMIT: usize = 50;
 const LIBRARY_URIS_BATCH_LIMIT: usize = 40;
 const RECENTLY_PLAYED_MAX_LIMIT: usize = 50;
-const SEARCH_MAX_LIMIT: usize = 10;
+/// Maximum results per type accepted by Spotify's 2026 Personal tier `GET /search` (`limit > 10`
+/// returns HTTP 400 `Invalid limit`).
+pub(crate) const SEARCH_MAX_LIMIT: usize = 10;
 const BACKGROUND_429_MAX_RETRIES: usize = 3;
 
 /// Single HTTP/2 egress pool for all Spotify Web API traffic.
@@ -470,6 +473,80 @@ impl NetClient for SpotifyNetClient {
         Ok(tracks)
     }
 
+    async fn get_top_tracks(
+        &self,
+        time_range: &str,
+        limit: usize,
+        lane: PriorityLane,
+    ) -> Result<Vec<TrackSummary>, NetError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(50).to_string();
+        let url = self.build_url_with_query(
+            "/me/top/tracks",
+            &[("time_range", time_range), ("limit", capped.as_str())],
+        )?;
+        let (_, val) = self.get_json_coalesced(lane, &url).await?;
+        let tracks = val
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_track_value).collect())
+            .unwrap_or_default();
+        Ok(tracks)
+    }
+
+    async fn get_top_artists(
+        &self,
+        time_range: &str,
+        limit: usize,
+        lane: PriorityLane,
+    ) -> Result<Vec<ArtistSummary>, NetError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(50).to_string();
+        let url = self.build_url_with_query(
+            "/me/top/artists",
+            &[("time_range", time_range), ("limit", capped.as_str())],
+        )?;
+        let (_, val) = self.get_json_coalesced(lane, &url).await?;
+        let artists = val
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_artist_summary).collect())
+            .unwrap_or_default();
+        Ok(artists)
+    }
+
+    async fn get_saved_albums(
+        &self,
+        limit: usize,
+        offset: usize,
+        lane: PriorityLane,
+    ) -> Result<Vec<AlbumSummary>, NetError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(50).to_string();
+        let offset_s = offset.to_string();
+        let url = self.build_url_with_query(
+            "/me/albums",
+            &[("limit", capped.as_str()), ("offset", offset_s.as_str())],
+        )?;
+        let (_, val) = self.get_json_coalesced(lane, &url).await?;
+        let albums = val
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|row| row.get("album").and_then(parse_album_summary))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(albums)
+    }
+
     async fn get_track(
         &self,
         track_id: &str,
@@ -489,30 +566,39 @@ impl NetClient for SpotifyNetClient {
         album_id: &AlbumId,
         lane: PriorityLane,
     ) -> Result<Vec<TrackSummary>, NetError> {
+        Ok(self.get_album_detail(album_id, lane).await?.tracks)
+    }
+
+    async fn get_album_detail(
+        &self,
+        album_id: &AlbumId,
+        lane: PriorityLane,
+    ) -> Result<AlbumDetail, NetError> {
         let path = format!("/albums/{}", album_id.as_str());
         let url = self.build_url_with_query(&path, &[("market", "from_token")])?;
         let (_, val) = self.get_json_coalesced(lane, &url).await?;
 
-        let album_ref = AlbumRef {
-            id: Some(album_id.clone()),
-            name: val
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        };
-        let release_year = val
-            .get("release_date")
+        let album = parse_album_summary(&val).ok_or_else(|| NetError::Api {
+            status: 502,
+            message: format!("album {} response missing id", album_id.as_str()),
+        })?;
+        let album_type = val
+            .get("album_type")
             .and_then(Value::as_str)
-            .and_then(|d| d.get(..4))
-            .and_then(|y| y.parse::<u16>().ok());
-        let cover_url = val
-            .get("images")
-            .and_then(Value::as_array)
-            .and_then(|imgs| imgs.first())
-            .and_then(|img| img.get("url"))
-            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let label = val
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let album_ref = AlbumRef {
+            id: Some(album.id.clone()),
+            name: album.name.clone(),
+        };
+        let release_year = album.release_year;
+        let cover_url = album.cover_url.clone();
 
         let mut out = Vec::new();
         let first_items = val
@@ -571,7 +657,170 @@ impl NetClient for SpotifyNetClient {
             offset += page_len;
         }
 
-        Ok(out)
+        Ok(AlbumDetail {
+            album,
+            album_type,
+            label,
+            tracks: out,
+        })
+    }
+
+    async fn get_artist_detail(
+        &self,
+        artist_id: &ArtistId,
+        lane: PriorityLane,
+    ) -> Result<ArtistDetail, NetError> {
+        let artist_path = format!("/artists/{}", artist_id.as_str());
+        let albums_path = format!("/artists/{}/albums", artist_id.as_str());
+        let albums_url = self.build_url_with_query(
+            &albums_path,
+            &[("include_groups", "album,single"), ("limit", "50")],
+        )?;
+
+        let (artist_res, albums_res) = tokio::join!(
+            self.get_json_coalesced(lane, &artist_path),
+            self.get_json_coalesced(lane, &albums_url),
+        );
+        let (_, artist_val) = artist_res?;
+        let (_, albums_val) = albums_res?;
+
+        let artist = parse_artist_summary(&artist_val).ok_or_else(|| NetError::Api {
+            status: 502,
+            message: format!("artist {} response missing id", artist_id.as_str()),
+        })?;
+        let albums = albums_val
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_album_summary).collect())
+            .unwrap_or_default();
+
+        Ok(ArtistDetail { artist, albums })
+    }
+
+    async fn get_playlist_detail(
+        &self,
+        playlist_id: &PlaylistId,
+        lane: PriorityLane,
+    ) -> Result<PlaylistDetail, NetError> {
+        let path = format!("/playlists/{}", playlist_id.as_str());
+        let meta_url = self.build_url_with_query(
+            &path,
+            &[(
+                "fields",
+                "id,name,description,owner(display_name,id),snapshot_id,public,collaborative,images(url),items(total)",
+            )],
+        )?;
+        let (meta_res, items_res) = tokio::join!(
+            self.get_json_coalesced(lane, &meta_url),
+            self.fetch_playlist_items(playlist_id, lane),
+        );
+        let (_, meta_val) = meta_res?;
+        let stored_tracks = items_res?;
+
+        let remote_meta = parse_playlist_meta_value(&meta_val).ok_or_else(|| NetError::Api {
+            status: 502,
+            message: format!(
+                "playlist {} response missing metadata",
+                playlist_id.as_str()
+            ),
+        })?;
+        let description = meta_val
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let tracks: Vec<TrackSummary> = stored_tracks.into_iter().map(|t| t.track).collect();
+
+        Ok(PlaylistDetail {
+            playlist: PlaylistSummary {
+                id: remote_meta.meta.id,
+                name: remote_meta.meta.name,
+                owner_name: remote_meta.meta.owner_name,
+                snapshot_id: remote_meta.meta.snapshot_id,
+                track_count: tracks.len() as u32,
+                public: remote_meta.meta.public,
+                collaborative: remote_meta.meta.collaborative,
+                locked: false,
+                playback_prefs: None,
+                cover_url: remote_meta.meta.cover_url,
+            },
+            description,
+            tracks,
+        })
+    }
+
+    async fn search_catalog(
+        &self,
+        query: &str,
+        limit: usize,
+        lane: PriorityLane,
+    ) -> Result<CatalogSearchResults, NetError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(CatalogSearchResults {
+                query: trimmed.to_owned(),
+                tracks: Vec::new(),
+                albums: Vec::new(),
+                artists: Vec::new(),
+                playlists: Vec::new(),
+            });
+        }
+        let capped = limit.min(SEARCH_MAX_LIMIT).to_string();
+        let url = self.build_url_with_query(
+            "/search",
+            &[
+                ("q", trimmed),
+                ("type", "track,album,artist,playlist"),
+                ("limit", capped.as_str()),
+                ("market", "from_token"),
+            ],
+        )?;
+        let (_, val) = self.get_json_coalesced(lane, &url).await?;
+
+        let tracks = val
+            .pointer("/tracks/items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_track_value).collect())
+            .unwrap_or_default();
+        let albums = val
+            .pointer("/albums/items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_album_summary).collect())
+            .unwrap_or_default();
+        let artists = val
+            .pointer("/artists/items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_artist_summary).collect())
+            .unwrap_or_default();
+        let playlists = val
+            .pointer("/playlists/items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(parse_playlist_meta_value)
+                    .map(|p| PlaylistSummary {
+                        id: p.meta.id,
+                        name: p.meta.name,
+                        owner_name: p.meta.owner_name,
+                        snapshot_id: p.meta.snapshot_id,
+                        track_count: p.track_count,
+                        public: p.meta.public,
+                        collaborative: p.meta.collaborative,
+                        locked: false,
+                        playback_prefs: None,
+                        cover_url: p.meta.cover_url,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(CatalogSearchResults {
+            query: trimmed.to_owned(),
+            tracks,
+            albums,
+            artists,
+            playlists,
+        })
     }
 
     async fn list_user_playlists(

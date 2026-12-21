@@ -3,7 +3,8 @@
 use std::future::Future;
 
 use protocol::{
-    AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistId,
+    AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistRef, ArtistSummary,
+    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistDetail, PlaylistId,
     RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
 use serde_json::Value;
@@ -151,6 +152,30 @@ pub trait NetClient: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<TrackSummary>, NetError>> + Send;
 
+    /// Fetches the user's top tracks (`GET /me/top/tracks`).
+    fn get_top_tracks(
+        &self,
+        time_range: &str,
+        limit: usize,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<Vec<TrackSummary>, NetError>> + Send;
+
+    /// Fetches the user's top artists (`GET /me/top/artists`).
+    fn get_top_artists(
+        &self,
+        time_range: &str,
+        limit: usize,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<Vec<ArtistSummary>, NetError>> + Send;
+
+    /// Fetches a page of the user's saved albums (`GET /me/albums`).
+    fn get_saved_albums(
+        &self,
+        limit: usize,
+        offset: usize,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<Vec<AlbumSummary>, NetError>> + Send;
+
     /// Fetches a single track by Spotify track ID (`GET /tracks/{id}`).
     fn get_track(
         &self,
@@ -165,6 +190,35 @@ pub trait NetClient: Send + Sync {
         album_id: &AlbumId,
         lane: PriorityLane,
     ) -> impl Future<Output = Result<Vec<TrackSummary>, NetError>> + Send;
+
+    /// Fetches a full album detail page (`GET /albums/{id}` + paginated `/albums/{id}/tracks`).
+    fn get_album_detail(
+        &self,
+        album_id: &AlbumId,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<AlbumDetail, NetError>> + Send;
+
+    /// Fetches an artist profile (`GET /artists/{id}`) and discography (`GET /artists/{id}/albums`).
+    fn get_artist_detail(
+        &self,
+        artist_id: &ArtistId,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<ArtistDetail, NetError>> + Send;
+
+    /// Fetches an external playlist detail page (`GET /playlists/{id}` + items).
+    fn get_playlist_detail(
+        &self,
+        playlist_id: &PlaylistId,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<PlaylistDetail, NetError>> + Send;
+
+    /// Searches Spotify's online catalog (`GET /search?type=track,album,artist,playlist`).
+    fn search_catalog(
+        &self,
+        query: &str,
+        limit: usize,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<CatalogSearchResults, NetError>> + Send;
 
     /// Lists all playlists in the user's library (`GET /me/playlists`).
     fn list_user_playlists(
@@ -534,5 +588,75 @@ pub(crate) fn parse_user_profile(val: &Value) -> Result<UserProfile, NetError> {
         avatar_url,
         product,
         country,
+    })
+}
+
+pub(crate) fn parse_album_summary(val: &Value) -> Option<AlbumSummary> {
+    let obj = val.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+    let artists = obj
+        .get("artists")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a.get("name").and_then(Value::as_str)?.to_owned();
+                    let id = a
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ArtistId::from);
+                    Some(ArtistRef { id, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let release_year = obj
+        .get("release_date")
+        .and_then(Value::as_str)
+        .and_then(|s| s.get(0..4))
+        .and_then(|y| y.parse::<u16>().ok());
+    let total_tracks = obj.get("total_tracks").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let cover_url = obj
+        .get("images")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(AlbumSummary {
+        id: AlbumId::from(id),
+        name: name.to_owned(),
+        artists,
+        release_year,
+        total_tracks,
+        cover_url,
+    })
+}
+
+pub(crate) fn parse_artist_summary(val: &Value) -> Option<ArtistSummary> {
+    let obj = val.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+    let image_url = obj
+        .get("images")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(ArtistSummary {
+        id: ArtistId::from(id),
+        name: name.to_owned(),
+        image_url,
     })
 }

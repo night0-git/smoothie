@@ -533,6 +533,100 @@ pub struct LyricsResult {
     pub source: String,
 }
 
+/// Lightweight album card used by Browse shelves, Saved Albums, and Artist discography.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumSummary {
+    pub id: AlbumId,
+    pub name: String,
+    #[serde(default)]
+    pub artists: Vec<ArtistRef>,
+    #[serde(default)]
+    pub release_year: Option<u16>,
+    #[serde(default)]
+    pub total_tracks: u32,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
+
+/// Lightweight artist card used by Browse shelves, Top Artists, and Followed Artists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistSummary {
+    pub id: ArtistId,
+    pub name: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+}
+
+/// Typed item displayed inside a Home / Browse shelf.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowseItem {
+    Track(TrackSummary),
+    Album(AlbumSummary),
+    Artist(ArtistSummary),
+    Playlist(PlaylistSummary),
+}
+
+/// Named horizontal shelf on the Home / Browse page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseShelf {
+    pub id: String,
+    pub title: String,
+    pub items: Vec<BrowseItem>,
+}
+
+/// Aggregated Home / Browse payload composed from working 2026 Personal Web API endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseHome {
+    pub shelves: Vec<BrowseShelf>,
+    pub fetched_at_ms: i64,
+}
+
+/// Full album detail page returned by `Command::GetAlbum`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumDetail {
+    pub album: AlbumSummary,
+    #[serde(default)]
+    pub album_type: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub tracks: Vec<TrackSummary>,
+}
+
+/// Full artist detail page returned by `Command::GetArtist`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistDetail {
+    pub artist: ArtistSummary,
+    #[serde(default)]
+    pub albums: Vec<AlbumSummary>,
+}
+
+/// Full external playlist detail page returned by `Command::GetExternalPlaylist`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistDetail {
+    pub playlist: PlaylistSummary,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tracks: Vec<TrackSummary>,
+}
+
+/// Online Spotify catalog search results returned by `Command::SearchCatalog`.
+///
+/// Explicitly separate from instant offline `Command::SearchLibrary` (SQLite FTS5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSearchResults {
+    pub query: String,
+    #[serde(default)]
+    pub tracks: Vec<TrackSummary>,
+    #[serde(default)]
+    pub albums: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub artists: Vec<ArtistSummary>,
+    #[serde(default)]
+    pub playlists: Vec<PlaylistSummary>,
+}
+
 /// Complete state snapshot sent in `ServerFrame::Welcome` and `Command::GetSnapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {

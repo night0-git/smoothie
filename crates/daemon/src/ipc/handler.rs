@@ -292,7 +292,13 @@ where
             // handles these commands before `handle_command` otherwise.
             Command::GetUserProfile { .. }
             | Command::GetCoverArt { .. }
-            | Command::GetLyrics { .. } => Err(IpcError::BackendUnavailable {
+            | Command::GetLyrics { .. }
+            | Command::GetBrowseHome { .. }
+            | Command::GetAlbum { .. }
+            | Command::GetArtist { .. }
+            | Command::GetExternalPlaylist { .. }
+            | Command::GetTrack { .. }
+            | Command::SearchCatalog { .. } => Err(IpcError::BackendUnavailable {
                 detail: "extras feature is disabled in this smoothied build".to_owned(),
             }),
             Command::SetPlaybackSettings { mut settings } => {

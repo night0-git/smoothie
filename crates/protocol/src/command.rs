@@ -4,11 +4,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri};
+use crate::ids::{
+    AlbumId, ArtistId, ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri,
+};
 use crate::types::{
-    BuilderOp, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, HealthTelemetry, LyricsResult,
-    Offset, PlaybackSettings, PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice,
-    QueueSummary, RepeatMode, SessionSnapshotSummary, StageSummary, TrackSummary, UserProfile,
+    AlbumDetail, ArtistDetail, BrowseHome, BuilderOp, CatalogSearchResults, ContextPlaybackPrefs,
+    DaemonSnapshot, DeviceInfo, HealthTelemetry, LyricsResult, Offset, PlaybackSettings,
+    PlaylistDetail, PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice, QueueSummary,
+    RepeatMode, SessionSnapshotSummary, StageSummary, TrackSummary, UserProfile,
 };
 
 /// Typed commands accepted by the daemon over local IPC.
@@ -42,6 +45,34 @@ pub enum Command {
         duration_ms: Option<u64>,
         #[serde(default)]
         force_refresh: bool,
+    },
+    /// Returns aggregated Home / Browse shelves composed from working 2026 Personal Web API
+    /// endpoints, served from a short-TTL cache unless `force_refresh` is set.
+    GetBrowseHome {
+        #[serde(default)]
+        force_refresh: bool,
+    },
+    /// Fetches an album detail page (`GET /albums/{id}` and track list).
+    GetAlbum {
+        album_id: AlbumId,
+    },
+    /// Fetches an artist detail page (`GET /artists/{id}` and discography).
+    GetArtist {
+        artist_id: ArtistId,
+    },
+    /// Fetches an external playlist detail page (`GET /playlists/{id}` and items).
+    GetExternalPlaylist {
+        playlist_id: PlaylistId,
+    },
+    /// Fetches a single track by Spotify track ID (`GET /tracks/{id}`).
+    GetTrack {
+        track_id: String,
+    },
+    /// Searches Spotify's online catalog (`GET /search`, 10-result Personal tier cap).
+    SearchCatalog {
+        query: String,
+        #[serde(default = "default_catalog_search_limit")]
+        limit: usize,
     },
     StartOAuthLogin {
         #[serde(default)]
@@ -261,6 +292,11 @@ impl Command {
             | Self::ResumeSessionSnapshot { .. } => CommandEgress::RouteDependent,
 
             Self::StartOAuthLogin { .. }
+            | Self::GetAlbum { .. }
+            | Self::GetArtist { .. }
+            | Self::GetExternalPlaylist { .. }
+            | Self::GetTrack { .. }
+            | Self::SearchCatalog { .. }
             | Self::ListDevices
             | Self::TransferTo { .. }
             | Self::ReconcileNow
@@ -276,7 +312,7 @@ impl Command {
                 }
             }
             Self::GetCoverArt { .. } => CommandEgress::RouteDependent,
-            Self::GetLyrics { force_refresh, .. } => {
+            Self::GetLyrics { force_refresh, .. } | Self::GetBrowseHome { force_refresh } => {
                 if *force_refresh {
                     CommandEgress::Network
                 } else {
@@ -297,6 +333,12 @@ pub enum ResponseData {
     UserProfile(Option<UserProfile>),
     CoverArtPath { url: String, path: PathBuf },
     Lyrics(Option<LyricsResult>),
+    BrowseHome(BrowseHome),
+    AlbumDetail(AlbumDetail),
+    ArtistDetail(ArtistDetail),
+    PlaylistDetail(PlaylistDetail),
+    Track(TrackSummary),
+    CatalogSearch(CatalogSearchResults),
     OAuthUrl { url: String },
     Devices(Vec<DeviceInfo>),
     SessionSnapshots(Vec<SessionSnapshotSummary>),
@@ -312,6 +354,10 @@ pub enum ResponseData {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_catalog_search_limit() -> usize {
+    10
 }
 
 #[cfg(test)]
