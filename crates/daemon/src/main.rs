@@ -192,18 +192,33 @@ async fn run(cli: CliArgs) -> Result<(), String> {
 
     let store = Store::open(&db_path)
         .map_err(|e| format!("failed to open SQLite store at {}: {e}", db_path.display()))?;
-    let auth = AuthManager::open(&token_path).map_err(|e| {
+    let mut auth = AuthManager::open(&token_path).map_err(|e| {
         format!(
             "failed to load OAuth token file at {}: {e}",
             token_path.display()
         )
     })?;
+    if let Ok(token_url) = env::var("SMOOTHIE_TOKEN_URL")
+        && !token_url.trim().is_empty()
+    {
+        auth = auth.with_token_url(token_url);
+    }
     let oauth_client_id = match cli.oauth_client_id {
         Some(id) => Some(id),
         None => auth.client_id().await,
     };
-    let net = SpotifyNetClient::new(auth)
-        .map_err(|e| format!("failed to initialize HTTP/2 client: {e}"))?;
+    let net = match env::var("SMOOTHIE_SPOTIFY_API_BASE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(api_base) => SpotifyNetClient::with_base_and_concurrency(
+            auth,
+            api_base,
+            daemon::net::BACKGROUND_MAX_CONCURRENCY,
+        ),
+        None => SpotifyNetClient::new(auth),
+    }
+    .map_err(|e| format!("failed to initialize HTTP/2 client: {e}"))?;
 
     // 2. Bind local IPC immediately so clients can browse/search SQLite and edit queues right away.
     let listener = IpcListener::bind(&cli.endpoint)
@@ -272,12 +287,23 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         None
     };
 
+    #[cfg(feature = "extras")]
+    let extras_cfg = {
+        let mut cfg = daemon::extras::ExtrasConfig::from_cache_dir(&cli.cache_dir);
+        if let Ok(lyrics_base) = env::var("SMOOTHIE_LYRICS_API_BASE")
+            && !lyrics_base.trim().is_empty()
+        {
+            cfg.lyrics_base_url = Some(lyrics_base);
+        }
+        cfg
+    };
+
     let daemon_cfg = DaemonConfig {
         oauth_client_id,
         oauth_redirect_uri: cli.oauth_redirect_uri,
         auto_sync_on_start: cli.auto_sync_on_start,
         #[cfg(feature = "extras")]
-        extras: daemon::extras::ExtrasConfig::from_cache_dir(&cli.cache_dir),
+        extras: extras_cfg,
         ..DaemonConfig::default()
     };
 

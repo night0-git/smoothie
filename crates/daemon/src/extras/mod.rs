@@ -43,6 +43,7 @@ pub struct ExtrasConfig {
     pub art_max_concurrency: usize,
     pub lyrics_cache_path: PathBuf,
     pub lyrics_enabled: bool,
+    pub lyrics_base_url: Option<String>,
 }
 
 impl ExtrasConfig {
@@ -54,6 +55,7 @@ impl ExtrasConfig {
             art_max_concurrency: DEFAULT_ART_MAX_CONCURRENCY,
             lyrics_cache_path: cache_dir.join("lyrics.db"),
             lyrics_enabled: true,
+            lyrics_base_url: None,
         }
     }
 }
@@ -121,7 +123,14 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
             cfg.art_cache_max_bytes,
             cfg.art_max_concurrency,
         );
-        let lyrics = LyricsService::new(cfg.lyrics_cache_path.clone(), cfg.lyrics_enabled);
+        let lyrics = match &cfg.lyrics_base_url {
+            Some(base_url) => LyricsService::with_base_url(
+                cfg.lyrics_cache_path.clone(),
+                cfg.lyrics_enabled,
+                base_url.clone(),
+            ),
+            None => LyricsService::new(cfg.lyrics_cache_path.clone(), cfg.lyrics_enabled),
+        };
         Self {
             ctx: ExtrasContext { net, notify_tx },
             cfg,

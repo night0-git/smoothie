@@ -91,6 +91,12 @@ impl AuthManager {
         })
     }
 
+    /// Overrides the OAuth token refresh endpoint URL (used by black-box E2E tests).
+    pub fn with_token_url(mut self, token_url: impl Into<String>) -> Self {
+        self.token_url = token_url.into();
+        self
+    }
+
     /// Creates an in-memory auth manager with a pre-seeded token and custom token endpoint (used in
     /// unit tests).
     pub fn in_memory(token: Option<StoredToken>, token_url: Option<String>) -> Self {
