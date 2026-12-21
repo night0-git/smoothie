@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri};
 use crate::types::{
     BuilderOp, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, HealthTelemetry, Offset,
-    PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice, QueueSummary, RepeatMode,
-    SessionSnapshotSummary, StageSummary, TrackSummary,
+    PlaybackSettings, PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice,
+    QueueSummary, RepeatMode, SessionSnapshotSummary, StageSummary, TrackSummary,
 };
 
 /// Typed commands accepted by the daemon over local IPC.
@@ -15,6 +15,10 @@ pub enum Command {
     // --- System & Auth ---
     GetSnapshot,
     GetHealthAndTelemetry,
+    GetPlaybackSettings,
+    SetPlaybackSettings {
+        settings: PlaybackSettings,
+    },
     StartOAuthLogin {
         #[serde(default)]
         client_id: Option<String>,
@@ -189,6 +193,8 @@ impl Command {
         match self {
             Self::GetSnapshot
             | Self::GetHealthAndTelemetry
+            | Self::GetPlaybackSettings
+            | Self::SetPlaybackSettings { .. }
             | Self::ShutdownDaemon
             | Self::ListSessionSnapshots
             | Self::GetQueueSlice { .. }
@@ -247,6 +253,7 @@ pub enum ResponseData {
     Ack,
     Snapshot(Box<DaemonSnapshot>),
     Health(HealthTelemetry),
+    PlaybackSettings(PlaybackSettings),
     OAuthUrl { url: String },
     Devices(Vec<DeviceInfo>),
     SessionSnapshots(Vec<SessionSnapshotSummary>),

@@ -85,6 +85,30 @@ pub enum CliCommand {
     /// Show the current daemon playback, sync, queue, library, and health snapshot.
     Status,
 
+    /// Show or update persisted local playback backend settings (audio quality, normalization,
+    /// output device, initial volume, cache size).
+    Settings {
+        /// Audio quality (`auto`, `normal`, `high`, `very_high`, `lossless`).
+        #[arg(long)]
+        quality: Option<String>,
+
+        /// Loudness normalization (`true` or `false`).
+        #[arg(long)]
+        normalize: Option<bool>,
+
+        /// Output audio device name/ID (`default` clears the override).
+        #[arg(long)]
+        audio_device: Option<String>,
+
+        /// Initial playback volume (`0..=100`).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+        initial_volume: Option<u8>,
+
+        /// Soloist audio cache limit in MiB (`0` = unlimited).
+        #[arg(long)]
+        cache_size_mb: Option<u32>,
+    },
+
     /// Run live diagnostic and end-to-end verification checks against `smoothied`.
     Doctor {
         /// Comma-separated stages: `all`, `health`, `remote`, `claim`, `queue`, `transfer`, `sync`.

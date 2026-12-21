@@ -221,13 +221,17 @@ async fn run(cli: CliArgs) -> Result<(), String> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     spawn_signal_watcher(shutdown_tx.clone());
 
+    let playback_settings = store.get_playback_settings().unwrap_or_default();
+    let soloist_data_dir = cli.data_dir.join("soloist-data");
+
     // 3. Bring up Soloist asynchronously in parallel while the IPC server is already live.
     let backend = DeferredBackend::<SoloistBackend>::new();
     let soloist_boot = if cli.enable_soloist {
         let mut soloist_cfg = SoloistConfig::with_dirs(
-            cli.data_dir.join("soloist-data"),
+            soloist_data_dir.clone(),
             cli.cache_dir.join("soloist-cache"),
         );
+        soloist_cfg.apply_playback_settings(&playback_settings);
         soloist_cfg.soloist_bin = cli.soloist_bin;
         soloist_cfg.api_key = cli.soloist_api_key;
         soloist_cfg.device_name = cli.device_name;

@@ -2,8 +2,8 @@
 //! checkpoints.
 
 use protocol::{
-    ContextPlaybackPrefs, ContextUri, PlaylistId, QueueLayer, RepeatMode, SessionSnapshotSummary,
-    SnapshotId, TrackSummary, TrackUri,
+    ContextPlaybackPrefs, ContextUri, PlaybackSettings, PlaylistId, QueueLayer, RepeatMode,
+    SessionSnapshotSummary, SnapshotId, TrackSummary, TrackUri,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use crate::store::{Store, StoreError};
 const KEY_QUEUE_CHECKPOINT: &str = "queue_checkpoint";
 const KEY_SCRATCH_PLAYLIST_ID: &str = "scratch_playlist_id";
 const KEY_LAST_LIBRARY_SYNC_MS: &str = "last_library_sync_ms";
+const KEY_PLAYBACK_SETTINGS: &str = "playback_settings";
 
 /// One persisted upcoming track entry stored inside a session snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +352,20 @@ impl Store {
     /// Records the Unix epoch timestamp (ms) of the last completed library sync.
     pub fn set_last_library_sync_ms(&mut self, ts_ms: i64) -> Result<(), StoreError> {
         self.set_kv_json(KEY_LAST_LIBRARY_SYNC_MS, &ts_ms, ts_ms)
+    }
+
+    /// Loads persisted local playback backend settings, falling back to defaults when unset.
+    pub fn get_playback_settings(&self) -> Result<PlaybackSettings, StoreError> {
+        Ok(self.get_kv_json(KEY_PLAYBACK_SETTINGS)?.unwrap_or_default())
+    }
+
+    /// Persists local playback backend settings in SQLite `kv_state`.
+    pub fn save_playback_settings(
+        &mut self,
+        settings: &PlaybackSettings,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.set_kv_json(KEY_PLAYBACK_SETTINGS, settings, updated_at_ms)
     }
 
     fn set_kv_json<T: Serialize>(

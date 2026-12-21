@@ -22,6 +22,16 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
         ResponseData::Ack => println!("ok (seq {seq})"),
         ResponseData::Snapshot(snap) => print_snapshot(seq, snap),
         ResponseData::Health(health) => print_health(health),
+        ResponseData::PlaybackSettings(s) => {
+            println!("quality:        {}", s.quality.as_str());
+            println!("normalize:      {}", s.normalize);
+            println!(
+                "audio_device:   {}",
+                s.audio_device.as_deref().unwrap_or("system default")
+            );
+            println!("initial_volume: {}%", s.initial_volume);
+            println!("cache_size_mb:  {} MiB", s.cache_size_mb);
+        }
         ResponseData::OAuthUrl { url } => {
             println!("Open this URL to authorize Smoothie:\n{url}");
         }

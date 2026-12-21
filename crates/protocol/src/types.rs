@@ -113,6 +113,100 @@ pub enum Offset {
     Uri(TrackUri),
 }
 
+/// Streaming audio quality preference for the local Soloist playback backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioQuality {
+    /// Let Spotify select bitrate automatically.
+    #[default]
+    Auto,
+    /// Normal (96 kbps).
+    Normal,
+    /// High (160 kbps).
+    High,
+    /// Very High (320 kbps).
+    VeryHigh,
+    /// Lossless (FLAC, where available).
+    Lossless,
+}
+
+impl AudioQuality {
+    /// Returns the lowercase wire/CLI identifier for this quality level.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::VeryHigh => "very_high",
+            Self::Lossless => "lossless",
+        }
+    }
+
+    /// Returns the Spotify Soloist `prefs` enumeration level (`2..=5`), or `None` for `Auto`.
+    pub fn soloist_level(&self) -> Option<u8> {
+        match self {
+            Self::Auto => None,
+            Self::Normal => Some(2),
+            Self::High => Some(3),
+            Self::VeryHigh => Some(4),
+            Self::Lossless => Some(5),
+        }
+    }
+}
+
+impl std::str::FromStr for AudioQuality {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "normal" | "low" => Ok(Self::Normal),
+            "high" => Ok(Self::High),
+            "very_high" | "very-high" | "veryhigh" => Ok(Self::VeryHigh),
+            "lossless" | "flac" => Ok(Self::Lossless),
+            other => Err(format!("invalid audio quality: {other}")),
+        }
+    }
+}
+
+/// Persistent playback backend settings managed by `smoothied`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackSettings {
+    #[serde(default)]
+    pub quality: AudioQuality,
+    #[serde(default = "default_true")]
+    pub normalize: bool,
+    #[serde(default)]
+    pub audio_device: Option<String>,
+    #[serde(default = "default_initial_volume")]
+    pub initial_volume: u8,
+    #[serde(default = "default_cache_size_mb")]
+    pub cache_size_mb: u32,
+}
+
+impl Default for PlaybackSettings {
+    fn default() -> Self {
+        Self {
+            quality: AudioQuality::Auto,
+            normalize: true,
+            audio_device: None,
+            initial_volume: default_initial_volume(),
+            cache_size_mb: default_cache_size_mb(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_initial_volume() -> u8 {
+    50
+}
+
+fn default_cache_size_mb() -> u32 {
+    512
+}
+
 impl RepeatMode {
     /// Returns the canonical lowercase string form used by Spotify APIs and local storage.
     pub const fn as_str(self) -> &'static str {

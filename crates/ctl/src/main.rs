@@ -127,6 +127,58 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        CliCommand::Settings {
+            quality,
+            normalize,
+            audio_device,
+            initial_volume,
+            cache_size_mb,
+        } => {
+            let has_update = quality.is_some()
+                || normalize.is_some()
+                || audio_device.is_some()
+                || initial_volume.is_some()
+                || cache_size_mb.is_some();
+            let (seq, current) = client
+                .request(Command::GetPlaybackSettings)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !has_update {
+                print_response(seq, &current, cli.json);
+                return Ok(());
+            }
+            let mut next = match current {
+                protocol::ResponseData::PlaybackSettings(s) => s,
+                _ => protocol::PlaybackSettings::default(),
+            };
+            if let Some(q) = quality {
+                next.quality = q.parse()?;
+            }
+            if let Some(n) = normalize {
+                next.normalize = n;
+            }
+            if let Some(dev) = audio_device {
+                let trimmed = dev.trim();
+                next.audio_device = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            if let Some(v) = initial_volume {
+                next.initial_volume = v;
+            }
+            if let Some(mb) = cache_size_mb {
+                next.cache_size_mb = mb;
+            }
+            let (reply_seq, data) = client
+                .request(Command::SetPlaybackSettings { settings: next })
+                .await
+                .map_err(|e| e.to_string())?;
+            print_response(reply_seq, &data, cli.json);
+            Ok(())
+        }
         CliCommand::Watch => run_watch(&mut client, cli.json)
             .await
             .map_err(|e| e.to_string()),
@@ -322,6 +374,7 @@ async fn run_auth(
 fn build_command(cmd: CliCommand) -> Result<Command, String> {
     match cmd {
         CliCommand::Status
+        | CliCommand::Settings { .. }
         | CliCommand::Watch
         | CliCommand::Auth { .. }
         | CliCommand::Doctor { .. } => unreachable!(),

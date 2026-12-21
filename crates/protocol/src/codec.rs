@@ -401,6 +401,8 @@ mod tests {
         match cmd {
             Command::GetSnapshot => "GetSnapshot",
             Command::GetHealthAndTelemetry => "GetHealthAndTelemetry",
+            Command::GetPlaybackSettings => "GetPlaybackSettings",
+            Command::SetPlaybackSettings { .. } => "SetPlaybackSettings",
             Command::StartOAuthLogin { .. } => "StartOAuthLogin",
             Command::ShutdownDaemon => "ShutdownDaemon",
             Command::PlayTracks { .. } => "PlayTracks",
@@ -474,6 +476,7 @@ mod tests {
             ResponseData::Ack => "Ack",
             ResponseData::Snapshot(_) => "Snapshot",
             ResponseData::Health(_) => "Health",
+            ResponseData::PlaybackSettings(_) => "PlaybackSettings",
             ResponseData::OAuthUrl { .. } => "OAuthUrl",
             ResponseData::Devices(_) => "Devices",
             ResponseData::SessionSnapshots(_) => "SessionSnapshots",
@@ -744,6 +747,16 @@ mod tests {
             Command::StagePreviewDiff { stage_id: stage },
             Command::StageCommit { stage_id: stage },
             Command::StageDiscard { stage_id: stage },
+            Command::GetPlaybackSettings,
+            Command::SetPlaybackSettings {
+                settings: crate::PlaybackSettings {
+                    quality: crate::AudioQuality::VeryHigh,
+                    normalize: false,
+                    audio_device: Some("alsa_output.default".to_owned()),
+                    initial_volume: 60,
+                    cache_size_mb: 1024,
+                },
+            },
         ];
 
         let mut seen = std::collections::HashSet::new();
@@ -754,7 +767,7 @@ mod tests {
                 cmd,
             });
         }
-        assert_eq!(seen.len(), 48);
+        assert_eq!(seen.len(), 50);
     }
 
     #[test]
@@ -856,6 +869,7 @@ mod tests {
                 preserves_added_at: true,
                 uses_naive_replace: false,
             }),
+            ResponseData::PlaybackSettings(crate::PlaybackSettings::default()),
         ];
 
         let mut seen_resp = std::collections::HashSet::new();
@@ -867,7 +881,7 @@ mod tests {
                 result: Ok(data),
             });
         }
-        assert_eq!(seen_resp.len(), 14);
+        assert_eq!(seen_resp.len(), 15);
 
         let all_errors = vec![
             IpcError::ProtocolVersionMismatch {

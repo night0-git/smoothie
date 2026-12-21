@@ -117,6 +117,9 @@ pub trait PlaybackBackend: Send + Sync {
         self.is_connected()
     }
 
+    /// Projects persisted `PlaybackSettings` onto any backend-specific runtime or prefs files.
+    fn apply_settings(&self, _settings: &protocol::PlaybackSettings) {}
+
     /// Subscribes to the broadcast stream of backend events.
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
 

@@ -1298,11 +1298,32 @@ mod tests {
             Some("phone-dev")
         );
 
-        // 2. System, Health, Auth error path, and ListDevices is_local tagging.
+        // 2. System, Health, PlaybackSettings, Auth error path, and ListDevices is_local tagging.
         assert!(matches!(
             call_ok!(Command::GetHealthAndTelemetry),
             ResponseData::Health(h) if h.oauth_authenticated && h.soloist_connected
         ));
+        assert_eq!(
+            call_ok!(Command::GetPlaybackSettings),
+            ResponseData::PlaybackSettings(protocol::PlaybackSettings::default())
+        );
+        let custom_settings = protocol::PlaybackSettings {
+            quality: protocol::AudioQuality::VeryHigh,
+            normalize: false,
+            audio_device: Some("alsa_output.default".to_owned()),
+            initial_volume: 65,
+            cache_size_mb: 1024,
+        };
+        assert_eq!(
+            call_ok!(Command::SetPlaybackSettings {
+                settings: custom_settings.clone()
+            }),
+            ResponseData::PlaybackSettings(custom_settings.clone())
+        );
+        assert_eq!(
+            call_ok!(Command::GetPlaybackSettings),
+            ResponseData::PlaybackSettings(custom_settings)
+        );
         assert!(matches!(
             call_err!(Command::StartOAuthLogin {
                 client_id: None,

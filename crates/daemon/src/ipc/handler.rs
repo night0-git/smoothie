@@ -277,6 +277,29 @@ where
             Command::GetHealthAndTelemetry => {
                 Ok(ResponseData::Health(self.health_telemetry().await))
             }
+            Command::GetPlaybackSettings => self
+                .store
+                .get_playback_settings()
+                .map(ResponseData::PlaybackSettings)
+                .map_err(map_store_err),
+            Command::SetPlaybackSettings { mut settings } => {
+                settings.initial_volume = settings.initial_volume.min(100);
+                settings.audio_device = settings
+                    .audio_device
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                match self
+                    .store
+                    .save_playback_settings(&settings, now_epoch_ms())
+                    .map_err(map_store_err)
+                {
+                    Ok(()) => {
+                        self.sync.backend().apply_settings(&settings);
+                        Ok(ResponseData::PlaybackSettings(settings))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
             Command::StartOAuthLogin {
                 client_id,
                 redirect_uri,

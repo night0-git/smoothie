@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, PlaybackStatus, PositionAnchor,
-    RepeatMode, TrackSummary, TrackUri,
+    AlbumId, AlbumRef, ArtistId, ArtistRef, AudioQuality, ContextUri, DeviceId, PlaybackSettings,
+    PlaybackStatus, PositionAnchor, RepeatMode, TrackSummary, TrackUri,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -38,6 +38,12 @@ const RECENT_STDIO_LINES: usize = 8;
 const STDIO_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const FETCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Soloist's own internal settings directory layout under `--data-dir` (logged on boot as
+/// `settings_path: <data_dir>/settings`).
+const SOLOIST_SETTINGS_DIR: &str = "settings";
+const SOLOIST_USERS_DIR: &str = "Users";
+const SOLOIST_PREFS_FILE: &str = "prefs";
+const SOLOIST_PREFS_TMP_EXT: &str = "smoothie-tmp";
 
 /// Configuration for launching a managed Soloist child process.
 #[derive(Debug, Clone)]
@@ -47,6 +53,9 @@ pub struct SoloistConfig {
     pub cache_dir: PathBuf,
     pub device_name: String,
     pub api_key: Option<String>,
+    pub quality: AudioQuality,
+    pub normalize: bool,
+    pub audio_device: Option<String>,
     pub initial_volume: u8,
     pub cache_size_mb: u32,
     pub startup_timeout: Duration,
@@ -55,20 +64,90 @@ pub struct SoloistConfig {
 impl SoloistConfig {
     /// Creates a configuration with standard defaults for a given state root directory.
     pub fn with_dirs(data_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
+        let defaults = PlaybackSettings::default();
         Self {
             soloist_bin: None,
             data_dir: data_dir.into(),
             cache_dir: cache_dir.into(),
             device_name: "Smoothie".to_owned(),
             api_key: std::env::var("SPOTIFY_SOLOIST_KEY").ok(),
-            initial_volume: 50,
-            cache_size_mb: 512,
+            quality: defaults.quality,
+            normalize: defaults.normalize,
+            audio_device: defaults.audio_device,
+            initial_volume: defaults.initial_volume,
+            cache_size_mb: defaults.cache_size_mb,
             startup_timeout: Duration::from_secs(20),
         }
     }
+
+    /// Applies persisted `PlaybackSettings` onto this Soloist launch configuration.
+    pub fn apply_playback_settings(&mut self, settings: &PlaybackSettings) {
+        self.quality = settings.quality;
+        self.normalize = settings.normalize;
+        self.audio_device = settings.audio_device.clone();
+        self.initial_volume = settings.initial_volume.min(100);
+        self.cache_size_mb = settings.cache_size_mb;
+    }
+}
+
+/// Atomically writes Soloist audio quality and loudness normalization preferences into
+/// Soloist's settings files under `--data-dir`.
+pub fn apply_soloist_prefs(data_dir: &Path, quality: AudioQuality, normalize: bool) {
+    let settings_dir = data_dir.join(SOLOIST_SETTINGS_DIR);
+    if fs::create_dir_all(&settings_dir).is_err() {
+        return;
+    }
+    let user_prefs = fs::read_dir(settings_dir.join(SOLOIST_USERS_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join(SOLOIST_PREFS_FILE))
+        .filter(|path| path.is_file());
+
+    for path in std::iter::once(settings_dir.join(SOLOIST_PREFS_FILE)).chain(user_prefs) {
+        let existing = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => continue,
+        };
+        let updated = render_soloist_prefs(&existing, quality, normalize);
+        if updated == existing {
+            continue;
+        }
+        let staged = path.with_extension(SOLOIST_PREFS_TMP_EXT);
+        let _ = fs::write(&staged, updated).and_then(|()| fs::rename(&staged, &path));
+    }
+}
+
+fn render_soloist_prefs(existing: &str, quality: AudioQuality, normalize: bool) -> String {
+    const OWNED_KEYS: [&str; 3] = [
+        "audio.play_bitrate_enumeration",
+        "audio.play_bitrate_non_metered_enumeration",
+        "audio.normalize_v2",
+    ];
+    let mut out = String::new();
+    for line in existing.lines() {
+        let owned = OWNED_KEYS.iter().any(|key| {
+            line.strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('='))
+        });
+        if !owned {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if let Some(level) = quality.soloist_level() {
+        out.push_str(&format!("audio.play_bitrate_enumeration={level}\n"));
+        out.push_str(&format!(
+            "audio.play_bitrate_non_metered_enumeration={level}\n"
+        ));
+    }
+    out.push_str(&format!("audio.normalize_v2={normalize}\n"));
+    out
 }
 
 struct SoloistRuntime {
+    data_dir: Option<PathBuf>,
     device_id: RwLock<Option<DeviceId>>,
     expires_in_days: RwLock<Option<i32>>,
     connected: AtomicBool,
@@ -92,6 +171,7 @@ impl SoloistBackend {
         let bin = resolve_soloist_bin(cfg.soloist_bin.as_deref())?;
         fs::create_dir_all(&cfg.data_dir)?;
         fs::create_dir_all(&cfg.cache_dir)?;
+        apply_soloist_prefs(&cfg.data_dir, cfg.quality, cfg.normalize);
 
         for stale in ["ws.port", "ws.addr"] {
             let _ = fs::remove_file(cfg.data_dir.join(stale));
@@ -118,6 +198,15 @@ impl SoloistBackend {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+        if let Some(dev) = cfg
+            .audio_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.args(["--audio-device", dev]);
+        }
+
         if let Some(key) = &cfg.api_key {
             cmd.args(["--api-key", key]);
         }
@@ -134,6 +223,7 @@ impl SoloistBackend {
         let stderr = child.stderr.take();
 
         let rt = Arc::new(SoloistRuntime {
+            data_dir: Some(cfg.data_dir.clone()),
             device_id: RwLock::new(None),
             expires_in_days: RwLock::new(None),
             connected: AtomicBool::new(false),
@@ -229,6 +319,7 @@ impl SoloistBackend {
         let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Value>();
         let rt = Arc::new(SoloistRuntime {
+            data_dir: None,
             device_id: RwLock::new(device_id),
             expires_in_days: RwLock::new(expires_in_days),
             connected: AtomicBool::new(false),
@@ -274,6 +365,12 @@ impl PlaybackBackend for SoloistBackend {
 
     fn is_registered(&self) -> bool {
         self.rt.connected.load(Ordering::Acquire) && self.rt.registered.load(Ordering::Acquire)
+    }
+
+    fn apply_settings(&self, settings: &PlaybackSettings) {
+        if let Some(dir) = &self.rt.data_dir {
+            apply_soloist_prefs(dir, settings.quality, settings.normalize);
+        }
     }
 
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {

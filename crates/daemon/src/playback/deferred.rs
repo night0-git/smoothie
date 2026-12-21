@@ -133,6 +133,12 @@ where
         self.current().is_some_and(|b| b.is_registered())
     }
 
+    fn apply_settings(&self, settings: &protocol::PlaybackSettings) {
+        if let Some(b) = self.current() {
+            b.apply_settings(settings);
+        }
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
         self.inner.event_tx.subscribe()
     }
