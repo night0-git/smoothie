@@ -461,6 +461,7 @@ mod tests {
             Command::SearchLibrary { .. } => "SearchLibrary",
             Command::ListPlaylists => "ListPlaylists",
             Command::GetPlaylistTracks { .. } => "GetPlaylistTracks",
+            Command::GetLikedTracks => "GetLikedTracks",
             Command::TriggerLibrarySync { .. } => "TriggerLibrarySync",
             Command::SetPlaylistLocked { .. } => "SetPlaylistLocked",
             Command::GetContextPrefs { .. } => "GetContextPrefs",
@@ -752,6 +753,7 @@ mod tests {
             Command::GetPlaylistTracks {
                 playlist_id: pl.clone(),
             },
+            Command::GetLikedTracks,
             Command::TriggerLibrarySync { force_full: true },
             Command::SetPlaylistLocked {
                 playlist_id: pl.clone(),
@@ -871,7 +873,7 @@ mod tests {
                 cmd,
             });
         }
-        assert_eq!(seen.len(), 68);
+        assert_eq!(seen.len(), 69);
     }
 
     #[test]

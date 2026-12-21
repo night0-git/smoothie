@@ -236,6 +236,8 @@ pub enum Command {
     GetPlaylistTracks {
         playlist_id: PlaylistId,
     },
+    /// Returns the user's locally synced Liked Songs from SQLite in reverse-chronological order.
+    GetLikedTracks,
     TriggerLibrarySync {
         #[serde(default)]
         force_full: bool,
@@ -321,6 +323,7 @@ impl Command {
             | Self::SearchLibrary { .. }
             | Self::ListPlaylists
             | Self::GetPlaylistTracks { .. }
+            | Self::GetLikedTracks
             | Self::SetPlaylistLocked { .. }
             | Self::GetContextPrefs { .. }
             | Self::SetContextPrefs { .. }

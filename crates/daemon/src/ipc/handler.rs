@@ -554,6 +554,11 @@ where
                 .get_playlist_tracks(&playlist_id)
                 .map(ResponseData::Tracks)
                 .map_err(map_store_err),
+            Command::GetLikedTracks => self
+                .store
+                .get_liked_tracks()
+                .map(ResponseData::Tracks)
+                .map_err(map_store_err),
             Command::TriggerLibrarySync { force_full } => self
                 .trigger_library_sync(force_full)
                 .map(|()| ResponseData::Ack),

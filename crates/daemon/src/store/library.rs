@@ -357,7 +357,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Atomically replaces the cached liked tracks list and upserts track metadata.
+    /// Atomically replaces the cached liked tracks list and upserts track metadata and FTS5 rows.
     pub fn replace_liked_tracks(
         &mut self,
         items: &[StoredPlaylistTrack],
@@ -366,6 +366,7 @@ impl Store {
         tx.execute("DELETE FROM liked_tracks", [])?;
         let tracks: Vec<&TrackSummary> = items.iter().map(|it| &it.track).collect();
         upsert_tracks_tx(&tx, &tracks)?;
+        upsert_fts_tx(&tx, &tracks)?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO liked_tracks (position, track_uri, added_at)
@@ -377,6 +378,26 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Returns all locally synced Liked Songs ordered by their saved position.
+    pub fn get_liked_tracks(&self) -> Result<Vec<TrackSummary>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                t.uri, t.linked_from_uri, t.isrc, t.name, t.artists_json,
+                t.album_id, t.album_name, t.duration_ms, t.explicit,
+                t.release_year, t.cover_url
+             FROM liked_tracks lt
+             JOIN tracks t ON t.uri = lt.track_uri
+             ORDER BY lt.position ASC",
+        )?;
+
+        let rows = stmt.query_map([], decode_track_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     /// Upserts standalone track records into the local metadata cache and FTS5 index.
