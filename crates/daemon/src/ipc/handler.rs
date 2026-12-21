@@ -171,6 +171,12 @@ where
 
     /// Forwards an incoming `BackendEvent` into `SyncEngine` and persists context state changes.
     pub(crate) async fn on_backend_event(&mut self, event: BackendEvent) {
+        // These lifecycle events change local backend availability or device metadata in
+        // `HealthTelemetry`; push `Event::HealthChanged` so clients update without probing.
+        let broadcast_health = matches!(
+            event,
+            BackendEvent::Ready { .. } | BackendEvent::Expired | BackendEvent::Disconnected { .. }
+        );
         let prev_context = self.sync.playback_state().context_uri.clone();
         if let BackendEvent::ContextChanged(next_ctx) = &event
             && prev_context.is_some()
@@ -180,6 +186,10 @@ where
         }
         self.sync.on_backend_event(event).await;
         self.drain_sync_events();
+        if broadcast_health {
+            let health = self.health_telemetry().await;
+            self.emit_event(Event::HealthChanged(health));
+        }
     }
 
     /// Requests a fresh playback snapshot from the backend after event buffer lag.

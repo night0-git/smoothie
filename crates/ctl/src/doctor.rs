@@ -536,7 +536,7 @@ async fn stage_remote(session: &mut DoctorSession, ctx: &mut RunContext) {
             }
         }
         if current_snap.sync_state == SyncState::RemoteActive
-            && current_snap.playback.active_device_id.as_ref() == Some(&remote.id)
+            && current_snap.playback.active_device_id() == Some(&remote.id)
         {
             session.record(
                 "remote",
@@ -559,7 +559,7 @@ async fn stage_remote(session: &mut DoctorSession, ctx: &mut RunContext) {
                     remote.name,
                     remote.id,
                     current_snap.sync_state,
-                    current_snap.playback.active_device_id
+                    current_snap.playback.active_device_id()
                 ),
             );
         }
@@ -579,7 +579,7 @@ async fn stage_remote(session: &mut DoctorSession, ctx: &mut RunContext) {
             Ok(snap) => {
                 if let Some(remote) = &active_remote {
                     if snap.sync_state == SyncState::RemoteActive
-                        && snap.playback.active_device_id.as_ref() == Some(&remote.id)
+                        && snap.playback.active_device_id() == Some(&remote.id)
                     {
                         session.record(
                             "remote",
@@ -602,7 +602,7 @@ async fn stage_remote(session: &mut DoctorSession, ctx: &mut RunContext) {
                                 remote.name,
                                 remote.id,
                                 snap.sync_state,
-                                snap.playback.active_device_id
+                                snap.playback.active_device_id()
                             ),
                         );
                     }
@@ -1447,7 +1447,7 @@ mod tests {
             playback: PlaybackState {
                 status: PlaybackStatus::Idle,
                 is_local_active: false,
-                active_device_id: None,
+                active_device: None,
                 context_uri: None,
                 item: None,
                 position: None,

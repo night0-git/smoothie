@@ -155,7 +155,7 @@ pub struct PlaybackState {
     /// True only when this daemon's local playback backend owns the active Connect session.
     pub is_local_active: bool,
     #[serde(default)]
-    pub active_device_id: Option<DeviceId>,
+    pub active_device: Option<DeviceInfo>,
     #[serde(default)]
     pub context_uri: Option<ContextUri>,
     #[serde(default)]
@@ -165,6 +165,13 @@ pub struct PlaybackState {
     pub volume_pct: u8,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+}
+
+impl PlaybackState {
+    /// Returns the ID of the currently active Connect device, if any.
+    pub fn active_device_id(&self) -> Option<&DeviceId> {
+        self.active_device.as_ref().map(|d| &d.id)
+    }
 }
 
 /// Spotify Connect device entry returned by `Command::ListDevices`.

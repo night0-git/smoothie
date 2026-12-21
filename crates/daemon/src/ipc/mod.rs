@@ -1291,11 +1291,7 @@ mod tests {
         .await
         .expect("startup hydration should reach RemoteActive");
         assert_eq!(
-            hydrated
-                .playback
-                .active_device_id
-                .as_ref()
-                .map(DeviceId::as_str),
+            hydrated.playback.active_device_id().map(DeviceId::as_str),
             Some("phone-dev")
         );
 

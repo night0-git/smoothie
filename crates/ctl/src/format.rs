@@ -128,6 +128,12 @@ pub fn print_event(seq: u64, event: &Event, as_json: bool) {
                 changed_ids.len()
             );
         }
+        Event::HealthChanged(h) => {
+            println!(
+                "[seq {seq}] health: soloist_connected={} oauth_authenticated={}",
+                h.soloist_connected, h.oauth_authenticated
+            );
+        }
         Event::Notice {
             level,
             code,

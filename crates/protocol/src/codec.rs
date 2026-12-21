@@ -160,7 +160,16 @@ mod tests {
             playback: PlaybackState {
                 status: PlaybackStatus::Playing,
                 is_local_active: true,
-                active_device_id: Some(DeviceId::from("soloist-dev-1")),
+                active_device: Some(crate::DeviceInfo {
+                    id: DeviceId::from("soloist-dev-1"),
+                    name: "Smoothie".to_owned(),
+                    device_type: "Computer".to_owned(),
+                    is_active: true,
+                    is_local: true,
+                    is_restricted: false,
+                    volume_pct: Some(65),
+                    supports_volume: Some(true),
+                }),
                 context_uri: Some(ContextUri::from("spotify:playlist:abc123")),
                 item: Some(sample_track()),
                 position: Some(PositionAnchor {
@@ -503,6 +512,7 @@ mod tests {
             Event::QueueChanged(_) => "QueueChanged",
             Event::LibrarySyncProgress(_) => "LibrarySyncProgress",
             Event::PlaylistsUpdated { .. } => "PlaylistsUpdated",
+            Event::HealthChanged(_) => "HealthChanged",
             Event::Notice { .. } => "Notice",
         }
     }
@@ -919,6 +929,7 @@ mod tests {
             Event::PlaylistsUpdated {
                 changed_ids: vec![crate::PlaylistId::from("synthetic_pl_1")],
             },
+            Event::HealthChanged(snap.health.clone()),
             Event::Notice {
                 level: NoticeLevel::Error,
                 code: NoticeCode::RateLimited,
@@ -935,7 +946,7 @@ mod tests {
                 event,
             });
         }
-        assert_eq!(seen_events.len(), 7);
+        assert_eq!(seen_events.len(), 8);
 
         let mut seen_codes = std::collections::HashSet::new();
         for code in [

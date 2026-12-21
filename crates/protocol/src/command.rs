@@ -172,6 +172,75 @@ pub enum Command {
     },
 }
 
+/// Classifies whether executing a `Command` stays local or may trigger external network egress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandEgress {
+    /// Reads or mutates daemon-local state (SQLite, RAM, IPC) with zero external network traffic.
+    LocalOnly,
+    /// Uses local playback transport when `LocalActive`, or Spotify Web API when `RemoteActive`.
+    RouteDependent,
+    /// Explicitly performs Spotify Web API or OAuth network I/O.
+    Network,
+}
+
+impl Command {
+    /// Returns the expected external network egress class for this command.
+    pub fn egress(&self) -> CommandEgress {
+        match self {
+            Self::GetSnapshot
+            | Self::GetHealthAndTelemetry
+            | Self::ShutdownDaemon
+            | Self::ListSessionSnapshots
+            | Self::GetQueueSlice { .. }
+            | Self::QueueInsertNext { .. }
+            | Self::QueueAppend { .. }
+            | Self::QueueRemove { .. }
+            | Self::QueueMove { .. }
+            | Self::QueueTransform { .. }
+            | Self::QueueSetLoopManual { .. }
+            | Self::QueueClearExternal
+            | Self::QueueUndo
+            | Self::QueueRedo
+            | Self::SearchLibrary { .. }
+            | Self::ListPlaylists
+            | Self::GetPlaylistTracks { .. }
+            | Self::SetPlaylistLocked { .. }
+            | Self::GetContextPrefs { .. }
+            | Self::SetContextPrefs { .. }
+            | Self::StageOpen { .. }
+            | Self::StageGetTracks { .. }
+            | Self::StageTransform { .. }
+            | Self::StageSetOp { .. }
+            | Self::StageUndo { .. }
+            | Self::StageRedo { .. }
+            | Self::StagePreviewDiff { .. }
+            | Self::StageDiscard { .. } => CommandEgress::LocalOnly,
+
+            Self::PlayTracks { .. }
+            | Self::PlayContext { .. }
+            | Self::Pause
+            | Self::Resume
+            | Self::TogglePlay
+            | Self::Next
+            | Self::Prev
+            | Self::Seek { .. }
+            | Self::SetVolume { .. }
+            | Self::SetShuffle { .. }
+            | Self::SetRepeat { .. }
+            | Self::ClaimLocal
+            | Self::ResumeSessionSnapshot { .. } => CommandEgress::RouteDependent,
+
+            Self::StartOAuthLogin { .. }
+            | Self::ListDevices
+            | Self::TransferTo { .. }
+            | Self::ReconcileNow
+            | Self::TriggerLibrarySync { .. }
+            | Self::QueueSaveAsPlaylist { .. }
+            | Self::StageCommit { .. } => CommandEgress::Network,
+        }
+    }
+}
+
 /// Typed reply payload returned inside `ServerFrame::Response`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ResponseData {
@@ -193,4 +262,53 @@ pub enum ResponseData {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_egress_classifies_local_route_dependent_and_network_commands() {
+        assert_eq!(Command::GetSnapshot.egress(), CommandEgress::LocalOnly);
+        assert_eq!(Command::ListPlaylists.egress(), CommandEgress::LocalOnly);
+        assert_eq!(
+            Command::GetQueueSlice {
+                offset: 0,
+                limit: 20,
+            }
+            .egress(),
+            CommandEgress::LocalOnly
+        );
+        assert_eq!(
+            Command::SearchLibrary {
+                query: "alpha".to_owned(),
+                limit: 10,
+            }
+            .egress(),
+            CommandEgress::LocalOnly
+        );
+
+        assert_eq!(Command::Pause.egress(), CommandEgress::RouteDependent);
+        assert_eq!(
+            Command::SetVolume { pct: 50 }.egress(),
+            CommandEgress::RouteDependent
+        );
+        assert_eq!(Command::ClaimLocal.egress(), CommandEgress::RouteDependent);
+
+        assert_eq!(Command::ListDevices.egress(), CommandEgress::Network);
+        assert_eq!(Command::ReconcileNow.egress(), CommandEgress::Network);
+        assert_eq!(
+            Command::TriggerLibrarySync { force_full: false }.egress(),
+            CommandEgress::Network
+        );
+        assert_eq!(
+            Command::TransferTo {
+                device_id: DeviceId::from("dev_remote"),
+                handoff_queue: true,
+            }
+            .egress(),
+            CommandEgress::Network
+        );
+    }
 }

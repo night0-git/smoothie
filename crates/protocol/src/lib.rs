@@ -27,7 +27,7 @@ pub use client::{
 pub use codec::{
     CodecError, FRAME_HEADER_BYTES, decode_payload, encode_frame, read_frame, write_frame,
 };
-pub use command::{Command, ResponseData};
+pub use command::{Command, CommandEgress, ResponseData};
 pub use error::IpcError;
 pub use event::{Event, NoticeCode, NoticeLevel};
 pub use frame::{ClientFrame, ServerFrame};

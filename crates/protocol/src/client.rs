@@ -539,7 +539,7 @@ mod tests {
             playback: PlaybackState {
                 status: PlaybackStatus::Idle,
                 is_local_active: false,
-                active_device_id: None,
+                active_device: None,
                 context_uri: None,
                 item: None,
                 position: None,
@@ -706,7 +706,7 @@ mod tests {
             playback: PlaybackState {
                 status: PlaybackStatus::Idle,
                 is_local_active: false,
-                active_device_id: None,
+                active_device: None,
                 context_uri: None,
                 item: None,
                 position: None,
@@ -867,7 +867,7 @@ mod tests {
             playback: PlaybackState {
                 status: PlaybackStatus::Idle,
                 is_local_active: false,
-                active_device_id: None,
+                active_device: None,
                 context_uri: None,
                 item: None,
                 position: None,

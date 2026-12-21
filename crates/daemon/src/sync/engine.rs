@@ -3,9 +3,9 @@
 use std::time::Instant;
 
 use protocol::{
-    ContextPlaybackPrefs, ContextUri, DeviceId, Event, NoticeCode, NoticeLevel, PlaybackState,
-    PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer, RepeatMode, SyncState, TrackSummary,
-    TrackUri,
+    ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, NoticeCode, NoticeLevel,
+    PlaybackState, PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer, RepeatMode, SyncState,
+    TrackSummary, TrackUri,
 };
 use tokio::sync::mpsc;
 
@@ -63,7 +63,7 @@ where
             playback: PlaybackState {
                 status: PlaybackStatus::Idle,
                 is_local_active: false,
-                active_device_id: None,
+                active_device: None,
                 context_uri: None,
                 item: None,
                 position: None,
@@ -204,8 +204,10 @@ where
                 device_id,
                 expires_in_days,
             } => {
-                if self.playback.is_local_active && device_id.is_some() {
-                    self.playback.active_device_id = device_id;
+                if self.playback.is_local_active
+                    && let Some(id) = device_id
+                {
+                    self.playback.active_device = Some(self.local_active_device_info(id));
                 }
                 if let Some(days) = expires_in_days
                     && days <= SOLOIST_EXPIRY_WARNING_DAYS
@@ -256,13 +258,15 @@ where
 
                 if snap.is_active {
                     self.backend_logged_in = true;
-                    self.playback.active_device_id = self.backend.device_id();
+                    let local_id = self.backend.device_id();
+                    self.playback.active_device =
+                        local_id.map(|id| self.local_active_device_info(id));
                     if self.sync_state != SyncState::TransferringOut {
                         self.set_sync_state(SyncState::LocalActive);
                     }
                 } else {
-                    if self.playback.active_device_id == self.backend.device_id() {
-                        self.playback.active_device_id = None;
+                    if self.playback.active_device_id() == self.backend.device_id().as_ref() {
+                        self.playback.active_device = None;
                     }
                     if self.sync_state != SyncState::ClaimingLocal {
                         let next = if self.playback.item.is_some()
@@ -314,6 +318,9 @@ where
             }
             BackendEvent::VolumeChanged(vol) => {
                 self.playback.volume_pct = vol;
+                if let Some(dev) = self.playback.active_device.as_mut() {
+                    dev.volume_pct = Some(vol);
+                }
                 self.emit_playback_changed();
             }
             BackendEvent::QueueChanged(snap) => {
@@ -342,6 +349,9 @@ where
             BackendEvent::Expired => {
                 self.backend_logged_in = false;
                 self.playback.is_local_active = false;
+                if self.playback.active_device_id() == self.backend.device_id().as_ref() {
+                    self.playback.active_device = None;
+                }
                 self.set_sync_state(SyncState::Detached);
                 self.emit_always(Event::Notice {
                     level: NoticeLevel::Error,
@@ -353,6 +363,9 @@ where
             BackendEvent::Disconnected { reason } => {
                 self.backend_logged_in = false;
                 self.playback.is_local_active = false;
+                if self.playback.active_device_id() == self.backend.device_id().as_ref() {
+                    self.playback.active_device = None;
+                }
                 self.set_sync_state(SyncState::Detached);
                 self.emit_always(Event::Notice {
                     level: NoticeLevel::Warning,
@@ -481,7 +494,18 @@ where
         match outcome {
             Ok(()) => {
                 self.playback.is_local_active = false;
-                self.playback.active_device_id = Some(target_device_id.clone());
+                if self.playback.active_device_id() != Some(target_device_id) {
+                    self.playback.active_device = Some(DeviceInfo {
+                        id: target_device_id.clone(),
+                        name: String::new(),
+                        device_type: String::new(),
+                        is_active: true,
+                        is_local: false,
+                        is_restricted: false,
+                        volume_pct: None,
+                        supports_volume: None,
+                    });
+                }
                 self.set_sync_state(SyncState::RemoteActive);
                 self.emit_playback_changed();
                 Ok(self.scratch_playlist_id.clone())
@@ -523,7 +547,7 @@ where
             None => {
                 self.playback.status = PlaybackStatus::Idle;
                 self.playback.is_local_active = false;
-                self.playback.active_device_id = None;
+                self.playback.active_device = None;
                 self.set_sync_state(SyncState::Detached);
             }
             Some(r) => {
@@ -538,7 +562,6 @@ where
                     PlaybackStatus::Paused
                 };
                 self.playback.is_local_active = is_local;
-                self.playback.active_device_id = r.device.as_ref().map(|d| d.id.clone());
                 self.playback.context_uri = r.context_uri;
                 self.playback.item = r.item;
                 self.playback.position = Some(PositionAnchor {
@@ -552,9 +575,14 @@ where
                 });
                 self.playback.shuffle = r.shuffle;
                 self.playback.repeat = r.repeat;
-                if let Some(vol) = r.device.and_then(|d| d.volume_pct) {
+                if let Some(vol) = r.device.as_ref().and_then(|d| d.volume_pct) {
                     self.playback.volume_pct = vol;
                 }
+                self.playback.active_device = r.device.map(|mut dev| {
+                    dev.is_local = is_local;
+                    dev.is_active = true;
+                    dev
+                });
                 self.set_sync_state(if is_local {
                     SyncState::LocalActive
                 } else {
@@ -647,9 +675,7 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.pause().await?;
         } else {
-            self.net
-                .pause(self.playback.active_device_id.as_ref())
-                .await?;
+            self.net.pause(self.playback.active_device_id()).await?;
         }
         Ok(())
     }
@@ -659,9 +685,7 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.resume().await?;
         } else {
-            self.net
-                .resume(self.playback.active_device_id.as_ref())
-                .await?;
+            self.net.resume(self.playback.active_device_id()).await?;
         }
         Ok(())
     }
@@ -686,7 +710,7 @@ where
             self.backend.skip_next().await?;
         } else {
             self.net
-                .next_track(self.playback.active_device_id.as_ref())
+                .next_track(self.playback.active_device_id())
                 .await?;
         }
         Ok(())
@@ -703,7 +727,7 @@ where
             self.backend.skip_prev().await?;
         } else {
             self.net
-                .prev_track(self.playback.active_device_id.as_ref())
+                .prev_track(self.playback.active_device_id())
                 .await?;
         }
         Ok(())
@@ -715,7 +739,7 @@ where
             self.backend.seek(position_ms).await?;
         } else {
             self.net
-                .seek(self.playback.active_device_id.as_ref(), position_ms)
+                .seek(self.playback.active_device_id(), position_ms)
                 .await?;
         }
         Ok(())
@@ -728,7 +752,7 @@ where
             self.backend.set_volume(clamped).await?;
         } else {
             self.net
-                .set_volume(self.playback.active_device_id.as_ref(), clamped)
+                .set_volume(self.playback.active_device_id(), clamped)
                 .await?;
         }
         Ok(())
@@ -740,7 +764,7 @@ where
             self.backend.set_shuffle(enabled).await?;
         } else {
             self.net
-                .set_shuffle(self.playback.active_device_id.as_ref(), enabled)
+                .set_shuffle(self.playback.active_device_id(), enabled)
                 .await?;
         }
         self.playback.shuffle = enabled;
@@ -754,7 +778,7 @@ where
             self.backend.set_repeat(mode).await?;
         } else {
             self.net
-                .set_repeat(self.playback.active_device_id.as_ref(), mode)
+                .set_repeat(self.playback.active_device_id(), mode)
                 .await?;
         }
         self.playback.repeat = mode;
@@ -1067,7 +1091,7 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.device_id()
         } else {
-            self.playback.active_device_id.clone().or_else(|| {
+            self.playback.active_device_id().cloned().or_else(|| {
                 if self.backend_logged_in && self.backend.is_registered() {
                     self.backend.device_id()
                 } else {
@@ -1077,18 +1101,32 @@ where
         }
     }
 
+    fn local_active_device_info(&self, id: DeviceId) -> DeviceInfo {
+        DeviceInfo {
+            id,
+            name: "Smoothie".to_owned(),
+            device_type: "Computer".to_owned(),
+            is_active: true,
+            is_local: true,
+            is_restricted: false,
+            volume_pct: Some(self.playback.volume_pct),
+            supports_volume: Some(true),
+        }
+    }
+
     fn apply_local_active_confirmed(&mut self) {
         self.backend_logged_in = true;
         self.playback.is_local_active = true;
-        self.playback.active_device_id = self.backend.device_id();
+        let local_id = self.backend.device_id();
+        self.playback.active_device = local_id.map(|id| self.local_active_device_info(id));
         self.set_sync_state(SyncState::LocalActive);
         self.emit_playback_changed();
     }
 
     fn apply_local_deactivated(&mut self) {
         self.playback.is_local_active = false;
-        if self.playback.active_device_id == self.backend.device_id() {
-            self.playback.active_device_id = None;
+        if self.playback.active_device_id() == self.backend.device_id().as_ref() {
+            self.playback.active_device = None;
         }
         let next = if self.playback.item.is_some() || self.playback.status != PlaybackStatus::Idle {
             SyncState::RemoteActive
@@ -1105,7 +1143,7 @@ where
             if !self.suppressing_broadcasts {
                 self.emit_always(Event::SyncStateChanged {
                     state: next,
-                    active_device_id: self.playback.active_device_id.clone(),
+                    active_device_id: self.playback.active_device_id().cloned(),
                     active_context_uri: self.playback.context_uri.clone(),
                 });
             }
