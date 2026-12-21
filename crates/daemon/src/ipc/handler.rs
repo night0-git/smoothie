@@ -831,7 +831,12 @@ where
         resume_saved: bool,
         apply_saved_prefs: bool,
     ) -> Result<ResponseData, IpcError> {
-        self.save_active_context_resume();
+        // Only snapshot the previous context when switching away to a different one; otherwise
+        // `PlayContext { resume_saved: true }` for the active context would clobber its own saved
+        // resume checkpoint right before reading it.
+        if self.sync.playback_state().context_uri.as_ref() != Some(&context_uri) {
+            self.save_active_context_resume();
+        }
 
         let saved_resume = self
             .store

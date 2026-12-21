@@ -118,10 +118,21 @@ where
 
     /// Projects the current track playback position forward to `now_epoch_ms()`.
     pub fn projected_position_ms(&self) -> u64 {
-        self.playback
+        let raw = self
+            .playback
             .position
             .map(|a| project_anchor_ms(a, now_epoch_ms()))
-            .unwrap_or(0)
+            .unwrap_or(0);
+        match self
+            .playback
+            .item
+            .as_ref()
+            .map(|t| t.duration_ms)
+            .filter(|&d| d > 0)
+        {
+            Some(dur) => raw.min(dur),
+            None => raw,
+        }
     }
 
     /// Captures a `NewSessionSnapshot` representing the active session for SQLite persistence.
