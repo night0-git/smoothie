@@ -289,10 +289,12 @@ where
                 .map(ResponseData::PlaybackSettings)
                 .map_err(map_store_err),
             // Only reached when compiled without the `extras` feature; `ExtrasHub::try_dispatch`
-            // handles this command before `handle_command` otherwise.
-            Command::GetUserProfile { .. } => Err(IpcError::BackendUnavailable {
-                detail: "extras feature is disabled in this smoothied build".to_owned(),
-            }),
+            // handles these commands before `handle_command` otherwise.
+            Command::GetUserProfile { .. } | Command::GetCoverArt { .. } => {
+                Err(IpcError::BackendUnavailable {
+                    detail: "extras feature is disabled in this smoothied build".to_owned(),
+                })
+            }
             Command::SetPlaybackSettings { mut settings } => {
                 settings.initial_volume = settings.initial_volume.min(100);
                 settings.audio_device = settings

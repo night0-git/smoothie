@@ -42,6 +42,9 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
             );
         }
         ResponseData::UserProfile(None) => println!("user: (not loaded)"),
+        ResponseData::CoverArtPath { url, path } => {
+            println!("cover_art: {} -> {}", url, path.display());
+        }
         ResponseData::OAuthUrl { url } => {
             println!("Open this URL to authorize Smoothie:\n{url}");
         }

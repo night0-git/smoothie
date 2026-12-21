@@ -231,21 +231,35 @@ impl Scheduler {
     }
 }
 
-type CoalescedResult = Result<String, String>;
-type InflightMap = Arc<Mutex<HashMap<String, broadcast::Sender<CoalescedResult>>>>;
+type InflightMap<T, E> = Arc<Mutex<HashMap<String, broadcast::Sender<Result<T, E>>>>>;
 
-/// Deduplicates identical concurrent in-flight `GET` requests by URL key.
-#[derive(Clone, Default)]
-pub(crate) struct InflightCoalescer {
-    inflight: InflightMap,
+/// Deduplicates identical concurrent in-flight requests by key.
+pub(crate) struct InflightCoalescer<T = String, E = String> {
+    inflight: InflightMap<T, E>,
 }
 
-struct CoalesceCleanup {
+impl<T, E> Clone for InflightCoalescer<T, E> {
+    fn clone(&self) -> Self {
+        Self {
+            inflight: Arc::clone(&self.inflight),
+        }
+    }
+}
+
+impl<T, E> Default for InflightCoalescer<T, E> {
+    fn default() -> Self {
+        Self {
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+struct CoalesceCleanup<T: Send + 'static, E: Send + 'static> {
     key: String,
-    inflight: InflightMap,
+    inflight: InflightMap<T, E>,
 }
 
-impl Drop for CoalesceCleanup {
+impl<T: Send + 'static, E: Send + 'static> Drop for CoalesceCleanup<T, E> {
     fn drop(&mut self) {
         let key = std::mem::take(&mut self.key);
         let inflight = Arc::clone(&self.inflight);
@@ -259,7 +273,54 @@ impl Drop for CoalesceCleanup {
     }
 }
 
-impl InflightCoalescer {
+#[cfg(feature = "extras")]
+impl<T: Clone + Send + 'static, E: Clone + Send + 'static> InflightCoalescer<T, E> {
+    /// Joins an already in-flight request for `key`, or runs `fetch` once and fans out the result.
+    pub(crate) async fn run_or_join_result<F, Fut>(
+        &self,
+        key: String,
+        fetch: F,
+        closed_err: impl FnOnce() -> E,
+    ) -> Result<T, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        let (tx, existing_rx) = {
+            let mut map = self.inflight.lock().await;
+            if let Some(tx) = map.get(&key) {
+                (None, Some(tx.subscribe()))
+            } else {
+                let (tx, _rx) = broadcast::channel(1);
+                map.insert(key.clone(), tx.clone());
+                (Some(tx), None)
+            }
+        };
+
+        if let Some(mut rx) = existing_rx {
+            return match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => Err(closed_err()),
+            };
+        }
+
+        let tx = tx.expect("leader branch always creates sender");
+        let _cleanup = CoalesceCleanup {
+            key: key.clone(),
+            inflight: Arc::clone(&self.inflight),
+        };
+
+        let result = fetch().await;
+        {
+            let mut map = self.inflight.lock().await;
+            map.remove(&key);
+        }
+        let _ = tx.send(result.clone());
+        result
+    }
+}
+
+impl InflightCoalescer<String, String> {
     /// Joins an already in-flight `GET` for `key`, or runs `fetch` once and fans out the body.
     pub(crate) async fn run_or_join<F, Fut>(
         &self,

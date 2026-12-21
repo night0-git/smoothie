@@ -1,5 +1,7 @@
 //! Client-to-daemon `Command` requests and structured `ResponseData` replies.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri};
@@ -23,6 +25,10 @@ pub enum Command {
     GetUserProfile {
         #[serde(default)]
         force_refresh: bool,
+    },
+    /// Resolves a cover art URL to a local cached file path under `smoothied`'s LRU art cache.
+    GetCoverArt {
+        url: String,
     },
     StartOAuthLogin {
         #[serde(default)]
@@ -256,6 +262,7 @@ impl Command {
                     CommandEgress::RouteDependent
                 }
             }
+            Self::GetCoverArt { .. } => CommandEgress::RouteDependent,
         }
     }
 }
@@ -268,6 +275,7 @@ pub enum ResponseData {
     Health(HealthTelemetry),
     PlaybackSettings(PlaybackSettings),
     UserProfile(Option<UserProfile>),
+    CoverArtPath { url: String, path: PathBuf },
     OAuthUrl { url: String },
     Devices(Vec<DeviceInfo>),
     SessionSnapshots(Vec<SessionSnapshotSummary>),

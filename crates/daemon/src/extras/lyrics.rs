@@ -6,6 +6,11 @@
 
 use std::path::PathBuf;
 
+use protocol::Command;
+
+use crate::extras::{ExtrasContext, ExtrasReply, ExtrasService};
+use crate::net::NetClient;
+
 /// Service placeholder for timed lyrics fetching and caching.
 #[derive(Debug)]
 pub struct LyricsService {
@@ -20,5 +25,17 @@ impl LyricsService {
             _cache_path: cache_path,
             _enabled: enabled,
         }
+    }
+}
+
+impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasService<N> for LyricsService {
+    fn try_dispatch(
+        &self,
+        _ctx: &ExtrasContext<N>,
+        cmd: Command,
+        _seq: u64,
+        reply: ExtrasReply,
+    ) -> Result<(), (Command, ExtrasReply)> {
+        Err((cmd, reply))
     }
 }

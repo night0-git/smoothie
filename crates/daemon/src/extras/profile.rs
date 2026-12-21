@@ -6,10 +6,10 @@
 
 use std::sync::{Arc, RwLock};
 
-use protocol::{IpcError, ResponseData, UserProfile};
+use protocol::{Command, IpcError, ResponseData, UserProfile};
 use tokio::sync::mpsc;
 
-use crate::extras::{ExtrasMsg, ExtrasReply};
+use crate::extras::{ExtrasContext, ExtrasMsg, ExtrasReply, ExtrasService};
 use crate::net::{NetClient, NetError, PriorityLane};
 
 /// Non-blocking Spotify account profile service owned by `ExtrasHub`.
@@ -105,6 +105,38 @@ impl ProfileService {
         {
             handle.abort();
         }
+    }
+}
+
+impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasService<N> for ProfileService {
+    fn try_dispatch(
+        &self,
+        ctx: &ExtrasContext<N>,
+        cmd: Command,
+        seq: u64,
+        reply: ExtrasReply,
+    ) -> Result<(), (Command, ExtrasReply)> {
+        match cmd {
+            Command::GetUserProfile { force_refresh } => {
+                self.dispatch_get(
+                    ctx.net.clone(),
+                    ctx.notify_tx.clone(),
+                    force_refresh,
+                    seq,
+                    reply,
+                );
+                Ok(())
+            }
+            other => Err((other, reply)),
+        }
+    }
+
+    fn on_authenticated(&self, ctx: &ExtrasContext<N>) {
+        self.spawn_background_refresh(ctx.net.clone(), ctx.notify_tx.clone());
+    }
+
+    fn shutdown(&self) {
+        ProfileService::shutdown(self);
     }
 }
 

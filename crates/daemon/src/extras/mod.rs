@@ -70,12 +70,35 @@ pub enum ExtrasMsg {
     UserProfileFetched(UserProfile),
 }
 
+/// Shared runtime handles passed to each `ExtrasService`.
+pub(crate) struct ExtrasContext<N> {
+    pub net: N,
+    pub notify_tx: mpsc::UnboundedSender<ExtrasMsg>,
+}
+
+/// Uniform dispatch and lifecycle contract implemented by every `daemon::extras` submodule.
+pub(crate) trait ExtrasService<N>: Send + Sync {
+    /// Attempts to claim and asynchronously execute `cmd` off the `DaemonCore` actor loop.
+    fn try_dispatch(
+        &self,
+        ctx: &ExtrasContext<N>,
+        cmd: Command,
+        seq: u64,
+        reply: ExtrasReply,
+    ) -> Result<(), (Command, ExtrasReply)>;
+
+    /// Hook invoked after Spotify OAuth authentication completes.
+    fn on_authenticated(&self, _ctx: &ExtrasContext<N>) {}
+
+    /// Hook invoked during daemon shutdown to cancel background work.
+    fn shutdown(&self) {}
+}
+
 /// Coordinator owning non-core extras services (`profile`, `catalog`, `history`, `browse`, `art`,
 /// `lyrics`).
 pub struct ExtrasHub<N> {
-    net: N,
+    ctx: ExtrasContext<N>,
     cfg: ExtrasConfig,
-    notify_tx: mpsc::UnboundedSender<ExtrasMsg>,
     profile: ProfileService,
     catalog: CatalogService,
     history: HistoryService,
@@ -98,9 +121,8 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
         );
         let lyrics = LyricsService::new(cfg.lyrics_cache_path.clone(), cfg.lyrics_enabled);
         Self {
-            net,
+            ctx: ExtrasContext { net, notify_tx },
             cfg,
-            notify_tx,
             profile,
             catalog,
             history,
@@ -125,10 +147,22 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
         self.profile.cached()
     }
 
+    fn services(&self) -> [&dyn ExtrasService<N>; 6] {
+        [
+            &self.profile,
+            &self.art,
+            &self.catalog,
+            &self.history,
+            &self.browse,
+            &self.lyrics,
+        ]
+    }
+
     /// Hook invoked after Spotify OAuth authentication succeeds (e.g. lazy `GET /me` refresh).
     pub fn on_authenticated(&self) {
-        self.profile
-            .spawn_background_refresh(self.net.clone(), self.notify_tx.clone());
+        for svc in self.services() {
+            svc.on_authenticated(&self.ctx);
+        }
     }
 
     /// Attempts to claim and execute an extras `Command` asynchronously off the `DaemonCore` loop.
@@ -137,35 +171,27 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
     /// when `cmd` belongs to the core daemon router.
     pub fn try_dispatch(
         &self,
-        cmd: Command,
+        mut cmd: Command,
         seq: u64,
-        reply: ExtrasReply,
+        mut reply: ExtrasReply,
     ) -> Result<(), (Command, ExtrasReply)> {
-        let _ = (
-            &self.catalog,
-            &self.history,
-            &self.browse,
-            &self.art,
-            &self.lyrics,
-        );
-        match cmd {
-            Command::GetUserProfile { force_refresh } => {
-                self.profile.dispatch_get(
-                    self.net.clone(),
-                    self.notify_tx.clone(),
-                    force_refresh,
-                    seq,
-                    reply,
-                );
-                Ok(())
+        for svc in self.services() {
+            match svc.try_dispatch(&self.ctx, cmd, seq, reply) {
+                Ok(()) => return Ok(()),
+                Err((unhandled_cmd, unhandled_reply)) => {
+                    cmd = unhandled_cmd;
+                    reply = unhandled_reply;
+                }
             }
-            other => Err((other, reply)),
         }
+        Err((cmd, reply))
     }
 
     /// Cancels any background extras work during daemon shutdown.
     pub fn shutdown(&mut self) {
-        self.profile.shutdown();
+        for svc in self.services() {
+            svc.shutdown();
+        }
     }
 }
 

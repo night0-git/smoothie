@@ -411,6 +411,7 @@ mod tests {
             Command::GetPlaybackSettings => "GetPlaybackSettings",
             Command::SetPlaybackSettings { .. } => "SetPlaybackSettings",
             Command::GetUserProfile { .. } => "GetUserProfile",
+            Command::GetCoverArt { .. } => "GetCoverArt",
             Command::StartOAuthLogin { .. } => "StartOAuthLogin",
             Command::ShutdownDaemon => "ShutdownDaemon",
             Command::PlayTracks { .. } => "PlayTracks",
@@ -486,6 +487,7 @@ mod tests {
             ResponseData::Health(_) => "Health",
             ResponseData::PlaybackSettings(_) => "PlaybackSettings",
             ResponseData::UserProfile(_) => "UserProfile",
+            ResponseData::CoverArtPath { .. } => "CoverArtPath",
             ResponseData::OAuthUrl { .. } => "OAuthUrl",
             ResponseData::Devices(_) => "Devices",
             ResponseData::SessionSnapshots(_) => "SessionSnapshots",
@@ -770,6 +772,9 @@ mod tests {
             Command::GetUserProfile {
                 force_refresh: true,
             },
+            Command::GetCoverArt {
+                url: "https://example.invalid/cover.jpg".to_owned(),
+            },
         ];
 
         let mut seen = std::collections::HashSet::new();
@@ -780,7 +785,7 @@ mod tests {
                 cmd,
             });
         }
-        assert_eq!(seen.len(), 51);
+        assert_eq!(seen.len(), 52);
     }
 
     #[test]
@@ -884,6 +889,10 @@ mod tests {
             }),
             ResponseData::PlaybackSettings(crate::PlaybackSettings::default()),
             ResponseData::UserProfile(snap.user_profile.clone()),
+            ResponseData::CoverArtPath {
+                url: "https://example.invalid/cover.jpg".to_owned(),
+                path: std::path::PathBuf::from("/var/cache/smoothie/art/abc.img"),
+            },
         ];
 
         let mut seen_resp = std::collections::HashSet::new();
@@ -895,7 +904,7 @@ mod tests {
                 result: Ok(data),
             });
         }
-        assert_eq!(seen_resp.len(), 16);
+        assert_eq!(seen_resp.len(), 17);
 
         let all_errors = vec![
             IpcError::ProtocolVersionMismatch {
