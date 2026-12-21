@@ -2,6 +2,7 @@
 //!
 //! Reference: <https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api>.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -33,6 +34,8 @@ pub const SOLOIST_EXPIRED_EXIT_CODE: i32 = 10;
 const LISTENING_LINE: &str = "websocket server listening on ";
 const REGISTERED_LINE: &str = "hm://connect-state/v1/cluster";
 const INVALID_API_KEY_MARKER: &str = "make sure the API key is valid";
+const RECENT_STDIO_LINES: usize = 8;
+const STDIO_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const FETCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -141,12 +144,16 @@ impl SoloistBackend {
             tasks: Mutex::new(Vec::new()),
         });
 
+        let recent_output: Arc<std::sync::Mutex<VecDeque<String>>> = Arc::new(
+            std::sync::Mutex::new(VecDeque::with_capacity(RECENT_STDIO_LINES)),
+        );
         let mut spawned_tasks = Vec::new();
         if let Some(out) = stdout {
             spawned_tasks.push(tokio::spawn(drain_stdio(
                 out,
                 Arc::clone(&rt),
                 Arc::clone(&listening),
+                Arc::clone(&recent_output),
             )));
         }
         if let Some(err) = stderr {
@@ -154,6 +161,7 @@ impl SoloistBackend {
                 err,
                 Arc::clone(&rt),
                 Arc::clone(&listening),
+                Arc::clone(&recent_output),
             )));
         }
 
@@ -170,8 +178,19 @@ impl SoloistBackend {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 for t in spawned_tasks {
-                    t.abort();
+                    let _ = tokio::time::timeout(STDIO_DRAIN_GRACE, t).await;
                 }
+                let detail = recent_output
+                    .lock()
+                    .ok()
+                    .map(|buf| buf.iter().cloned().collect::<Vec<_>>().join(" | "))
+                    .unwrap_or_default();
+                let err = match err {
+                    PlaybackError::ExitedEarly(status) if !detail.is_empty() => {
+                        PlaybackError::ExitedEarly(format!("{status}: {detail}"))
+                    }
+                    other => other,
+                };
                 return Err(err);
             }
         };
@@ -541,9 +560,19 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
     stream: R,
     rt: Arc<SoloistRuntime>,
     listening: Arc<Notify>,
+    recent_output: Arc<std::sync::Mutex<VecDeque<String>>>,
 ) {
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        let cleaned = strip_ansi(&line).trim().to_owned();
+        if !cleaned.is_empty()
+            && let Ok(mut buf) = recent_output.lock()
+        {
+            if buf.len() == RECENT_STDIO_LINES {
+                buf.pop_front();
+            }
+            buf.push_back(cleaned);
+        }
         if line.contains(LISTENING_LINE) {
             listening.notify_waiters();
         }
