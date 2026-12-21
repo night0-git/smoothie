@@ -777,6 +777,7 @@ mod tests {
                 is_local: true,
                 is_restricted: false,
                 volume_pct: Some(50),
+                supports_volume: Some(true),
             }]),
             ResponseData::SessionSnapshots(vec![crate::SessionSnapshotSummary {
                 id: crate::SnapshotId(1),

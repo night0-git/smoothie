@@ -60,10 +60,15 @@ pub struct ConnectOptions {
 
 impl ConnectOptions {
     /// Creates default connection options targeting `endpoint` for the named client.
-    pub fn new(endpoint: Endpoint, custom_endpoint: bool, client_name: impl Into<String>) -> Self {
+    pub fn new(
+        endpoint: Endpoint,
+        custom_endpoint: bool,
+        auto_spawn: bool,
+        client_name: impl Into<String>,
+    ) -> Self {
         Self {
             endpoint,
-            auto_spawn: true,
+            auto_spawn,
             daemon_bin: None,
             lockfile: default_lockfile(),
             connect_timeout: DEFAULT_SPAWN_TIMEOUT,
@@ -644,8 +649,7 @@ mod tests {
             .unwrap();
         });
 
-        let mut opts = ConnectOptions::new(endpoint, true, "test-client");
-        opts.auto_spawn = false;
+        let opts = ConnectOptions::new(endpoint, true, false, "test-client");
         let mut client = DaemonClient::connect_or_spawn(&opts).await.unwrap();
         assert_eq!(client.daemon_pid(), 4242);
         assert_eq!(client.welcome_seq(), 5);
@@ -789,8 +793,7 @@ mod tests {
             .unwrap();
         });
 
-        let mut opts = ConnectOptions::new(endpoint, true, "split-client");
-        opts.auto_spawn = false;
+        let opts = ConnectOptions::new(endpoint, true, false, "split-client");
         let (handle, mut events) = DaemonClient::connect_or_spawn(&opts).await.unwrap().split();
         assert_eq!(handle.daemon_pid(), 9001);
         assert_eq!(handle.welcome_seq(), 2);
@@ -824,8 +827,7 @@ mod tests {
         let lockfile = dir.join("spawn.lock");
 
         // 1. Missing binary returns SpawnFailed immediately.
-        let mut opts = ConnectOptions::new(endpoint.clone(), true, "spawn-fail-client");
-        opts.auto_spawn = true;
+        let mut opts = ConnectOptions::new(endpoint.clone(), true, true, "spawn-fail-client");
         opts.lockfile = lockfile.clone();
         opts.daemon_bin = Some(dir.join("does-not-exist-smoothied"));
         opts.connect_timeout = Duration::from_secs(5);
@@ -939,8 +941,7 @@ mod tests {
             }
         });
 
-        let mut opts = ConnectOptions::new(endpoint, true, "racing-client");
-        opts.auto_spawn = true;
+        let mut opts = ConnectOptions::new(endpoint, true, true, "racing-client");
         opts.lockfile = lockfile;
         opts.daemon_bin = Some(dir.join("must-not-be-spawned"));
 

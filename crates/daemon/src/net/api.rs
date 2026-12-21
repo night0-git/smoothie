@@ -372,6 +372,7 @@ pub(crate) fn parse_device_value(val: &Value) -> Option<DeviceInfo> {
             .get("volume_percent")
             .and_then(Value::as_u64)
             .map(|v| v.min(100) as u8),
+        supports_volume: obj.get("supports_volume").and_then(Value::as_bool),
     })
 }
 

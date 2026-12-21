@@ -178,6 +178,8 @@ pub struct DeviceInfo {
     pub is_restricted: bool,
     #[serde(default)]
     pub volume_pct: Option<u8>,
+    #[serde(default)]
+    pub supports_volume: Option<bool>,
 }
 
 /// Layer origin of an upcoming track in the local queue.

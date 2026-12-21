@@ -1548,6 +1548,7 @@ mod tests {
                             is_local: true,
                             is_restricted: false,
                             volume_pct: Some(50),
+                            supports_volume: Some(true),
                         }])),
                         false,
                     ),
@@ -1613,8 +1614,7 @@ mod tests {
         // 1. Healthy daemon passes default safe stages (`health,sync`).
         let ok_ep = Endpoint::UnixSocket(dir.join("ok.sock"));
         let srv_ok = spawn_mock_doctor_server(&ok_ep, true, 0).await;
-        let mut opts = ConnectOptions::new(ok_ep, true, "doctor-test");
-        opts.auto_spawn = false;
+        let opts = ConnectOptions::new(ok_ep, true, false, "doctor-test");
         let client = DaemonClient::connect_or_spawn(&opts).await.unwrap();
         let res = run_doctor(
             client,
@@ -1632,8 +1632,7 @@ mod tests {
         // 2. Unauthenticated daemon with 429s returns Err unless no_fail_exit is set.
         let bad_ep = Endpoint::UnixSocket(dir.join("bad.sock"));
         let srv_bad = spawn_mock_doctor_server(&bad_ep, false, 2).await;
-        let mut bad_opts = ConnectOptions::new(bad_ep, true, "doctor-test-bad");
-        bad_opts.auto_spawn = false;
+        let bad_opts = ConnectOptions::new(bad_ep, true, false, "doctor-test-bad");
         let bad_client = DaemonClient::connect_or_spawn(&bad_opts).await.unwrap();
         let bad_res = run_doctor(
             bad_client,

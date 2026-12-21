@@ -108,9 +108,9 @@ fn unquote_env_value(s: &str) -> &str {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let (endpoint, custom_endpoint) = cli.resolve_endpoint();
-    let mut opts = ConnectOptions::new(endpoint, custom_endpoint, "smoothie-ctl");
     // Never auto-spawn a brand-new daemon just to shut it down immediately.
-    opts.auto_spawn = !cli.no_spawn && !matches!(cli.command, CliCommand::Shutdown);
+    let auto_spawn = !cli.no_spawn && !matches!(cli.command, CliCommand::Shutdown);
+    let mut opts = ConnectOptions::new(endpoint, custom_endpoint, auto_spawn, "smoothie-ctl");
     opts.daemon_bin = cli.daemon_bin.clone();
 
     let mut client = DaemonClient::connect_or_spawn(&opts)

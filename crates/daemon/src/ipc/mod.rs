@@ -324,6 +324,7 @@ mod tests {
                     is_local: false,
                     is_restricted: false,
                     volume_pct: Some(50),
+                    supports_volume: Some(true),
                 },
                 DeviceInfo {
                     id: DeviceId::from("phone-dev"),
@@ -333,6 +334,7 @@ mod tests {
                     is_local: false,
                     is_restricted: false,
                     volume_pct: Some(70),
+                    supports_volume: Some(false),
                 },
             ])
         }
@@ -1206,6 +1208,7 @@ mod tests {
                     is_local: false,
                     is_restricted: false,
                     volume_pct: Some(65),
+                    supports_volume: Some(false),
                 }),
                 is_playing: true,
                 progress_ms: 12_000,
@@ -1647,15 +1650,13 @@ mod tests {
             shutdown_tx,
         ));
 
-        let mut opts = protocol::ConnectOptions::new(endpoint.clone(), true, "split-a");
-        opts.auto_spawn = false;
+        let opts = protocol::ConnectOptions::new(endpoint.clone(), true, false, "split-a");
         let (handle_a, mut events_a) = protocol::DaemonClient::connect_or_spawn(&opts)
             .await
             .unwrap()
             .split();
 
-        let mut opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, "split-b");
-        opts_b.auto_spawn = false;
+        let opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, false, "split-b");
         let (handle_b, mut events_b) = protocol::DaemonClient::connect_or_spawn(&opts_b)
             .await
             .unwrap()
@@ -1748,8 +1749,7 @@ mod tests {
         ));
 
         // Healthy sibling client stays attached throughout all misuse cases.
-        let mut opts = protocol::ConnectOptions::new(endpoint.clone(), true, "healthy-sibling");
-        opts.auto_spawn = false;
+        let opts = protocol::ConnectOptions::new(endpoint.clone(), true, false, "healthy-sibling");
         let (healthy, mut healthy_events) = protocol::DaemonClient::connect_or_spawn(&opts)
             .await
             .unwrap()
@@ -1865,15 +1865,13 @@ mod tests {
             shutdown_tx,
         ));
 
-        let mut opts_a = protocol::ConnectOptions::new(endpoint.clone(), true, "conv-a");
-        opts_a.auto_spawn = false;
+        let opts_a = protocol::ConnectOptions::new(endpoint.clone(), true, false, "conv-a");
         let (client_a, mut events_a) = protocol::DaemonClient::connect_or_spawn(&opts_a)
             .await
             .unwrap()
             .split();
 
-        let mut opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, "conv-b");
-        opts_b.auto_spawn = false;
+        let opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, false, "conv-b");
         let (client_b, mut events_b) = protocol::DaemonClient::connect_or_spawn(&opts_b)
             .await
             .unwrap()
