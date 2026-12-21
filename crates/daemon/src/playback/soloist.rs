@@ -554,7 +554,7 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
             rt.registered.store(false, Ordering::Release);
             let _ = rt.event_tx.send(BackendEvent::CommandFailed {
                 command: "auth".to_owned(),
-                message: "Soloist API key was rejected by Spotify; re-run `smoothie-ctl pair-soloist` with a valid key".to_owned(),
+                message: "Soloist API key was rejected by Spotify; re-run `smoothied --pair-soloist` with a valid key".to_owned(),
             });
         }
         let mut ready_updated = false;

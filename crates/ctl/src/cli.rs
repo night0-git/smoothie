@@ -82,11 +82,8 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
-    /// Show the current daemon playback, sync, queue, and library snapshot.
+    /// Show the current daemon playback, sync, queue, library, and health snapshot.
     Status,
-
-    /// Show backend connectivity and HTTP egress telemetry counters.
-    Health,
 
     /// Run live diagnostic and end-to-end verification checks against `smoothied`.
     Doctor {
@@ -128,25 +125,6 @@ pub enum CliCommand {
         /// Start a fresh OAuth flow even if the daemon is already authenticated.
         #[arg(long)]
         force: bool,
-    },
-
-    /// Run one-time Soloist API key setup and ZeroConf Connect pairing via `smoothied --pair-soloist`.
-    PairSoloist {
-        /// Override daemon state directory (stores credentials under `<data-dir>/soloist-data`).
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-
-        /// Spotify Connect device name advertised during pairing (default: Smoothie).
-        #[arg(long)]
-        device_name: Option<String>,
-
-        /// Explicit path to the Soloist executable (fallback: `SOLOIST_BIN`).
-        #[arg(long, env = "SOLOIST_BIN")]
-        soloist_bin: Option<PathBuf>,
-
-        /// Soloist API key (fallback: `SPOTIFY_SOLOIST_KEY`).
-        #[arg(long, env = "SPOTIFY_SOLOIST_KEY")]
-        api_key: Option<String>,
     },
 
     /// Gracefully shut down the running `smoothied` daemon.
