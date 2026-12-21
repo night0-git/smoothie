@@ -115,7 +115,7 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasService<N> for ProfileS
         cmd: Command,
         seq: u64,
         reply: ExtrasReply,
-    ) -> Result<(), (Command, ExtrasReply)> {
+    ) -> Option<(Command, ExtrasReply)> {
         match cmd {
             Command::GetUserProfile { force_refresh } => {
                 self.dispatch_get(
@@ -125,9 +125,9 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasService<N> for ProfileS
                     seq,
                     reply,
                 );
-                Ok(())
+                None
             }
-            other => Err((other, reply)),
+            other => Some((other, reply)),
         }
     }
 

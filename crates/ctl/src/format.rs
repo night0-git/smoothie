@@ -45,6 +45,28 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
         ResponseData::CoverArtPath { url, path } => {
             println!("cover_art: {} -> {}", url, path.display());
         }
+        ResponseData::Lyrics(Some(l)) => {
+            if l.instrumental {
+                println!("lyrics ({}): [instrumental] ({})", l.track_uri, l.source);
+            } else if !l.synced.is_empty() {
+                println!(
+                    "lyrics ({}): {} synced lines ({})",
+                    l.track_uri,
+                    l.synced.len(),
+                    l.source
+                );
+            } else if let Some(plain) = &l.plain {
+                println!(
+                    "lyrics ({}): {} plain lines ({})",
+                    l.track_uri,
+                    plain.lines().count(),
+                    l.source
+                );
+            } else {
+                println!("lyrics ({}): (empty) ({})", l.track_uri, l.source);
+            }
+        }
+        ResponseData::Lyrics(None) => println!("lyrics: (not found)"),
         ResponseData::OAuthUrl { url } => {
             println!("Open this URL to authorize Smoothie:\n{url}");
         }

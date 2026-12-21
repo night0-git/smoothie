@@ -513,6 +513,26 @@ pub struct UserProfile {
     pub country: Option<String>,
 }
 
+/// A single timestamped lyric line parsed from LRC format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedLyricLine {
+    pub start_ms: u64,
+    pub text: String,
+}
+
+/// Cached or fetched timed and plain lyrics for a track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricsResult {
+    pub track_uri: TrackUri,
+    #[serde(default)]
+    pub instrumental: bool,
+    #[serde(default)]
+    pub synced: Vec<SyncedLyricLine>,
+    #[serde(default)]
+    pub plain: Option<String>,
+    pub source: String,
+}
+
 /// Complete state snapshot sent in `ServerFrame::Welcome` and `Command::GetSnapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {

@@ -412,6 +412,7 @@ mod tests {
             Command::SetPlaybackSettings { .. } => "SetPlaybackSettings",
             Command::GetUserProfile { .. } => "GetUserProfile",
             Command::GetCoverArt { .. } => "GetCoverArt",
+            Command::GetLyrics { .. } => "GetLyrics",
             Command::StartOAuthLogin { .. } => "StartOAuthLogin",
             Command::ShutdownDaemon => "ShutdownDaemon",
             Command::PlayTracks { .. } => "PlayTracks",
@@ -488,6 +489,7 @@ mod tests {
             ResponseData::PlaybackSettings(_) => "PlaybackSettings",
             ResponseData::UserProfile(_) => "UserProfile",
             ResponseData::CoverArtPath { .. } => "CoverArtPath",
+            ResponseData::Lyrics(_) => "Lyrics",
             ResponseData::OAuthUrl { .. } => "OAuthUrl",
             ResponseData::Devices(_) => "Devices",
             ResponseData::SessionSnapshots(_) => "SessionSnapshots",
@@ -775,6 +777,14 @@ mod tests {
             Command::GetCoverArt {
                 url: "https://example.invalid/cover.jpg".to_owned(),
             },
+            Command::GetLyrics {
+                track_uri: TrackUri::from("spotify:track:synthetic_1"),
+                title: "Synthetic Track".to_owned(),
+                artist: "Artist One".to_owned(),
+                album: Some("Album One".to_owned()),
+                duration_ms: Some(180_000),
+                force_refresh: false,
+            },
         ];
 
         let mut seen = std::collections::HashSet::new();
@@ -785,7 +795,7 @@ mod tests {
                 cmd,
             });
         }
-        assert_eq!(seen.len(), 52);
+        assert_eq!(seen.len(), 53);
     }
 
     #[test]
@@ -893,6 +903,16 @@ mod tests {
                 url: "https://example.invalid/cover.jpg".to_owned(),
                 path: std::path::PathBuf::from("/var/cache/smoothie/art/abc.img"),
             },
+            ResponseData::Lyrics(Some(crate::LyricsResult {
+                track_uri: TrackUri::from("spotify:track:synthetic_1"),
+                instrumental: false,
+                synced: vec![crate::SyncedLyricLine {
+                    start_ms: 12_340,
+                    text: "Synthetic line one".to_owned(),
+                }],
+                plain: Some("Synthetic line one".to_owned()),
+                source: "lrclib".to_owned(),
+            })),
         ];
 
         let mut seen_resp = std::collections::HashSet::new();
@@ -904,7 +924,7 @@ mod tests {
                 result: Ok(data),
             });
         }
-        assert_eq!(seen_resp.len(), 17);
+        assert_eq!(seen_resp.len(), 18);
 
         let all_errors = vec![
             IpcError::ProtocolVersionMismatch {

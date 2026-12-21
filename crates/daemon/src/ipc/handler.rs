@@ -244,8 +244,8 @@ where
     ) -> bool {
         #[cfg(feature = "extras")]
         let (cmd, reply) = match self.extras.try_dispatch(cmd, self.current_seq(), reply) {
-            Ok(()) => return false,
-            Err(unhandled) => unhandled,
+            None => return false,
+            Some(unhandled) => unhandled,
         };
 
         let cmd_label = if crate::log::is_verbose() {
@@ -290,11 +290,11 @@ where
                 .map_err(map_store_err),
             // Only reached when compiled without the `extras` feature; `ExtrasHub::try_dispatch`
             // handles these commands before `handle_command` otherwise.
-            Command::GetUserProfile { .. } | Command::GetCoverArt { .. } => {
-                Err(IpcError::BackendUnavailable {
-                    detail: "extras feature is disabled in this smoothied build".to_owned(),
-                })
-            }
+            Command::GetUserProfile { .. }
+            | Command::GetCoverArt { .. }
+            | Command::GetLyrics { .. } => Err(IpcError::BackendUnavailable {
+                detail: "extras feature is disabled in this smoothied build".to_owned(),
+            }),
             Command::SetPlaybackSettings { mut settings } => {
                 settings.initial_volume = settings.initial_volume.min(100);
                 settings.audio_device = settings

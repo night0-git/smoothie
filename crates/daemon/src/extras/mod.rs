@@ -79,13 +79,15 @@ pub(crate) struct ExtrasContext<N> {
 /// Uniform dispatch and lifecycle contract implemented by every `daemon::extras` submodule.
 pub(crate) trait ExtrasService<N>: Send + Sync {
     /// Attempts to claim and asynchronously execute `cmd` off the `DaemonCore` actor loop.
+    ///
+    /// Returns `None` when claimed, or `Some((cmd, reply))` to pass to the next service.
     fn try_dispatch(
         &self,
         ctx: &ExtrasContext<N>,
         cmd: Command,
         seq: u64,
         reply: ExtrasReply,
-    ) -> Result<(), (Command, ExtrasReply)>;
+    ) -> Option<(Command, ExtrasReply)>;
 
     /// Hook invoked after Spotify OAuth authentication completes.
     fn on_authenticated(&self, _ctx: &ExtrasContext<N>) {}
@@ -167,24 +169,24 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
 
     /// Attempts to claim and execute an extras `Command` asynchronously off the `DaemonCore` loop.
     ///
-    /// Returns `Ok(())` when an extras service took ownership of `reply`, or `Err((cmd, reply))`
+    /// Returns `None` when an extras service took ownership of `reply`, or `Some((cmd, reply))`
     /// when `cmd` belongs to the core daemon router.
     pub fn try_dispatch(
         &self,
         mut cmd: Command,
         seq: u64,
         mut reply: ExtrasReply,
-    ) -> Result<(), (Command, ExtrasReply)> {
+    ) -> Option<(Command, ExtrasReply)> {
         for svc in self.services() {
             match svc.try_dispatch(&self.ctx, cmd, seq, reply) {
-                Ok(()) => return Ok(()),
-                Err((unhandled_cmd, unhandled_reply)) => {
+                None => return None,
+                Some((unhandled_cmd, unhandled_reply)) => {
                     cmd = unhandled_cmd;
                     reply = unhandled_reply;
                 }
             }
         }
-        Err((cmd, reply))
+        Some((cmd, reply))
     }
 
     /// Cancels any background extras work during daemon shutdown.

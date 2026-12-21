@@ -27,7 +27,7 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasService<N> for BrowseSe
         cmd: Command,
         _seq: u64,
         reply: ExtrasReply,
-    ) -> Result<(), (Command, ExtrasReply)> {
-        Err((cmd, reply))
+    ) -> Option<(Command, ExtrasReply)> {
+        Some((cmd, reply))
     }
 }

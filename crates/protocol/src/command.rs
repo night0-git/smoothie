@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri};
 use crate::types::{
-    BuilderOp, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, HealthTelemetry, Offset,
-    PlaybackSettings, PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice,
+    BuilderOp, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, HealthTelemetry, LyricsResult,
+    Offset, PlaybackSettings, PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice,
     QueueSummary, RepeatMode, SessionSnapshotSummary, StageSummary, TrackSummary, UserProfile,
 };
 
@@ -29,6 +29,19 @@ pub enum Command {
     /// Resolves a cover art URL to a local cached file path under `smoothied`'s LRU art cache.
     GetCoverArt {
         url: String,
+    },
+    /// Resolves synced or plain lyrics for a track from `smoothied`'s local cache or external
+    /// lyrics provider.
+    GetLyrics {
+        track_uri: TrackUri,
+        title: String,
+        artist: String,
+        #[serde(default)]
+        album: Option<String>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        force_refresh: bool,
     },
     StartOAuthLogin {
         #[serde(default)]
@@ -263,6 +276,13 @@ impl Command {
                 }
             }
             Self::GetCoverArt { .. } => CommandEgress::RouteDependent,
+            Self::GetLyrics { force_refresh, .. } => {
+                if *force_refresh {
+                    CommandEgress::Network
+                } else {
+                    CommandEgress::RouteDependent
+                }
+            }
         }
     }
 }
@@ -276,6 +296,7 @@ pub enum ResponseData {
     PlaybackSettings(PlaybackSettings),
     UserProfile(Option<UserProfile>),
     CoverArtPath { url: String, path: PathBuf },
+    Lyrics(Option<LyricsResult>),
     OAuthUrl { url: String },
     Devices(Vec<DeviceInfo>),
     SessionSnapshots(Vec<SessionSnapshotSummary>),

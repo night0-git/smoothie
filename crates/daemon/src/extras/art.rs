@@ -176,13 +176,13 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasService<N> for ArtCache
         cmd: Command,
         seq: u64,
         reply: ExtrasReply,
-    ) -> Result<(), (Command, ExtrasReply)> {
+    ) -> Option<(Command, ExtrasReply)> {
         match cmd {
             Command::GetCoverArt { url } => {
                 self.dispatch_get(url, seq, reply);
-                Ok(())
+                None
             }
-            other => Err((other, reply)),
+            other => Some((other, reply)),
         }
     }
 }
