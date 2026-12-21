@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use protocol::{
-    ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, NoticeCode, NoticeLevel,
+    ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, NoticeCode, NoticeLevel, Offset,
     PlaybackState, PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer, RepeatMode, SyncState,
     TrackSummary, TrackUri,
 };
@@ -486,11 +486,12 @@ where
                     })
                     .unwrap_or(0);
                 let ctx_uri = ContextUri::from(format!("spotify:playlist:{}", scratch_id.as_str()));
+                let anchor_off = Offset::Position(anchor_offset);
                 self.net
                     .play_context(
                         Some(target_device_id),
                         &ctx_uri,
-                        Some(anchor_offset),
+                        Some(&anchor_off),
                         position_ms,
                     )
                     .await?;
@@ -651,14 +652,19 @@ where
     pub async fn play_context(
         &mut self,
         context_uri: ContextUri,
-        offset: Option<usize>,
+        offset: Option<Offset>,
         position_ms: u64,
         saved_prefs: Option<ContextPlaybackPrefs>,
         context_tracks: Option<Vec<TrackSummary>>,
     ) -> Result<(), SyncError> {
         let target_dev = self.preferred_playback_device_id();
         self.net
-            .play_context(target_dev.as_ref(), &context_uri, offset, position_ms)
+            .play_context(
+                target_dev.as_ref(),
+                &context_uri,
+                offset.as_ref(),
+                position_ms,
+            )
             .await?;
 
         if let Some(prefs) = saved_prefs {
@@ -669,7 +675,15 @@ where
         if let Some(tracks) = context_tracks
             && !tracks.is_empty()
         {
-            let idx = offset.unwrap_or(0).min(tracks.len() - 1);
+            let idx = match &offset {
+                Some(Offset::Uri(uri)) => tracks
+                    .iter()
+                    .position(|t| track_matches_uri_or_relink(t, uri))
+                    .unwrap_or(0),
+                Some(Offset::Position(pos)) => *pos,
+                None => 0,
+            }
+            .min(tracks.len() - 1);
             let current = tracks[idx].clone();
             let upcoming = tracks[idx + 1..].to_vec();
             self.queue

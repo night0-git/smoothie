@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri};
 use crate::types::{
-    BuilderOp, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, HealthTelemetry,
+    BuilderOp, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, HealthTelemetry, Offset,
     PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice, QueueSummary, RepeatMode,
     SessionSnapshotSummary, StageSummary, TrackSummary,
 };
@@ -34,7 +34,7 @@ pub enum Command {
     PlayContext {
         context_uri: ContextUri,
         #[serde(default)]
-        offset: Option<usize>,
+        offset: Option<Offset>,
         #[serde(default)]
         position_ms: u64,
         /// When true, restore the last saved track and position for this context if available.

@@ -182,7 +182,7 @@ mod tests {
     struct MockNetState {
         transfers: Vec<(DeviceId, bool)>,
         play_uris_calls: Vec<(Option<DeviceId>, Vec<TrackUri>, usize, u64)>,
-        play_context_calls: Vec<(Option<DeviceId>, ContextUri, Option<usize>, u64)>,
+        play_context_calls: Vec<(Option<DeviceId>, ContextUri, Option<protocol::Offset>, u64)>,
         pauses: Vec<Option<DeviceId>>,
         created_playlists: usize,
         write_plans: usize,
@@ -269,13 +269,13 @@ mod tests {
             &self,
             device_id: Option<&DeviceId>,
             context_uri: &ContextUri,
-            offset: Option<usize>,
+            offset: Option<&protocol::Offset>,
             position_ms: u64,
         ) -> Result<(), NetError> {
             self.state.lock().unwrap().play_context_calls.push((
                 device_id.cloned(),
                 context_uri.clone(),
-                offset,
+                offset.cloned(),
                 position_ms,
             ));
             Ok(())

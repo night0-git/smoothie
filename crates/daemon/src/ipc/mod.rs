@@ -300,7 +300,7 @@ mod tests {
         liked: Vec<StoredPlaylistTrack>,
         fetch_items_calls: usize,
         write_plan_calls: usize,
-        play_context_calls: Vec<(ContextUri, Option<usize>, u64)>,
+        play_context_calls: Vec<(ContextUri, Option<protocol::Offset>, u64)>,
         remote_playback: Option<RemotePlayback>,
         volume_disallowed: bool,
     }
@@ -375,12 +375,12 @@ mod tests {
             &self,
             _device_id: Option<&DeviceId>,
             context_uri: &ContextUri,
-            offset: Option<usize>,
+            offset: Option<&protocol::Offset>,
             position_ms: u64,
         ) -> Result<(), NetError> {
             self.state.lock().unwrap().play_context_calls.push((
                 context_uri.clone(),
-                offset,
+                offset.cloned(),
                 position_ms,
             ));
             Ok(())
@@ -1006,7 +1006,10 @@ mod tests {
 
         let calls = net.state.lock().unwrap().play_context_calls.clone();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], (ctx_uri, Some(0), 34_000));
+        assert_eq!(
+            calls[0],
+            (ctx_uri, Some(protocol::Offset::Position(0)), 34_000)
+        );
 
         let _ = shutdown_tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), server)
@@ -1528,7 +1531,7 @@ mod tests {
         assert_eq!(
             call_ok!(Command::PlayContext {
                 context_uri: ctx_uri,
-                offset: Some(0),
+                offset: Some(protocol::Offset::Position(0)),
                 position_ms: 0,
                 resume_saved: false,
                 apply_saved_prefs: true,

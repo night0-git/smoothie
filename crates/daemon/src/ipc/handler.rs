@@ -768,7 +768,7 @@ where
     async fn handle_play_context(
         &mut self,
         context_uri: ContextUri,
-        offset: Option<usize>,
+        offset: Option<protocol::Offset>,
         position_ms: u64,
         resume_saved: bool,
         apply_saved_prefs: bool,
@@ -794,7 +794,7 @@ where
                 .iter()
                 .position(|t| track_matches_uri_or_relink(t, last_uri))
         {
-            eff_offset = Some(idx);
+            eff_offset = Some(protocol::Offset::Position(idx));
             eff_pos = resume.prefs.last_position_ms;
         }
 

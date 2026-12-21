@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use protocol::{
-    AlbumId, AlbumRef, ContextUri, DeviceId, DeviceInfo, PlaylistId, RepeatMode, TrackSummary,
-    TrackUri,
+    AlbumId, AlbumRef, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistId, RepeatMode,
+    TrackSummary, TrackUri,
 };
 use reqwest::{Client, Method, header};
 use serde_json::{Value, json};
@@ -303,7 +303,7 @@ impl NetClient for SpotifyNetClient {
         &self,
         device_id: Option<&DeviceId>,
         context_uri: &ContextUri,
-        offset: Option<usize>,
+        offset: Option<&Offset>,
         position_ms: u64,
     ) -> Result<(), NetError> {
         let url = match device_id {
@@ -316,8 +316,10 @@ impl NetClient for SpotifyNetClient {
             "context_uri": context_uri.as_str(),
             "position_ms": position_ms,
         });
-        if let Some(off) = offset {
-            body["offset"] = json!({ "position": off });
+        match offset {
+            Some(Offset::Uri(uri)) => body["offset"] = json!({ "uri": uri.as_str() }),
+            Some(Offset::Position(pos)) => body["offset"] = json!({ "position": pos }),
+            None => {}
         }
         self.send_with_policy(PriorityLane::Interactive, Method::PUT, &url, Some(&body))
             .await?;

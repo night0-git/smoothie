@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use protocol::{
-    AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, DeviceInfo, PlaylistId,
+    AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistId,
     RepeatMode, TrackSummary, TrackUri,
 };
 use serde_json::Value;
@@ -83,7 +83,7 @@ pub trait NetClient: Send + Sync {
         &self,
         device_id: Option<&DeviceId>,
         context_uri: &ContextUri,
-        offset: Option<usize>,
+        offset: Option<&Offset>,
         position_ms: u64,
     ) -> impl Future<Output = Result<(), NetError>> + Send;
 

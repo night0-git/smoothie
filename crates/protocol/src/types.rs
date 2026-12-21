@@ -104,6 +104,15 @@ pub enum RepeatMode {
     Track,
 }
 
+/// Starting offset within a playback context (`PUT /me/player/play` `offset` object).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Offset {
+    /// Zero-based track index inside the context.
+    Position(usize),
+    /// Explicit track URI inside the context.
+    Uri(TrackUri),
+}
+
 impl RepeatMode {
     /// Returns the canonical lowercase string form used by Spotify APIs and local storage.
     pub const fn as_str(self) -> &'static str {

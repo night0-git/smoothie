@@ -337,7 +337,7 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
             if let Some(ctx) = context {
                 Ok(Command::PlayContext {
                     context_uri: ContextUri::from(ctx),
-                    offset,
+                    offset: offset.map(protocol::Offset::Position),
                     position_ms,
                     resume_saved,
                     apply_saved_prefs: !no_saved_prefs,

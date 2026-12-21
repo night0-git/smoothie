@@ -226,7 +226,7 @@ mod tests {
                 id: 1,
                 cmd: Command::PlayContext {
                     context_uri: ContextUri::from("spotify:playlist:xyz"),
-                    offset: Some(3),
+                    offset: Some(crate::Offset::Position(3)),
                     position_ms: 45_000,
                     resume_saved: true,
                     apply_saved_prefs: true,
@@ -650,7 +650,9 @@ mod tests {
             },
             Command::PlayContext {
                 context_uri: ctx.clone(),
-                offset: Some(2),
+                offset: Some(crate::Offset::Uri(TrackUri::from(
+                    "spotify:track:synthetic_1",
+                ))),
                 position_ms: 3_000,
                 resume_saved: true,
                 apply_saved_prefs: false,
