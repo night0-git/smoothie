@@ -875,7 +875,8 @@ pub(crate) fn parse_ws_event(payload: &Value) -> Option<BackendEvent> {
             Some(BackendEvent::ContextChanged(uri))
         }
         "position_sync" => {
-            let anchor = parse_position_anchor(payload.get("position")?)?;
+            let pos_val = payload.get("position").unwrap_or(payload);
+            let anchor = parse_position_anchor(pos_val)?;
             Some(BackendEvent::PositionSync(anchor))
         }
         "options_changed" => {
@@ -965,13 +966,29 @@ fn parse_status(raw: Option<&str>) -> PlaybackStatus {
 }
 
 fn parse_position_anchor(pos: &Value) -> Option<PositionAnchor> {
-    let position_ms = pos.get("position_ms")?.as_u64()?;
-    let timestamp_ms = pos.get("timestamp_ms").and_then(Value::as_i64).unwrap_or(0);
+    let position_ms = pos
+        .get("position_ms")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))?;
     let speed = pos
         .get("speed")
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .clamp(0.0, 4.0) as f32;
+    let raw_ts = pos
+        .get("timestamp_ms")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        .unwrap_or(0);
+    let timestamp_ms = if raw_ts > 0 {
+        raw_ts
+    } else if speed > 0.0 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64
+    } else {
+        0
+    };
     Some(PositionAnchor {
         position_ms,
         timestamp_ms,

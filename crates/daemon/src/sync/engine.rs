@@ -300,11 +300,17 @@ where
             }
             BackendEvent::PlaybackStatusChanged(status) => {
                 // Never promote ClaimingLocal -> LocalActive on status alone; wait for is_active.
+                let projected = self.projected_position_ms();
                 self.playback.status = status;
+                if self.playback.position.is_some() || status == PlaybackStatus::Playing {
+                    self.playback.position = Some(self.anchor_now(projected));
+                }
                 self.emit_playback_changed();
             }
             BackendEvent::TrackChanged(item) => {
                 let item = self.preserve_track_metadata(item);
+                let uri_changed =
+                    self.playback.item.as_ref().map(|t| &t.uri) != item.as_ref().map(|t| &t.uri);
                 crate::log::debug(
                     "sync",
                     format!(
@@ -315,6 +321,9 @@ where
                     ),
                 );
                 self.playback.item = item.clone();
+                if uri_changed {
+                    self.playback.position = item.as_ref().map(|_| self.anchor_now(0));
+                }
                 self.emit_playback_changed();
 
                 if self.sync_state == SyncState::LocalActive
@@ -660,6 +669,7 @@ where
         self.playback.item = Some(current);
         self.playback.context_uri = None;
         self.playback.status = PlaybackStatus::Playing;
+        self.playback.position = Some(self.anchor_now(position_ms));
         self.emit_playback_changed();
         self.emit_queue_changed();
         Ok(())
@@ -711,6 +721,7 @@ where
         }
         self.playback.context_uri = Some(context_uri);
         self.playback.status = PlaybackStatus::Playing;
+        self.playback.position = Some(self.anchor_now(position_ms));
         self.emit_playback_changed();
         Ok(())
     }
@@ -786,6 +797,11 @@ where
             self.net
                 .seek(self.playback.active_device_id(), position_ms)
                 .await?;
+        }
+        let anchor = self.anchor_now(position_ms);
+        self.playback.position = Some(anchor);
+        if !self.suppressing_broadcasts {
+            self.emit_always(Event::PositionCorrected(anchor));
         }
         Ok(())
     }
@@ -1261,6 +1277,18 @@ where
             }
         }
         Some(next)
+    }
+
+    fn anchor_now(&self, position_ms: u64) -> PositionAnchor {
+        PositionAnchor {
+            position_ms,
+            timestamp_ms: now_epoch_ms(),
+            speed: if self.playback.status == PlaybackStatus::Playing {
+                1.0
+            } else {
+                0.0
+            },
+        }
     }
 
     fn emit_playback_changed(&self) {

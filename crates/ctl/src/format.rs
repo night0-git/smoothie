@@ -293,9 +293,11 @@ fn print_snapshot(_seq: u64, snap: &DaemonSnapshot) {
         println!("track:    (none)");
     }
     if let Some(pos) = pb.position {
+        let projected =
+            project_position_ms(pos, pb.item.as_ref().map(|t| t.duration_ms).unwrap_or(0));
         println!(
             "position: {} / {}",
-            format_duration(pos.position_ms),
+            format_duration(projected),
             pb.item
                 .as_ref()
                 .map(|t| format_duration(t.duration_ms))
@@ -503,6 +505,26 @@ fn format_track_inline(track: &TrackSummary) -> String {
         track.name,
         format_duration(track.duration_ms)
     )
+}
+
+fn project_position_ms(anchor: protocol::PositionAnchor, duration_ms: u64) -> u64 {
+    let raw = if anchor.timestamp_ms > 0 && anchor.speed > 0.0 {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let elapsed_ms = now_ms.saturating_sub(anchor.timestamp_ms).max(0) as u64;
+        let delta = (elapsed_ms as f64 * f64::from(anchor.speed)) as u64;
+        anchor.position_ms.saturating_add(delta)
+    } else {
+        anchor.position_ms
+    };
+    if duration_ms > 0 {
+        raw.min(duration_ms)
+    } else {
+        raw
+    }
 }
 
 fn format_duration(ms: u64) -> String {
