@@ -847,4 +847,53 @@ mod tests {
             Some("local-dev")
         );
     }
+
+    #[tokio::test]
+    async fn sparse_remote_track_preserves_hydrated_metadata() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+
+        let mut hydrated = mk_track("t1");
+        hydrated.cover_url = Some("https://example.invalid/cover.jpg".to_owned());
+        engine
+            .play_tracks(vec![hydrated.clone()], 0, 0)
+            .await
+            .unwrap();
+
+        // Simulate Soloist pushing a sparse remote PlaybackState for the same URI.
+        let sparse = TrackSummary {
+            uri: hydrated.uri.clone(),
+            linked_from_uri: None,
+            isrc: None,
+            name: String::new(),
+            artists: Vec::new(),
+            album: AlbumRef {
+                id: None,
+                name: String::new(),
+            },
+            duration_ms: 180_000,
+            explicit: false,
+            release_year: None,
+            cover_url: None,
+        };
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: None,
+                item: Some(sparse),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+
+        let item = engine.playback_state().item.as_ref().unwrap();
+        assert_eq!(item.name, hydrated.name);
+        assert_eq!(item.artists, hydrated.artists);
+        assert_eq!(item.cover_url, hydrated.cover_url);
+    }
 }

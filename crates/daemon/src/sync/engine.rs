@@ -250,7 +250,7 @@ where
                 self.playback.status = snap.status;
                 self.playback.is_local_active = snap.is_active;
                 self.playback.context_uri = snap.context_uri;
-                self.playback.item = snap.item;
+                self.playback.item = self.preserve_track_metadata(snap.item);
                 self.playback.position = snap.position;
                 self.playback.volume_pct = snap.volume_pct;
                 self.playback.shuffle = snap.shuffle;
@@ -287,6 +287,7 @@ where
                 self.emit_playback_changed();
             }
             BackendEvent::TrackChanged(item) => {
+                let item = self.preserve_track_metadata(item);
                 crate::log::debug(
                     "sync",
                     format!(
@@ -1184,6 +1185,65 @@ where
                 });
             }
         }
+    }
+
+    /// Soloist sometimes pushes a sparse remote `TrackSummary` (e.g. only `uri` and `duration_ms`),
+    /// we find a match in hydrated lists to recover the metadta.
+    fn preserve_track_metadata(&self, incoming: Option<TrackSummary>) -> Option<TrackSummary> {
+        let mut next = incoming?;
+        let sparse = next.name.is_empty() || next.artists.is_empty() || next.cover_url.is_none();
+        if !sparse {
+            return Some(next);
+        }
+
+        let fallback = self
+            .playback
+            .item
+            .as_ref()
+            .filter(|t| track_matches_uri_or_relink(t, &next.uri))
+            .or_else(|| {
+                self.queue
+                    .current()
+                    .filter(|t| track_matches_uri_or_relink(t, &next.uri))
+            });
+
+        // Fall back to upcoming queue layers when not found on playback.item or queue.current().
+        let owned_fallback;
+        let source = if let Some(found) = fallback {
+            Some(found)
+        } else {
+            owned_fallback = self
+                .queue
+                .materialized_tracks(usize::MAX, true)
+                .into_iter()
+                .find(|t| track_matches_uri_or_relink(t, &next.uri));
+            owned_fallback.as_ref()
+        };
+
+        if let Some(src) = source {
+            if next.name.is_empty() && !src.name.is_empty() {
+                next.name = src.name.clone();
+            }
+            if next.artists.is_empty() && !src.artists.is_empty() {
+                next.artists = src.artists.clone();
+            }
+            if next.album.name.is_empty() && !src.album.name.is_empty() {
+                next.album = src.album.clone();
+            }
+            if next.cover_url.is_none() && src.cover_url.is_some() {
+                next.cover_url = src.cover_url.clone();
+            }
+            if next.isrc.is_none() && src.isrc.is_some() {
+                next.isrc = src.isrc.clone();
+            }
+            if next.release_year.is_none() && src.release_year.is_some() {
+                next.release_year = src.release_year;
+            }
+            if next.duration_ms == 0 && src.duration_ms > 0 {
+                next.duration_ms = src.duration_ms;
+            }
+        }
+        Some(next)
     }
 
     fn emit_playback_changed(&self) {
