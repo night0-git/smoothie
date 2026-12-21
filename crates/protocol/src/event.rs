@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{ContextUri, DeviceId, PlaylistId};
 use crate::types::{
     HealthTelemetry, LibrarySyncState, PlaybackState, PositionAnchor, QueueSummary, SyncState,
+    UserProfile,
 };
 
 /// Severity level for non-fatal operational notices emitted by the daemon.
@@ -46,6 +47,7 @@ pub enum Event {
         changed_ids: Vec<PlaylistId>,
     },
     HealthChanged(HealthTelemetry),
+    UserProfileUpdated(UserProfile),
     Notice {
         level: NoticeLevel,
         code: NoticeCode,

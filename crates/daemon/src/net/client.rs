@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use protocol::{
     AlbumId, AlbumRef, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistId, RepeatMode,
-    TrackSummary, TrackUri,
+    TrackSummary, TrackUri, UserProfile,
 };
 use reqwest::{Client, Method, header};
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use crate::net::api::{
     NetClient, PLAYLIST_ITEMS_FIELDS, RemotePlayback, RemotePlaylistMeta, RemoteQueue,
     parse_device_value, parse_playlist_item_entry, parse_playlist_meta_value,
     parse_remote_playback, parse_remote_queue, parse_track_value, parse_track_with_album_fallback,
+    parse_user_profile,
 };
 use crate::net::auth::AuthManager;
 use crate::net::scheduler::{
@@ -240,6 +241,11 @@ impl NetClient for SpotifyNetClient {
             .map(|arr| arr.iter().filter_map(parse_device_value).collect())
             .unwrap_or_default();
         Ok(devices)
+    }
+
+    async fn get_current_user_profile(&self, lane: PriorityLane) -> Result<UserProfile, NetError> {
+        let (_, val) = self.get_json_coalesced(lane, "/me").await?;
+        parse_user_profile(&val)
     }
 
     async fn get_playback_state(

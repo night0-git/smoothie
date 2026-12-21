@@ -4,7 +4,7 @@ use std::future::Future;
 
 use protocol::{
     AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistId,
-    RepeatMode, TrackSummary, TrackUri,
+    RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
 use serde_json::Value;
 
@@ -49,6 +49,12 @@ pub struct RemotePlaylistMeta {
 pub trait NetClient: Send + Sync {
     /// Lists visible Spotify Connect devices (`GET /me/player/devices`).
     fn list_devices(&self) -> impl Future<Output = Result<Vec<DeviceInfo>, NetError>> + Send;
+
+    /// Fetches the authenticated Spotify user profile (`GET /me`).
+    fn get_current_user_profile(
+        &self,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<UserProfile, NetError>> + Send;
 
     /// Fetches the current playback state (`GET /me/player`), returning `None` on HTTP 204.
     fn get_playback_state(
@@ -487,4 +493,46 @@ pub(crate) fn parse_remote_queue(val: &Value) -> RemoteQueue {
         currently_playing,
         queue,
     }
+}
+
+pub(crate) fn parse_user_profile(val: &Value) -> Result<UserProfile, NetError> {
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| NetError::Api {
+            status: 502,
+            message: "GET /me response missing user id".to_owned(),
+        })?
+        .to_owned();
+    let display_name = val
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let avatar_url = val
+        .get("images")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let product = val
+        .get("product")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let country = val
+        .get("country")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(UserProfile {
+        id,
+        display_name,
+        avatar_url,
+        product,
+        country,
+    })
 }

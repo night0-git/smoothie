@@ -3,7 +3,7 @@
 
 use protocol::{
     ContextPlaybackPrefs, ContextUri, PlaybackSettings, PlaylistId, QueueLayer, RepeatMode,
-    SessionSnapshotSummary, SnapshotId, TrackSummary, TrackUri,
+    SessionSnapshotSummary, SnapshotId, TrackSummary, TrackUri, UserProfile,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ const KEY_QUEUE_CHECKPOINT: &str = "queue_checkpoint";
 const KEY_SCRATCH_PLAYLIST_ID: &str = "scratch_playlist_id";
 const KEY_LAST_LIBRARY_SYNC_MS: &str = "last_library_sync_ms";
 const KEY_PLAYBACK_SETTINGS: &str = "playback_settings";
+const KEY_USER_PROFILE: &str = "user_profile";
 
 /// One persisted upcoming track entry stored inside a session snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +367,20 @@ impl Store {
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         self.set_kv_json(KEY_PLAYBACK_SETTINGS, settings, updated_at_ms)
+    }
+
+    /// Loads the cached Spotify user profile from SQLite `kv_state`, if present.
+    pub fn get_user_profile(&self) -> Result<Option<UserProfile>, StoreError> {
+        self.get_kv_json(KEY_USER_PROFILE)
+    }
+
+    /// Persists the authenticated Spotify user profile in SQLite `kv_state`.
+    pub fn save_user_profile(
+        &mut self,
+        profile: &UserProfile,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.set_kv_json(KEY_USER_PROFILE, profile, updated_at_ms)
     }
 
     fn set_kv_json<T: Serialize>(

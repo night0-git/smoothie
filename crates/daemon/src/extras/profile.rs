@@ -1,16 +1,119 @@
-//! Authenticated Spotify user profile (`GET /me`) utility skeleton.
+//! Authenticated Spotify user profile (`GET /me`) service.
 //!
-//! Planned responsibilities: fetch the signed-in account profile through `daemon::net` on
-//! `PriorityLane::Background`, persist the compact JSON payload in `library.db` `kv_state`,
-//! and surface `UserProfile` on `DaemonSnapshot`.
+//! Fetches the signed-in account profile through `daemon::net`, caches it in memory for instant
+//! reads, and notifies `DaemonCore` via `ExtrasMsg::UserProfileFetched` so `Store` persists it to
+//! SQLite `kv_state` and broadcasts `Event::UserProfileUpdated`.
 
-/// Service placeholder for Spotify account profile retrieval and caching.
+use std::sync::{Arc, RwLock};
+
+use protocol::{IpcError, ResponseData, UserProfile};
+use tokio::sync::mpsc;
+
+use crate::extras::{ExtrasMsg, ExtrasReply};
+use crate::net::{NetClient, NetError, PriorityLane};
+
+/// Non-blocking Spotify account profile service owned by `ExtrasHub`.
 #[derive(Debug, Default)]
-pub struct ProfileService;
+pub struct ProfileService {
+    cached: Arc<RwLock<Option<UserProfile>>>,
+    bg_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
 
 impl ProfileService {
     /// Creates an idle `ProfileService` with no cold-start network I/O.
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Hydrates the in-memory profile cache from SQLite during cold start.
+    pub fn hydrate_cached(&self, profile: Option<UserProfile>) {
+        if let Ok(mut slot) = self.cached.write() {
+            *slot = profile;
+        }
+    }
+
+    /// Returns the currently cached `UserProfile`, if any.
+    pub fn cached(&self) -> Option<UserProfile> {
+        self.cached.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Spawns a non-blocking background `GET /me` refresh on `PriorityLane::Background`.
+    pub fn spawn_background_refresh<N: NetClient + Clone + Send + Sync + 'static>(
+        &self,
+        net: N,
+        notify_tx: mpsc::UnboundedSender<ExtrasMsg>,
+    ) {
+        let cached = Arc::clone(&self.cached);
+        let handle = tokio::spawn(async move {
+            match net.get_current_user_profile(PriorityLane::Background).await {
+                Ok(profile) => {
+                    if let Ok(mut slot) = cached.write() {
+                        *slot = Some(profile.clone());
+                    }
+                    let _ = notify_tx.send(ExtrasMsg::UserProfileFetched(profile));
+                }
+                Err(err) => {
+                    crate::log::debug("extras", format!("background GET /me failed: {err}"));
+                }
+            }
+        });
+        if let Ok(mut prev) = self.bg_task.lock()
+            && let Some(old) = prev.replace(handle)
+        {
+            old.abort();
+        }
+    }
+
+    /// Serves `Command::GetUserProfile` from cache when available, or spawns an async
+    /// `PriorityLane::Interactive` `GET /me` fetch off the `DaemonCore` actor loop.
+    pub fn dispatch_get<N: NetClient + Clone + Send + Sync + 'static>(
+        &self,
+        net: N,
+        notify_tx: mpsc::UnboundedSender<ExtrasMsg>,
+        force_refresh: bool,
+        seq: u64,
+        reply: ExtrasReply,
+    ) {
+        if !force_refresh && let Some(profile) = self.cached() {
+            let _ = reply.send((seq, Ok(ResponseData::UserProfile(Some(profile)))));
+            return;
+        }
+
+        let cached = Arc::clone(&self.cached);
+        tokio::spawn(async move {
+            let result = match net
+                .get_current_user_profile(PriorityLane::Interactive)
+                .await
+            {
+                Ok(profile) => {
+                    if let Ok(mut slot) = cached.write() {
+                        *slot = Some(profile.clone());
+                    }
+                    let _ = notify_tx.send(ExtrasMsg::UserProfileFetched(profile.clone()));
+                    Ok(ResponseData::UserProfile(Some(profile)))
+                }
+                Err(err) => Err(map_net_err(err)),
+            };
+            let _ = reply.send((seq, result));
+        });
+    }
+
+    /// Aborts any in-flight background profile refresh during daemon shutdown.
+    pub fn shutdown(&self) {
+        if let Ok(mut slot) = self.bg_task.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+fn map_net_err(err: NetError) -> IpcError {
+    match err {
+        NetError::NotAuthenticated => IpcError::NotAuthenticated,
+        NetError::RateLimited { retry_after_secs } => IpcError::RateLimited { retry_after_secs },
+        other => IpcError::BackendUnavailable {
+            detail: other.to_string(),
+        },
     }
 }

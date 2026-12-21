@@ -111,8 +111,14 @@ where
         }
     }
 
-    /// Restores the last local queue checkpoint from SQLite without touching the network.
+    /// Restores the last local queue checkpoint and cached profile from SQLite without touching
+    /// the network.
     pub(crate) fn restore_cold_start_state(&mut self) {
+        #[cfg(feature = "extras")]
+        if let Ok(profile) = self.store.get_user_profile() {
+            self.extras.hydrate_user_profile(profile);
+        }
+
         let Ok(Some(checkpoint)) = self.store.load_queue_checkpoint() else {
             return;
         };
@@ -282,6 +288,11 @@ where
                 .get_playback_settings()
                 .map(ResponseData::PlaybackSettings)
                 .map_err(map_store_err),
+            // Only reached when compiled without the `extras` feature; `ExtrasHub::try_dispatch`
+            // handles this command before `handle_command` otherwise.
+            Command::GetUserProfile { .. } => Err(IpcError::BackendUnavailable {
+                detail: "extras feature is disabled in this smoothied build".to_owned(),
+            }),
             Command::SetPlaybackSettings { mut settings } => {
                 settings.initial_volume = settings.initial_volume.min(100);
                 settings.audio_device = settings
@@ -652,7 +663,12 @@ where
 
     #[cfg(feature = "extras")]
     pub(crate) fn handle_extras_msg(&mut self, msg: crate::extras::ExtrasMsg) {
-        match msg {}
+        match msg {
+            crate::extras::ExtrasMsg::UserProfileFetched(profile) => {
+                let _ = self.store.save_user_profile(&profile, now_epoch_ms());
+                self.emit_event(Event::UserProfileUpdated(profile));
+            }
+        }
     }
 
     /// Persists active queue checkpoint, context resume state, and prunes old snapshots.
@@ -705,6 +721,10 @@ where
                 liked_tracks: 0,
                 session_snapshots: 0,
             });
+        #[cfg(feature = "extras")]
+        let user_profile = self.extras.cached_user_profile();
+        #[cfg(not(feature = "extras"))]
+        let user_profile = None;
         DaemonSnapshot {
             sync_state: self.sync.sync_state(),
             playback: self.sync.playback_state().clone(),
@@ -713,6 +733,7 @@ where
             track_count: counts.tracks,
             library_sync: self.library_sync.clone(),
             health: self.health_telemetry().await,
+            user_profile,
         }
     }
 

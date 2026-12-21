@@ -6,7 +6,7 @@ use crate::ids::{ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri
 use crate::types::{
     BuilderOp, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, HealthTelemetry, Offset,
     PlaybackSettings, PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice,
-    QueueSummary, RepeatMode, SessionSnapshotSummary, StageSummary, TrackSummary,
+    QueueSummary, RepeatMode, SessionSnapshotSummary, StageSummary, TrackSummary, UserProfile,
 };
 
 /// Typed commands accepted by the daemon over local IPC.
@@ -18,6 +18,11 @@ pub enum Command {
     GetPlaybackSettings,
     SetPlaybackSettings {
         settings: PlaybackSettings,
+    },
+    /// Returns the cached Spotify account profile, optionally forcing a live `GET /me` refresh.
+    GetUserProfile {
+        #[serde(default)]
+        force_refresh: bool,
     },
     StartOAuthLogin {
         #[serde(default)]
@@ -243,6 +248,14 @@ impl Command {
             | Self::TriggerLibrarySync { .. }
             | Self::QueueSaveAsPlaylist { .. }
             | Self::StageCommit { .. } => CommandEgress::Network,
+
+            Self::GetUserProfile { force_refresh } => {
+                if *force_refresh {
+                    CommandEgress::Network
+                } else {
+                    CommandEgress::RouteDependent
+                }
+            }
         }
     }
 }
@@ -254,6 +267,7 @@ pub enum ResponseData {
     Snapshot(Box<DaemonSnapshot>),
     Health(HealthTelemetry),
     PlaybackSettings(PlaybackSettings),
+    UserProfile(Option<UserProfile>),
     OAuthUrl { url: String },
     Devices(Vec<DeviceInfo>),
     SessionSnapshots(Vec<SessionSnapshotSummary>),

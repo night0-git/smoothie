@@ -339,6 +339,20 @@ mod tests {
             ])
         }
 
+        async fn get_current_user_profile(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<protocol::UserProfile, NetError> {
+            self.req_count.fetch_add(1, Ordering::Relaxed);
+            Ok(protocol::UserProfile {
+                id: "synthetic_user_1".to_owned(),
+                display_name: Some("Synthetic Listener".to_owned()),
+                avatar_url: Some("https://example.invalid/avatar.jpg".to_owned()),
+                product: Some("premium".to_owned()),
+                country: Some("US".to_owned()),
+            })
+        }
+
         async fn get_playback_state(
             &self,
             _lane: PriorityLane,
@@ -1324,6 +1338,33 @@ mod tests {
             call_ok!(Command::GetPlaybackSettings),
             ResponseData::PlaybackSettings(custom_settings)
         );
+        #[cfg(feature = "extras")]
+        {
+            let before_reqs = net.req_count.load(Ordering::Relaxed);
+            let fetched = call_ok!(Command::GetUserProfile {
+                force_refresh: false,
+            });
+            assert!(matches!(
+                fetched,
+                ResponseData::UserProfile(Some(ref p)) if p.id == "synthetic_user_1"
+            ));
+            let after_first = net.req_count.load(Ordering::Relaxed);
+            assert_eq!(after_first, before_reqs + 1);
+
+            // Second call with force_refresh=false must hit cache with 0 extra HTTP requests.
+            let cached = call_ok!(Command::GetUserProfile {
+                force_refresh: false,
+            });
+            assert_eq!(cached, fetched);
+            assert_eq!(net.req_count.load(Ordering::Relaxed), after_first);
+
+            // force_refresh=true must trigger a live GET /me.
+            let refreshed = call_ok!(Command::GetUserProfile {
+                force_refresh: true,
+            });
+            assert_eq!(refreshed, fetched);
+            assert_eq!(net.req_count.load(Ordering::Relaxed), after_first + 1);
+        }
         assert!(matches!(
             call_err!(Command::StartOAuthLogin {
                 client_id: None,

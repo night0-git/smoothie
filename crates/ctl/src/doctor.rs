@@ -1484,6 +1484,7 @@ mod tests {
                 http_429_count,
                 background_in_flight: 0,
             },
+            user_profile: None,
         }
     }
 

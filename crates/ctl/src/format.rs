@@ -32,6 +32,16 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
             println!("initial_volume: {}%", s.initial_volume);
             println!("cache_size_mb:  {} MiB", s.cache_size_mb);
         }
+        ResponseData::UserProfile(Some(p)) => {
+            println!(
+                "user: {} ({}) product={} country={}",
+                p.display_name.as_deref().unwrap_or(&p.id),
+                p.id,
+                p.product.as_deref().unwrap_or("-"),
+                p.country.as_deref().unwrap_or("-")
+            );
+        }
+        ResponseData::UserProfile(None) => println!("user: (not loaded)"),
         ResponseData::OAuthUrl { url } => {
             println!("Open this URL to authorize Smoothie:\n{url}");
         }
@@ -142,6 +152,13 @@ pub fn print_event(seq: u64, event: &Event, as_json: bool) {
             println!(
                 "[seq {seq}] health: soloist_connected={} oauth_authenticated={}",
                 h.soloist_connected, h.oauth_authenticated
+            );
+        }
+        Event::UserProfileUpdated(p) => {
+            println!(
+                "[seq {seq}] user_profile: {} ({})",
+                p.display_name.as_deref().unwrap_or(&p.id),
+                p.id
             );
         }
         Event::Notice {

@@ -210,6 +210,13 @@ mod tests {
                 http_429_count: 0,
                 background_in_flight: 0,
             },
+            user_profile: Some(crate::UserProfile {
+                id: "synthetic_user_1".to_owned(),
+                display_name: Some("Synthetic Listener".to_owned()),
+                avatar_url: Some("https://example.invalid/avatar.jpg".to_owned()),
+                product: Some("premium".to_owned()),
+                country: Some("US".to_owned()),
+            }),
         }
     }
 
@@ -403,6 +410,7 @@ mod tests {
             Command::GetHealthAndTelemetry => "GetHealthAndTelemetry",
             Command::GetPlaybackSettings => "GetPlaybackSettings",
             Command::SetPlaybackSettings { .. } => "SetPlaybackSettings",
+            Command::GetUserProfile { .. } => "GetUserProfile",
             Command::StartOAuthLogin { .. } => "StartOAuthLogin",
             Command::ShutdownDaemon => "ShutdownDaemon",
             Command::PlayTracks { .. } => "PlayTracks",
@@ -477,6 +485,7 @@ mod tests {
             ResponseData::Snapshot(_) => "Snapshot",
             ResponseData::Health(_) => "Health",
             ResponseData::PlaybackSettings(_) => "PlaybackSettings",
+            ResponseData::UserProfile(_) => "UserProfile",
             ResponseData::OAuthUrl { .. } => "OAuthUrl",
             ResponseData::Devices(_) => "Devices",
             ResponseData::SessionSnapshots(_) => "SessionSnapshots",
@@ -516,6 +525,7 @@ mod tests {
             Event::LibrarySyncProgress(_) => "LibrarySyncProgress",
             Event::PlaylistsUpdated { .. } => "PlaylistsUpdated",
             Event::HealthChanged(_) => "HealthChanged",
+            Event::UserProfileUpdated(_) => "UserProfileUpdated",
             Event::Notice { .. } => "Notice",
         }
     }
@@ -757,6 +767,9 @@ mod tests {
                     cache_size_mb: 1024,
                 },
             },
+            Command::GetUserProfile {
+                force_refresh: true,
+            },
         ];
 
         let mut seen = std::collections::HashSet::new();
@@ -767,7 +780,7 @@ mod tests {
                 cmd,
             });
         }
-        assert_eq!(seen.len(), 50);
+        assert_eq!(seen.len(), 51);
     }
 
     #[test]
@@ -870,6 +883,7 @@ mod tests {
                 uses_naive_replace: false,
             }),
             ResponseData::PlaybackSettings(crate::PlaybackSettings::default()),
+            ResponseData::UserProfile(snap.user_profile.clone()),
         ];
 
         let mut seen_resp = std::collections::HashSet::new();
@@ -881,7 +895,7 @@ mod tests {
                 result: Ok(data),
             });
         }
-        assert_eq!(seen_resp.len(), 15);
+        assert_eq!(seen_resp.len(), 16);
 
         let all_errors = vec![
             IpcError::ProtocolVersionMismatch {
@@ -946,6 +960,7 @@ mod tests {
                 changed_ids: vec![crate::PlaylistId::from("synthetic_pl_1")],
             },
             Event::HealthChanged(snap.health.clone()),
+            Event::UserProfileUpdated(snap.user_profile.clone().unwrap()),
             Event::Notice {
                 level: NoticeLevel::Error,
                 code: NoticeCode::RateLimited,
@@ -962,7 +977,7 @@ mod tests {
                 event,
             });
         }
-        assert_eq!(seen_events.len(), 8);
+        assert_eq!(seen_events.len(), 9);
 
         let mut seen_codes = std::collections::HashSet::new();
         for code in [

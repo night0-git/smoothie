@@ -499,6 +499,20 @@ pub struct HealthTelemetry {
     pub background_in_flight: usize,
 }
 
+/// Authenticated Spotify account profile returned by `GET /me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub product: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+}
+
 /// Complete state snapshot sent in `ServerFrame::Welcome` and `Command::GetSnapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
@@ -509,4 +523,6 @@ pub struct DaemonSnapshot {
     pub track_count: u32,
     pub library_sync: LibrarySyncState,
     pub health: HealthTelemetry,
+    #[serde(default)]
+    pub user_profile: Option<UserProfile>,
 }

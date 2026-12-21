@@ -576,6 +576,7 @@ mod tests {
                 http_429_count: 0,
                 background_in_flight: 0,
             },
+            user_profile: None,
         };
 
         let server = tokio::spawn(async move {
@@ -743,6 +744,7 @@ mod tests {
                 http_429_count: 0,
                 background_in_flight: 0,
             },
+            user_profile: None,
         };
 
         let server = tokio::spawn(async move {
@@ -904,6 +906,7 @@ mod tests {
                 http_429_count: 0,
                 background_in_flight: 0,
             },
+            user_profile: None,
         }
     }
 

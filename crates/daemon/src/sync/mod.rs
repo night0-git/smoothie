@@ -209,6 +209,19 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn get_current_user_profile(
+            &self,
+            _lane: PriorityLane,
+        ) -> Result<protocol::UserProfile, NetError> {
+            Ok(protocol::UserProfile {
+                id: "synthetic_user".to_owned(),
+                display_name: Some("Synthetic User".to_owned()),
+                avatar_url: None,
+                product: Some("premium".to_owned()),
+                country: Some("US".to_owned()),
+            })
+        }
+
         async fn get_playback_state(
             &self,
             _lane: PriorityLane,

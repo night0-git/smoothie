@@ -14,7 +14,7 @@ pub mod profile;
 
 use std::path::{Path, PathBuf};
 
-use protocol::{Command, IpcError, ResponseData};
+use protocol::{Command, IpcError, ResponseData, UserProfile};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::NetClient;
@@ -66,7 +66,9 @@ impl Default for ExtrasConfig {
 
 /// Asynchronous extras completions delivered back to `DaemonCore` for persistence or fan-out.
 #[derive(Debug)]
-pub enum ExtrasMsg {}
+pub enum ExtrasMsg {
+    UserProfileFetched(UserProfile),
+}
 
 /// Coordinator owning non-core extras services (`profile`, `catalog`, `history`, `browse`, `art`,
 /// `lyrics`).
@@ -113,9 +115,20 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
         &self.cfg
     }
 
+    /// Hydrates cached extras metadata from SQLite on cold start (zero network I/O).
+    pub fn hydrate_user_profile(&self, profile: Option<UserProfile>) {
+        self.profile.hydrate_cached(profile);
+    }
+
+    /// Returns the cached `UserProfile` for `DaemonSnapshot`.
+    pub fn cached_user_profile(&self) -> Option<UserProfile> {
+        self.profile.cached()
+    }
+
     /// Hook invoked after Spotify OAuth authentication succeeds (e.g. lazy `GET /me` refresh).
     pub fn on_authenticated(&self) {
-        let _ = (&self.net, &self.notify_tx, &self.profile);
+        self.profile
+            .spawn_background_refresh(self.net.clone(), self.notify_tx.clone());
     }
 
     /// Attempts to claim and execute an extras `Command` asynchronously off the `DaemonCore` loop.
@@ -125,7 +138,7 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
     pub fn try_dispatch(
         &self,
         cmd: Command,
-        _seq: u64,
+        seq: u64,
         reply: ExtrasReply,
     ) -> Result<(), (Command, ExtrasReply)> {
         let _ = (
@@ -135,11 +148,25 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
             &self.art,
             &self.lyrics,
         );
-        Err((cmd, reply))
+        match cmd {
+            Command::GetUserProfile { force_refresh } => {
+                self.profile.dispatch_get(
+                    self.net.clone(),
+                    self.notify_tx.clone(),
+                    force_refresh,
+                    seq,
+                    reply,
+                );
+                Ok(())
+            }
+            other => Err((other, reply)),
+        }
     }
 
     /// Cancels any background extras work during daemon shutdown.
-    pub fn shutdown(&mut self) {}
+    pub fn shutdown(&mut self) {
+        self.profile.shutdown();
+    }
 }
 
 #[cfg(test)]
