@@ -317,6 +317,17 @@ mod tests {
         ) -> Result<Vec<AlbumSummary>, NetError> {
             Ok(Vec::new())
         }
+        async fn get_followed_artists(
+            &self,
+            _: usize,
+            _: Option<&str>,
+            _: PriorityLane,
+        ) -> Result<protocol::FollowedArtistsPage, NetError> {
+            Ok(protocol::FollowedArtistsPage {
+                artists: Vec::new(),
+                next_cursor: None,
+            })
+        }
         async fn get_track(&self, id: &str, _: PriorityLane) -> Result<TrackSummary, NetError> {
             if id == "missing" {
                 return Err(NetError::Api {

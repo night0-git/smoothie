@@ -419,6 +419,15 @@ mod tests {
             Command::GetExternalPlaylist { .. } => "GetExternalPlaylist",
             Command::GetTrack { .. } => "GetTrack",
             Command::SearchCatalog { .. } => "SearchCatalog",
+            Command::GetRecentlyPlayed { .. } => "GetRecentlyPlayed",
+            Command::GetTopTracks { .. } => "GetTopTracks",
+            Command::GetTopArtists { .. } => "GetTopArtists",
+            Command::GetSavedAlbums { .. } => "GetSavedAlbums",
+            Command::GetFollowedArtists { .. } => "GetFollowedArtists",
+            Command::SaveToLibrary { .. } => "SaveToLibrary",
+            Command::RemoveFromLibrary { .. } => "RemoveFromLibrary",
+            Command::CheckLibraryContains { .. } => "CheckLibraryContains",
+            Command::UpdatePlaylistDetails { .. } => "UpdatePlaylistDetails",
             Command::StartOAuthLogin { .. } => "StartOAuthLogin",
             Command::ShutdownDaemon => "ShutdownDaemon",
             Command::PlayTracks { .. } => "PlayTracks",
@@ -502,6 +511,10 @@ mod tests {
             ResponseData::PlaylistDetail(_) => "PlaylistDetail",
             ResponseData::Track(_) => "Track",
             ResponseData::CatalogSearch(_) => "CatalogSearch",
+            ResponseData::Albums(_) => "Albums",
+            ResponseData::Artists(_) => "Artists",
+            ResponseData::FollowedArtists(_) => "FollowedArtists",
+            ResponseData::LibraryContains(_) => "LibraryContains",
             ResponseData::OAuthUrl { .. } => "OAuthUrl",
             ResponseData::Devices(_) => "Devices",
             ResponseData::SessionSnapshots(_) => "SessionSnapshots",
@@ -816,6 +829,38 @@ mod tests {
                 query: "synthetic".to_owned(),
                 limit: 10,
             },
+            Command::GetRecentlyPlayed { limit: 20 },
+            Command::GetTopTracks {
+                time_range: crate::TopTimeRange::ShortTerm,
+                limit: 20,
+            },
+            Command::GetTopArtists {
+                time_range: crate::TopTimeRange::LongTerm,
+                limit: 20,
+            },
+            Command::GetSavedAlbums {
+                limit: 20,
+                offset: 0,
+            },
+            Command::GetFollowedArtists {
+                limit: 20,
+                after: Some("art_1".to_owned()),
+            },
+            Command::SaveToLibrary {
+                uris: vec!["spotify:track:synthetic_1".to_owned()],
+            },
+            Command::RemoveFromLibrary {
+                uris: vec!["spotify:track:synthetic_1".to_owned()],
+            },
+            Command::CheckLibraryContains {
+                uris: vec!["spotify:track:synthetic_1".to_owned()],
+            },
+            Command::UpdatePlaylistDetails {
+                playlist_id: crate::PlaylistId::from("synthetic_pl_1"),
+                name: Some("Renamed Mix".to_owned()),
+                description: Some("Updated description".to_owned()),
+                public: Some(false),
+            },
         ];
 
         let mut seen = std::collections::HashSet::new();
@@ -826,7 +871,7 @@ mod tests {
                 cmd,
             });
         }
-        assert_eq!(seen.len(), 59);
+        assert_eq!(seen.len(), 68);
     }
 
     #[test]
@@ -1037,6 +1082,28 @@ mod tests {
                 artists: vec![],
                 playlists: vec![],
             }),
+            ResponseData::Albums(vec![crate::AlbumSummary {
+                id: AlbumId::from("alb_1"),
+                name: "Album One".to_owned(),
+                artists: vec![],
+                release_year: Some(2024),
+                total_tracks: 10,
+                cover_url: None,
+            }]),
+            ResponseData::Artists(vec![crate::ArtistSummary {
+                id: ArtistId::from("art_1"),
+                name: "Artist One".to_owned(),
+                image_url: None,
+            }]),
+            ResponseData::FollowedArtists(crate::FollowedArtistsPage {
+                artists: vec![crate::ArtistSummary {
+                    id: ArtistId::from("art_1"),
+                    name: "Artist One".to_owned(),
+                    image_url: None,
+                }],
+                next_cursor: Some("art_1".to_owned()),
+            }),
+            ResponseData::LibraryContains(vec![true, false]),
         ];
 
         let mut seen_resp = std::collections::HashSet::new();
@@ -1048,7 +1115,7 @@ mod tests {
                 result: Ok(data),
             });
         }
-        assert_eq!(seen_resp.len(), 24);
+        assert_eq!(seen_resp.len(), 28);
 
         let all_errors = vec![
             IpcError::ProtocolVersionMismatch {

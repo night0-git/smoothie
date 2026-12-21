@@ -298,7 +298,16 @@ where
             | Command::GetArtist { .. }
             | Command::GetExternalPlaylist { .. }
             | Command::GetTrack { .. }
-            | Command::SearchCatalog { .. } => Err(IpcError::BackendUnavailable {
+            | Command::SearchCatalog { .. }
+            | Command::GetRecentlyPlayed { .. }
+            | Command::GetTopTracks { .. }
+            | Command::GetTopArtists { .. }
+            | Command::GetSavedAlbums { .. }
+            | Command::GetFollowedArtists { .. }
+            | Command::SaveToLibrary { .. }
+            | Command::RemoveFromLibrary { .. }
+            | Command::CheckLibraryContains { .. }
+            | Command::UpdatePlaylistDetails { .. } => Err(IpcError::BackendUnavailable {
                 detail: "extras feature is disabled in this smoothied build".to_owned(),
             }),
             Command::SetPlaybackSettings { mut settings } => {

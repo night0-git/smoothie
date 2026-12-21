@@ -525,6 +525,17 @@ mod tests {
                 cover_url: None,
             }])
         }
+        async fn get_followed_artists(
+            &self,
+            _: usize,
+            _: Option<&str>,
+            _: PriorityLane,
+        ) -> Result<protocol::FollowedArtistsPage, NetError> {
+            Ok(protocol::FollowedArtistsPage {
+                artists: Vec::new(),
+                next_cursor: None,
+            })
+        }
         async fn get_track(&self, _: &str, _: PriorityLane) -> Result<TrackSummary, NetError> {
             Ok(synthetic_track("t1"))
         }

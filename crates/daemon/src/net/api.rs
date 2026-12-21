@@ -4,8 +4,8 @@ use std::future::Future;
 
 use protocol::{
     AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistRef, ArtistSummary,
-    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistDetail, PlaylistId,
-    RepeatMode, TrackSummary, TrackUri, UserProfile,
+    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, FollowedArtistsPage, Offset,
+    PlaylistDetail, PlaylistId, RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
 use serde_json::Value;
 
@@ -175,6 +175,14 @@ pub trait NetClient: Send + Sync {
         offset: usize,
         lane: PriorityLane,
     ) -> impl Future<Output = Result<Vec<AlbumSummary>, NetError>> + Send;
+
+    /// Fetches a cursor-paginated page of followed artists (`GET /me/following?type=artist`).
+    fn get_followed_artists(
+        &self,
+        limit: usize,
+        after: Option<&str>,
+        lane: PriorityLane,
+    ) -> impl Future<Output = Result<FollowedArtistsPage, NetError>> + Send;
 
     /// Fetches a single track by Spotify track ID (`GET /tracks/{id}`).
     fn get_track(

@@ -627,6 +627,34 @@ pub struct CatalogSearchResults {
     pub playlists: Vec<PlaylistSummary>,
 }
 
+/// Time window accepted by Spotify's `GET /me/top/{tracks,artists}` endpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TopTimeRange {
+    ShortTerm,
+    #[default]
+    MediumTerm,
+    LongTerm,
+}
+
+impl TopTimeRange {
+    /// Returns the Spotify Web API query parameter string for this time range.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ShortTerm => "short_term",
+            Self::MediumTerm => "medium_term",
+            Self::LongTerm => "long_term",
+        }
+    }
+}
+
+/// Cursor-paginated followed artists returned by `Command::GetFollowedArtists`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowedArtistsPage {
+    pub artists: Vec<ArtistSummary>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
 /// Complete state snapshot sent in `ServerFrame::Welcome` and `Command::GetSnapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {

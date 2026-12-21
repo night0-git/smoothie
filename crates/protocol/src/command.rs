@@ -8,10 +8,11 @@ use crate::ids::{
     AlbumId, ArtistId, ContextUri, DeviceId, PlaylistId, SnapshotId, StageId, TrackUri,
 };
 use crate::types::{
-    AlbumDetail, ArtistDetail, BrowseHome, BuilderOp, CatalogSearchResults, ContextPlaybackPrefs,
-    DaemonSnapshot, DeviceInfo, HealthTelemetry, LyricsResult, Offset, PlaybackSettings,
-    PlaylistDetail, PlaylistDiffPreview, PlaylistSetOp, PlaylistSummary, QueueSlice, QueueSummary,
-    RepeatMode, SessionSnapshotSummary, StageSummary, TrackSummary, UserProfile,
+    AlbumDetail, AlbumSummary, ArtistDetail, ArtistSummary, BrowseHome, BuilderOp,
+    CatalogSearchResults, ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, FollowedArtistsPage,
+    HealthTelemetry, LyricsResult, Offset, PlaybackSettings, PlaylistDetail, PlaylistDiffPreview,
+    PlaylistSetOp, PlaylistSummary, QueueSlice, QueueSummary, RepeatMode, SessionSnapshotSummary,
+    StageSummary, TopTimeRange, TrackSummary, UserProfile,
 };
 
 /// Typed commands accepted by the daemon over local IPC.
@@ -73,6 +74,61 @@ pub enum Command {
         query: String,
         #[serde(default = "default_catalog_search_limit")]
         limit: usize,
+    },
+    /// Fetches recently played tracks (`GET /me/player/recently-played`).
+    GetRecentlyPlayed {
+        #[serde(default = "default_history_limit")]
+        limit: usize,
+    },
+    /// Fetches the user's top tracks (`GET /me/top/tracks`).
+    GetTopTracks {
+        #[serde(default)]
+        time_range: TopTimeRange,
+        #[serde(default = "default_history_limit")]
+        limit: usize,
+    },
+    /// Fetches the user's top artists (`GET /me/top/artists`).
+    GetTopArtists {
+        #[serde(default)]
+        time_range: TopTimeRange,
+        #[serde(default = "default_history_limit")]
+        limit: usize,
+    },
+    /// Fetches a page of the user's saved albums (`GET /me/albums`).
+    GetSavedAlbums {
+        #[serde(default = "default_history_limit")]
+        limit: usize,
+        #[serde(default)]
+        offset: usize,
+    },
+    /// Fetches a cursor-paginated page of followed artists (`GET /me/following?type=artist`).
+    GetFollowedArtists {
+        #[serde(default = "default_history_limit")]
+        limit: usize,
+        #[serde(default)]
+        after: Option<String>,
+    },
+    /// Saves one or more Spotify URIs to the user's library (`PUT /me/library`).
+    SaveToLibrary {
+        uris: Vec<String>,
+    },
+    /// Removes one or more Spotify URIs from the user's library (`DELETE /me/library`).
+    RemoveFromLibrary {
+        uris: Vec<String>,
+    },
+    /// Checks whether each Spotify URI is saved in the user's library (`GET /me/library/contains`).
+    CheckLibraryContains {
+        uris: Vec<String>,
+    },
+    /// Updates playlist metadata (`PUT /playlists/{id}`).
+    UpdatePlaylistDetails {
+        playlist_id: PlaylistId,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        public: Option<bool>,
     },
     StartOAuthLogin {
         #[serde(default)]
@@ -297,6 +353,15 @@ impl Command {
             | Self::GetExternalPlaylist { .. }
             | Self::GetTrack { .. }
             | Self::SearchCatalog { .. }
+            | Self::GetRecentlyPlayed { .. }
+            | Self::GetTopTracks { .. }
+            | Self::GetTopArtists { .. }
+            | Self::GetSavedAlbums { .. }
+            | Self::GetFollowedArtists { .. }
+            | Self::SaveToLibrary { .. }
+            | Self::RemoveFromLibrary { .. }
+            | Self::CheckLibraryContains { .. }
+            | Self::UpdatePlaylistDetails { .. }
             | Self::ListDevices
             | Self::TransferTo { .. }
             | Self::ReconcileNow
@@ -339,6 +404,10 @@ pub enum ResponseData {
     PlaylistDetail(PlaylistDetail),
     Track(TrackSummary),
     CatalogSearch(CatalogSearchResults),
+    Albums(Vec<AlbumSummary>),
+    Artists(Vec<ArtistSummary>),
+    FollowedArtists(FollowedArtistsPage),
+    LibraryContains(Vec<bool>),
     OAuthUrl { url: String },
     Devices(Vec<DeviceInfo>),
     SessionSnapshots(Vec<SessionSnapshotSummary>),
@@ -358,6 +427,10 @@ fn default_true() -> bool {
 
 fn default_catalog_search_limit() -> usize {
     10
+}
+
+fn default_history_limit() -> usize {
+    20
 }
 
 #[cfg(test)]

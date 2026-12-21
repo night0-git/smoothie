@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use protocol::{
     AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary,
-    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, Offset, PlaylistDetail, PlaylistId,
-    PlaylistSummary, RepeatMode, TrackSummary, TrackUri, UserProfile,
+    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, FollowedArtistsPage, Offset,
+    PlaylistDetail, PlaylistId, PlaylistSummary, RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
 use reqwest::{Client, Method, header};
 use serde_json::{Value, json};
@@ -545,6 +545,41 @@ impl NetClient for SpotifyNetClient {
             })
             .unwrap_or_default();
         Ok(albums)
+    }
+
+    async fn get_followed_artists(
+        &self,
+        limit: usize,
+        after: Option<&str>,
+        lane: PriorityLane,
+    ) -> Result<FollowedArtistsPage, NetError> {
+        if limit == 0 {
+            return Ok(FollowedArtistsPage {
+                artists: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let capped = limit.min(50).to_string();
+        let mut params = vec![("type", "artist"), ("limit", capped.as_str())];
+        if let Some(cursor) = after.filter(|s| !s.is_empty()) {
+            params.push(("after", cursor));
+        }
+        let url = self.build_url_with_query("/me/following", &params)?;
+        let (_, val) = self.get_json_coalesced(lane, &url).await?;
+        let artists = val
+            .pointer("/artists/items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_artist_summary).collect())
+            .unwrap_or_default();
+        let next_cursor = val
+            .pointer("/artists/cursors/after")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(FollowedArtistsPage {
+            artists,
+            next_cursor,
+        })
     }
 
     async fn get_track(

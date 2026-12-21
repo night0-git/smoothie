@@ -412,6 +412,18 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn get_followed_artists(
+            &self,
+            _limit: usize,
+            _after: Option<&str>,
+            _lane: PriorityLane,
+        ) -> Result<protocol::FollowedArtistsPage, NetError> {
+            Ok(protocol::FollowedArtistsPage {
+                artists: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
         async fn get_album_detail(
             &self,
             _album_id: &AlbumId,

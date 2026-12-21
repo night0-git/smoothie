@@ -123,6 +123,27 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
                 res.playlists.len()
             );
         }
+        ResponseData::Albums(albums) => {
+            for alb in albums {
+                println!("{} ({})", alb.name, alb.id);
+            }
+        }
+        ResponseData::Artists(artists) => {
+            for art in artists {
+                println!("{} ({})", art.name, art.id);
+            }
+        }
+        ResponseData::FollowedArtists(page) => {
+            for art in &page.artists {
+                println!("{} ({})", art.name, art.id);
+            }
+            if let Some(cursor) = &page.next_cursor {
+                println!("next_cursor: {cursor}");
+            }
+        }
+        ResponseData::LibraryContains(flags) => {
+            println!("contains: {flags:?}");
+        }
         ResponseData::OAuthUrl { url } => {
             println!("Open this URL to authorize Smoothie:\n{url}");
         }
