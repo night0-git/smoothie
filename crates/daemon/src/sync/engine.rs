@@ -32,10 +32,6 @@ pub struct SyncEngine<B, N> {
     playback: PlaybackState,
     queue: QueueBuilder,
     last_transfer_at: Option<Instant>,
-    /// Deterministically suppresses transient `SyncStateChanged`, `PlaybackChanged`,
-    /// `PositionCorrected`, and `QueueChanged` IPC broadcasts during multi-step backend
-    /// sequences (such as `clear_external_queue`), lifted unconditionally on completion or error.
-    suppressing_broadcasts: bool,
     scratch_playlist_id: Option<PlaylistId>,
     expiry_warning_emitted: bool,
     backend_logged_in: bool,
@@ -73,7 +69,6 @@ where
             },
             queue: QueueBuilder::new(),
             last_transfer_at: None,
-            suppressing_broadcasts: false,
             scratch_playlist_id,
             expiry_warning_emitted: false,
             backend_logged_in: false,
@@ -329,7 +324,6 @@ where
                 self.emit_playback_changed();
 
                 if self.sync_state == SyncState::LocalActive
-                    && !self.suppressing_broadcasts
                     && let Some(track) = &item
                 {
                     if self.queue.is_dirty() {
@@ -349,9 +343,7 @@ where
             }
             BackendEvent::PositionSync(anchor) => {
                 self.playback.position = Some(anchor);
-                if !self.suppressing_broadcasts {
-                    self.emit_always(Event::PositionCorrected(anchor));
-                }
+                self.emit_always(Event::PositionCorrected(anchor));
             }
             BackendEvent::OptionsChanged { shuffle, repeat } => {
                 self.playback.shuffle = shuffle;
@@ -366,7 +358,11 @@ where
                 self.emit_playback_changed();
             }
             BackendEvent::QueueChanged(snap) => {
-                if self.sync_state == SyncState::RemoteActive && !self.queue.is_dirty() {
+                if matches!(
+                    self.sync_state,
+                    SyncState::RemoteActive | SyncState::ClaimingLocal | SyncState::LocalActive
+                ) && !self.queue.is_dirty()
+                {
                     let (ext, ctx) = split_backend_queue(snap.upcoming);
                     self.queue.sync_from_remote(
                         self.playback.context_uri.clone(),
@@ -730,22 +726,18 @@ where
 
     /// Pauses active playback (local WS when `LocalActive`, Web API when remote).
     pub async fn pause(&mut self) -> Result<(), SyncError> {
-        if self.sync_state == SyncState::LocalActive {
-            self.backend.pause().await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.pause(target.as_ref()).await?;
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => self.backend.pause().await?,
+            TransportRoute::Remote(target) => self.net.pause(target.as_ref()).await?,
         }
         Ok(())
     }
 
     /// Resumes active playback (local WS when `LocalActive`, Web API when remote).
     pub async fn resume(&mut self) -> Result<(), SyncError> {
-        if self.sync_state == SyncState::LocalActive {
-            self.backend.resume().await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.resume(target.as_ref()).await?;
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => self.backend.resume().await?,
+            TransportRoute::Remote(target) => self.net.resume(target.as_ref()).await?,
         }
         Ok(())
     }
@@ -761,71 +753,69 @@ where
 
     /// Skips to the next track, flushing pending local queue edits immediately if dirty.
     pub async fn next(&mut self) -> Result<(), SyncError> {
-        if self.sync_state == SyncState::LocalActive {
-            if self.queue.is_dirty() && self.queue.advance_next().is_some() {
-                self.flush_local_queue(0).await?;
-                self.emit_queue_changed();
-                return Ok(());
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => {
+                if self.queue.is_dirty() && self.queue.advance_next().is_some() {
+                    self.flush_local_queue(0).await?;
+                    self.emit_queue_changed();
+                    return Ok(());
+                }
+                self.backend.skip_next().await?;
             }
-            self.backend.skip_next().await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.next_track(target.as_ref()).await?;
+            TransportRoute::Remote(target) => self.net.next_track(target.as_ref()).await?,
         }
         Ok(())
     }
 
     /// Steps to the previous track.
     pub async fn prev(&mut self) -> Result<(), SyncError> {
-        if self.sync_state == SyncState::LocalActive {
-            if self.queue.is_dirty() && self.queue.step_prev().is_some() {
-                self.flush_local_queue(0).await?;
-                self.emit_queue_changed();
-                return Ok(());
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => {
+                if self.queue.is_dirty() && self.queue.step_prev().is_some() {
+                    self.flush_local_queue(0).await?;
+                    self.emit_queue_changed();
+                    return Ok(());
+                }
+                self.backend.skip_prev().await?;
             }
-            self.backend.skip_prev().await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.prev_track(target.as_ref()).await?;
+            TransportRoute::Remote(target) => self.net.prev_track(target.as_ref()).await?,
         }
         Ok(())
     }
 
     /// Seeks to `position_ms`.
     pub async fn seek(&mut self, position_ms: u64) -> Result<(), SyncError> {
-        if self.sync_state == SyncState::LocalActive {
-            self.backend.seek(position_ms).await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.seek(target.as_ref(), position_ms).await?;
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => self.backend.seek(position_ms).await?,
+            TransportRoute::Remote(target) => {
+                self.net.seek(target.as_ref(), position_ms).await?;
+            }
         }
         let anchor = self.anchor_now(position_ms);
         self.playback.position = Some(anchor);
-        if !self.suppressing_broadcasts {
-            self.emit_always(Event::PositionCorrected(anchor));
-        }
+        self.emit_always(Event::PositionCorrected(anchor));
         Ok(())
     }
 
     /// Sets volume percentage (`0..=100`).
     pub async fn set_volume(&mut self, pct: u8) -> Result<(), SyncError> {
         let clamped = pct.min(100);
-        if self.sync_state == SyncState::LocalActive {
-            self.backend.set_volume(clamped).await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.set_volume(target.as_ref(), clamped).await?;
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => self.backend.set_volume(clamped).await?,
+            TransportRoute::Remote(target) => {
+                self.net.set_volume(target.as_ref(), clamped).await?;
+            }
         }
         Ok(())
     }
 
     /// Toggles shuffle mode.
     pub async fn set_shuffle(&mut self, enabled: bool) -> Result<(), SyncError> {
-        if self.sync_state == SyncState::LocalActive {
-            self.backend.set_shuffle(enabled).await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.set_shuffle(target.as_ref(), enabled).await?;
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => self.backend.set_shuffle(enabled).await?,
+            TransportRoute::Remote(target) => {
+                self.net.set_shuffle(target.as_ref(), enabled).await?;
+            }
         }
         self.playback.shuffle = enabled;
         self.emit_playback_changed();
@@ -834,11 +824,11 @@ where
 
     /// Sets repeat mode (`Off`, `Context`, `Track`).
     pub async fn set_repeat(&mut self, mode: RepeatMode) -> Result<(), SyncError> {
-        if self.sync_state == SyncState::LocalActive {
-            self.backend.set_repeat(mode).await?;
-        } else {
-            let target = self.preferred_playback_device_id();
-            self.net.set_repeat(target.as_ref(), mode).await?;
+        match self.resolve_transport_route()? {
+            TransportRoute::Local => self.backend.set_repeat(mode).await?,
+            TransportRoute::Remote(target) => {
+                self.net.set_repeat(target.as_ref(), mode).await?;
+            }
         }
         self.playback.repeat = mode;
         self.emit_playback_changed();
@@ -885,7 +875,6 @@ where
 
         // Subscribe before sending commands so no track_changed event can slip past.
         let mut rx = self.backend.subscribe();
-        self.suppressing_broadcasts = true;
 
         let drain_result: Result<(), SyncError> = async {
             self.backend.set_volume(0).await?;
@@ -909,10 +898,9 @@ where
         }
         .await;
 
-        // Deterministic cleanup: always restore volume and lift broadcast suppression.
+        // Deterministic cleanup: always restore volume.
         let _ = self.backend.set_volume(saved_volume).await;
         self.playback.volume_pct = saved_volume;
-        self.suppressing_broadcasts = false;
 
         match drain_result {
             Ok(()) => {
@@ -1131,13 +1119,27 @@ where
         Ok(())
     }
 
-    fn ensure_transfer_allowed(&self) -> Result<(), SyncError> {
+    fn ensure_not_transferring(&self) -> Result<(), SyncError> {
         if matches!(
             self.sync_state,
             SyncState::ClaimingLocal | SyncState::TransferringOut
         ) {
             return Err(SyncError::TransferInFlight);
         }
+        Ok(())
+    }
+
+    fn resolve_transport_route(&self) -> Result<TransportRoute, SyncError> {
+        self.ensure_not_transferring()?;
+        if self.sync_state == SyncState::LocalActive {
+            Ok(TransportRoute::Local)
+        } else {
+            Ok(TransportRoute::Remote(self.preferred_playback_device_id()))
+        }
+    }
+
+    fn ensure_transfer_allowed(&self) -> Result<(), SyncError> {
+        self.ensure_not_transferring()?;
         if let Some(last) = self.last_transfer_at
             && last.elapsed() < self.cfg.transfer_cooldown
         {
@@ -1208,13 +1210,11 @@ where
                 ),
             );
             self.sync_state = next;
-            if !self.suppressing_broadcasts {
-                self.emit_always(Event::SyncStateChanged {
-                    state: next,
-                    active_device_id: self.playback.active_device_id().cloned(),
-                    active_context_uri: self.playback.context_uri.clone(),
-                });
-            }
+            self.emit_always(Event::SyncStateChanged {
+                state: next,
+                active_device_id: self.playback.active_device_id().cloned(),
+                active_context_uri: self.playback.context_uri.clone(),
+            });
         }
     }
 
@@ -1290,20 +1290,21 @@ where
     }
 
     fn emit_playback_changed(&self) {
-        if !self.suppressing_broadcasts {
-            self.emit_always(Event::PlaybackChanged(Box::new(self.playback.clone())));
-        }
+        self.emit_always(Event::PlaybackChanged(Box::new(self.playback.clone())));
     }
 
     fn emit_queue_changed(&self) {
-        if !self.suppressing_broadcasts {
-            self.emit_always(Event::QueueChanged(self.queue.summary()));
-        }
+        self.emit_always(Event::QueueChanged(self.queue.summary()));
     }
 
     fn emit_always(&self, event: Event) {
         let _ = self.event_tx.send(event);
     }
+}
+
+enum TransportRoute {
+    Local,
+    Remote(Option<DeviceId>),
 }
 
 fn split_backend_queue(

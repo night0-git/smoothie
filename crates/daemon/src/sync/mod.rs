@@ -987,4 +987,102 @@ mod tests {
         assert_eq!(item.artists, hydrated.artists);
         assert_eq!(item.cover_url, hydrated.cover_url);
     }
+
+    #[tokio::test]
+    async fn claim_in_flight_gates_transport_and_syncs_clean_queue_on_switch_back() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        // Remote phone is active with an empty queue.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_ctx")),
+                item: Some(mk_track("t1")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert!(engine.queue().context_queue().is_empty());
+
+        // Claim local -> enters ClaimingLocal; transport commands mid-transfer fail fast
+        // with TransferInFlight instead of issuing Web API calls against the remote device.
+        engine.claim_local().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::ClaimingLocal);
+        assert!(matches!(
+            engine.next().await,
+            Err(SyncError::TransferInFlight)
+        ));
+        assert!(matches!(
+            engine.pause().await,
+            Err(SyncError::TransferInFlight)
+        ));
+        assert!(net.state.lock().unwrap().pauses.is_empty());
+
+        // Soloist pushes the restored context queue during ClaimingLocal -> synced cleanly.
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![
+                    BackendQueueItem {
+                        uid: "u1".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: mk_track("t2"),
+                    },
+                    BackendQueueItem {
+                        uid: "u2".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: mk_track("t3"),
+                    },
+                ],
+            }))
+            .await;
+        assert_eq!(engine.queue().context_queue().len(), 2);
+
+        // Confirm LocalActive: clean QueueChanged still updates, dirty local edits are preserved.
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::LocalActive);
+
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![BackendQueueItem {
+                    uid: "u3".to_owned(),
+                    source: BackendQueueSource::Context,
+                    track: mk_track("t4"),
+                }],
+            }))
+            .await;
+        assert_eq!(engine.queue().context_queue().len(), 1);
+        assert_eq!(
+            engine.queue().context_queue()[0].uri.as_str(),
+            "spotify:track:t4"
+        );
+
+        // Local edit marks queue dirty -> subsequent backend QueueChanged must not clobber it.
+        engine.queue_mut().insert_next(vec![mk_track("m1")]);
+        assert!(engine.queue().is_dirty());
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: Vec::new(),
+            }))
+            .await;
+        assert_eq!(engine.queue().manual_queue().len(), 1);
+        assert_eq!(engine.queue().context_queue().len(), 1);
+    }
 }
