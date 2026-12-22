@@ -151,7 +151,7 @@ pub async fn run_daemon_server<B, N>(
                 #[cfg(not(feature = "extras"))]
                 match msg {}
             }
-            ev = core.backend_rx.recv(), if backend_open => {
+            ev = core.recv_backend_event(), if backend_open => {
                 match ev {
                     Ok(backend_ev) => core.on_backend_event(backend_ev).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => {

@@ -209,10 +209,20 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct MockBackendState {
+        pauses: usize,
+        volumes: Vec<u8>,
+        queue_snapshot: BackendQueueSnapshot,
+        skip_tracks: Vec<TrackSummary>,
+        playback_snapshot: Option<BackendPlaybackSnapshot>,
+    }
+
     #[derive(Clone)]
     struct MockBackend {
         device_id: Option<DeviceId>,
         event_tx: broadcast::Sender<BackendEvent>,
+        state: Arc<Mutex<MockBackendState>>,
     }
 
     impl MockBackend {
@@ -225,6 +235,7 @@ mod tests {
             Self {
                 device_id: Some(DeviceId::from(device_id)),
                 event_tx,
+                state: Arc::new(Mutex::new(MockBackendState::default())),
             }
         }
     }
@@ -259,10 +270,22 @@ mod tests {
         }
 
         async fn pause(&self) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().pauses += 1;
             Ok(())
         }
 
         async fn skip_next(&self) -> Result<(), PlaybackError> {
+            let next_track = {
+                let mut st = self.state.lock().unwrap();
+                if st.skip_tracks.is_empty() {
+                    None
+                } else {
+                    Some(st.skip_tracks.remove(0))
+                }
+            };
+            if let Some(tr) = next_track {
+                let _ = self.event_tx.send(BackendEvent::TrackChanged(Some(tr)));
+            }
             Ok(())
         }
 
@@ -274,7 +297,9 @@ mod tests {
             Ok(())
         }
 
-        async fn set_volume(&self, _pct: u8) -> Result<(), PlaybackError> {
+        async fn set_volume(&self, pct: u8) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().volumes.push(pct);
+            let _ = self.event_tx.send(BackendEvent::VolumeChanged(pct));
             Ok(())
         }
 
@@ -287,11 +312,18 @@ mod tests {
         }
 
         async fn request_state(&self) -> Result<(), PlaybackError> {
+            if let Some(snapshot) = self.state.lock().unwrap().playback_snapshot.clone() {
+                let _ = self.event_tx.send(BackendEvent::PlaybackState(snapshot));
+            }
             Ok(())
         }
 
         async fn fetch_queue(&self, _limit: usize) -> Result<BackendQueueSnapshot, PlaybackError> {
-            Ok(BackendQueueSnapshot::default())
+            let snapshot = self.state.lock().unwrap().queue_snapshot.clone();
+            let _ = self
+                .event_tx
+                .send(BackendEvent::QueueChanged(snapshot.clone()));
+            Ok(snapshot)
         }
 
         async fn shutdown(&self) {}
@@ -304,6 +336,8 @@ mod tests {
         liked: Vec<StoredPlaylistTrack>,
         fetch_items_calls: usize,
         write_plan_calls: usize,
+        play_uris_calls: Vec<(Option<DeviceId>, Vec<TrackUri>, usize, u64)>,
+        play_uris_event_tx: Option<broadcast::Sender<BackendEvent>>,
         play_context_calls: Vec<(ContextUri, Option<protocol::Offset>, u64)>,
         remote_playback: Option<RemotePlayback>,
         volume_disallowed: bool,
@@ -381,11 +415,31 @@ mod tests {
 
         async fn play_uris(
             &self,
-            _device_id: Option<&DeviceId>,
-            _uris: &[TrackUri],
-            _offset: usize,
-            _position_ms: u64,
+            device_id: Option<&DeviceId>,
+            uris: &[TrackUri],
+            offset: usize,
+            position_ms: u64,
         ) -> Result<(), NetError> {
+            let tx = {
+                let mut st = self.state.lock().unwrap();
+                st.play_uris_calls
+                    .push((device_id.cloned(), uris.to_vec(), offset, position_ms));
+                st.play_uris_event_tx.clone()
+            };
+            if let Some(tx) = tx
+                && let Some(uri) = uris.get(offset)
+            {
+                let id = uri
+                    .as_str()
+                    .strip_prefix("spotify:track:")
+                    .unwrap_or(uri.as_str());
+                let _ = tx.send(BackendEvent::TrackChanged(Some(mk_track(
+                    id,
+                    id,
+                    "art_1",
+                    "Artist One",
+                ))));
+            }
             Ok(())
         }
 
@@ -2099,6 +2153,179 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn clear_external_queue_consumes_transients_on_the_daemon_event_stream() {
+        for confirm_restore in [true, false] {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                exercise_external_drain_over_ipc(confirm_restore),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn exercise_external_drain_over_ipc(confirm_restore: bool) {
+        use crate::playback::{BackendQueueItem, BackendQueueSource};
+        use crate::sync::SyncConfig;
+
+        let tag = if confirm_restore {
+            "drain-ok"
+        } else {
+            "drain-timeout"
+        };
+        let endpoint = temp_endpoint(tag);
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        if confirm_restore {
+            net.state.lock().unwrap().play_uris_event_tx = Some(backend.event_tx.clone());
+        }
+
+        let (shutdown_tx, _) = watch::channel(false);
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            sync: SyncConfig {
+                confirm_timeout: Duration::from_millis(100),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            Store::open_in_memory().unwrap(),
+            backend.clone(),
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let client = protocol::DaemonClient::connect_or_spawn(&protocol::ConnectOptions::new(
+            endpoint.clone(),
+            true,
+            false,
+            "drain-test",
+        ))
+        .await
+        .unwrap();
+        let (handle, mut events) = client.split();
+
+        let current = mk_track("current", "Current", "art_1", "Artist One");
+        let external = mk_track("external", "External", "art_1", "Artist One");
+        let manual = mk_track("manual", "Manual", "art_1", "Artist One");
+        let snapshot = BackendPlaybackSnapshot {
+            status: PlaybackStatus::Paused,
+            is_active: true,
+            context_uri: None,
+            item: Some(current.clone()),
+            position: Some(PositionAnchor {
+                position_ms: 20_000,
+                timestamp_ms: 0,
+                speed: 0.0,
+            }),
+            volume_pct: 65,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+        };
+        backend.state.lock().unwrap().playback_snapshot = Some(snapshot.clone());
+        backend
+            .event_tx
+            .send(BackendEvent::PlaybackState(snapshot))
+            .unwrap();
+        let queue = BackendQueueSnapshot {
+            previous: Vec::new(),
+            upcoming: vec![BackendQueueItem {
+                uid: "external_1".to_owned(),
+                source: BackendQueueSource::ExternalQueue,
+                track: external.clone(),
+            }],
+        };
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.queue_snapshot = queue.clone();
+            st.skip_tracks = vec![external.clone()];
+        }
+        backend
+            .event_tx
+            .send(BackendEvent::QueueChanged(queue))
+            .unwrap();
+        while !matches!(events.next().await.unwrap().1, Event::QueueChanged(q) if q.external_len == 1)
+        {
+        }
+
+        handle
+            .request(Command::QueueAppend {
+                uris: vec![manual.uri.clone()],
+            })
+            .await
+            .unwrap();
+
+        let result = handle.request(Command::QueueClearExternal).await;
+        if confirm_restore {
+            assert!(
+                matches!(result.unwrap().1, ResponseData::QueueSummary(q) if q.external_len == 0 && !q.dirty)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(protocol::ClientError::Daemon(
+                    IpcError::BackendUnavailable { detail }
+                )) if detail.contains("timed out")
+            ));
+        }
+
+        // A later volume push acts as a FIFO marker for every pending backend event.
+        backend
+            .event_tx
+            .send(BackendEvent::VolumeChanged(71))
+            .unwrap();
+        loop {
+            if let Event::PlaybackChanged(pb) = events.next().await.unwrap().1 {
+                assert_eq!(pb.item.as_ref().unwrap().uri, current.uri);
+                assert_ne!(pb.volume_pct, 0);
+                if pb.volume_pct == 71 {
+                    break;
+                }
+            }
+        }
+
+        let (_, ResponseData::Snapshot(state)) =
+            handle.request(Command::GetSnapshot).await.unwrap()
+        else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(state.queue.current.unwrap().uri, current.uri);
+        assert_eq!(state.queue.manual_len, 1);
+        assert_eq!(state.queue.external_len, 0);
+        assert_eq!(state.queue.dirty, !confirm_restore);
+        assert_eq!(backend.state.lock().unwrap().volumes, [0, 65]);
+        assert_eq!(backend.state.lock().unwrap().pauses, 1);
+        {
+            let net = net.state.lock().unwrap();
+            assert_eq!(net.play_uris_calls.len(), 1);
+            assert_eq!(net.play_uris_calls[0].1, [current.uri, manual.uri.clone()]);
+            assert_eq!(net.play_uris_calls[0].3, 20_000);
+        }
+
+        // Verify a subsequent natural track change still reconciles or flushes the queue.
+        backend
+            .event_tx
+            .send(BackendEvent::TrackChanged(Some(manual.clone())))
+            .unwrap();
+        while !matches!(
+            events.next().await.unwrap().1,
+            Event::QueueChanged(q) if q.current.as_ref().is_some_and(|t| t.uri == manual.uri)
+        ) {}
+        assert_eq!(
+            net.state.lock().unwrap().play_uris_calls.len(),
+            if confirm_restore { 1 } else { 2 }
+        );
+
+        handle.request(Command::ShutdownDaemon).await.unwrap();
+        server.await.unwrap();
         cleanup_endpoint(&endpoint);
     }
 }

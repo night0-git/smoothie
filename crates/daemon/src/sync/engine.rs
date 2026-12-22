@@ -7,14 +7,18 @@ use protocol::{
     PlaybackState, PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer, RepeatMode, SyncState,
     TrackSummary, TrackUri,
 };
-use tokio::sync::mpsc;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use crate::builder::{
     DIRECT_URI_PLAY_LIMIT, QueueBuilder, plan_naive_replace, track_matches_uri_or_relink,
     tracks_match_isrc, tracks_match_relink,
 };
 use crate::net::{NetClient, PriorityLane};
-use crate::playback::{BackendEvent, BackendQueueSource, PlaybackBackend};
+use crate::playback::{
+    BackendEvent, BackendPlaybackSnapshot, BackendQueueSource, PlaybackBackend, PlaybackError,
+};
 use crate::store::{ContextResumeWrite, NewSessionSnapshot, PersistedQueueItem};
 use crate::sync::state::{
     SyncConfig, SyncError, is_synthetic_webapi_context, now_epoch_ms, project_anchor_ms,
@@ -835,6 +839,256 @@ where
         Ok(())
     }
 
+    /// Drains immutable external Spotify `source: "queue"` entries on the active local
+    /// backend while muting volume and consuming transient backend events directly from
+    /// the daemon's shared `backend_rx` so they cannot replay into normal reconciliation.
+    ///
+    /// Returns the number of external queue entries drained.
+    pub async fn clear_external_queue(
+        &mut self,
+        backend_rx: &mut broadcast::Receiver<BackendEvent>,
+    ) -> Result<usize, SyncError> {
+        if self.sync_state != SyncState::LocalActive {
+            return Err(SyncError::NotLocalActive);
+        }
+
+        let live_queue = self.backend.fetch_queue(0).await?;
+        // Apply events that predate the mute (including the `fetch_queue` push itself) so
+        // they cannot satisfy a subsequent skip confirmation.
+        for _ in 0..backend_rx.len() {
+            match backend_rx.try_recv() {
+                Ok(event) => self.on_backend_event(event).await,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => return Err(PlaybackError::Disconnected.into()),
+                Err(TryRecvError::Lagged(_)) => {
+                    let _ = self.backend.request_state().await;
+                    return Err(PlaybackError::WebSocket(
+                        "missed backend events before drain".to_owned(),
+                    )
+                    .into());
+                }
+            }
+        }
+        if self.sync_state != SyncState::LocalActive {
+            return Err(SyncError::NotLocalActive);
+        }
+
+        let ext_count = live_queue
+            .upcoming
+            .iter()
+            .filter(|e| e.source == BackendQueueSource::ExternalQueue)
+            .count();
+        if ext_count == 0 {
+            self.queue.clear_external();
+            self.emit_queue_changed();
+            return Ok(0);
+        }
+
+        let local_id = self
+            .backend
+            .device_id()
+            .ok_or(SyncError::LocalDeviceUnavailable)?;
+        let saved_volume = self.playback.volume_pct;
+        let was_playing = matches!(
+            self.playback.status,
+            PlaybackStatus::Playing | PlaybackStatus::Buffering
+        );
+        let saved_pos_ms = self.projected_position_ms();
+        let mut restore_uris = self.queue.materialized_uris(DIRECT_URI_PLAY_LIMIT, false);
+        if restore_uris.is_empty()
+            && let Some(cur) = &self.playback.item
+        {
+            restore_uris.push(cur.uri.clone());
+        }
+
+        let mut all_skips_confirmed = false;
+        let drain_result: Result<(), SyncError> = async {
+            self.backend.set_volume(0).await?;
+            for _ in 0..ext_count {
+                self.backend.skip_next().await?;
+                self.wait_for_drain_confirmation(backend_rx, DrainWait::Skip)
+                    .await?;
+            }
+            all_skips_confirmed = true;
+
+            if let Some(target_uri) = restore_uris.first() {
+                self.net
+                    .play_uris(Some(&local_id), &restore_uris, 0, saved_pos_ms)
+                    .await?;
+                self.wait_for_drain_confirmation(backend_rx, DrainWait::RestoredTrack(target_uri))
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+
+        // A skip can auto-resume paused playback even when restoring the original track fails.
+        let pause_result = if !was_playing && self.sync_state == SyncState::LocalActive {
+            self.backend.pause().await
+        } else {
+            Ok(())
+        };
+        let unmute_result = self.backend.set_volume(saved_volume).await;
+
+        let expected_restore = if drain_result.is_ok() && pause_result.is_ok() {
+            restore_uris.first().map(|uri| (uri, was_playing))
+        } else {
+            None
+        };
+        let reconcile_result = self
+            .reconcile_after_drain(
+                backend_rx,
+                unmute_result.is_ok().then_some(saved_volume),
+                expected_restore,
+            )
+            .await;
+
+        let result = drain_result
+            .and(pause_result.map_err(SyncError::from))
+            .and(unmute_result.map_err(SyncError::from))
+            .and(reconcile_result);
+
+        if all_skips_confirmed {
+            // The external entries were consumed even if restoring playback failed; preserve
+            // pending local edits (`dirty`) unless the full restore succeeded.
+            self.queue.clear_external();
+            if result.is_ok() {
+                self.queue.mark_clean();
+            }
+            self.emit_queue_changed();
+        }
+        result.map(|()| ext_count)
+    }
+
+    async fn reconcile_after_drain(
+        &mut self,
+        backend_rx: &mut broadcast::Receiver<BackendEvent>,
+        expected_volume: Option<u8>,
+        expected_restore: Option<(&TrackUri, bool)>,
+    ) -> Result<(), SyncError> {
+        // Drain events queued before `request_state()` so a stale snapshot cannot satisfy cleanup.
+        let mut buffered = Ok(());
+        for _ in 0..backend_rx.len() {
+            match backend_rx.try_recv() {
+                Ok(event) => {
+                    if let Err(err) = self.route_drain_event(&mut DrainWait::Cleanup, event).await
+                        && buffered.is_ok()
+                    {
+                        buffered = Err(err);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Closed) => return Err(PlaybackError::Disconnected.into()),
+                Err(TryRecvError::Lagged(_)) => continue,
+            }
+        }
+        // Surface lifecycle errors (such as `Expired` or `Disconnected`) before checking state.
+        buffered?;
+        if self.sync_state != SyncState::LocalActive {
+            return Err(SyncError::NotLocalActive);
+        }
+
+        self.backend.request_state().await?;
+        let tracker = FinalStateTracker::new(expected_volume, expected_restore);
+        self.wait_for_drain_confirmation(backend_rx, DrainWait::FinalState(Box::new(tracker)))
+            .await
+    }
+
+    async fn wait_for_drain_confirmation(
+        &mut self,
+        backend_rx: &mut broadcast::Receiver<BackendEvent>,
+        mut wait: DrainWait<'_>,
+    ) -> Result<(), SyncError> {
+        let deadline = TokioInstant::now() + self.cfg.confirm_timeout;
+        loop {
+            let received = timeout_at(deadline, backend_rx.recv()).await.map_err(|_| {
+                PlaybackError::Timeout("waiting for external queue drain confirmation".to_owned())
+            })?;
+            let event = match received {
+                Ok(event) => event,
+                Err(RecvError::Closed) => return Err(PlaybackError::Disconnected.into()),
+                Err(RecvError::Lagged(_)) => {
+                    return Err(PlaybackError::WebSocket(
+                        "missed backend events during drain".to_owned(),
+                    )
+                    .into());
+                }
+            };
+            if self.route_drain_event(&mut wait, event).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn route_drain_event(
+        &mut self,
+        wait: &mut DrainWait<'_>,
+        event: BackendEvent,
+    ) -> Result<bool, SyncError> {
+        match (&event, &mut *wait) {
+            (BackendEvent::Expired, _) => {
+                self.on_backend_event(event).await;
+                return Err(PlaybackError::Expired.into());
+            }
+            (BackendEvent::Disconnected { .. }, _) => {
+                self.on_backend_event(event).await;
+                return Err(PlaybackError::Disconnected.into());
+            }
+            (BackendEvent::DeviceChanged { is_active: false }, _) => {
+                self.on_backend_event(event).await;
+                return Err(SyncError::NotLocalActive);
+            }
+            (BackendEvent::PlaybackState(s), _) if !s.is_active => {
+                self.on_backend_event(event).await;
+                return Err(SyncError::NotLocalActive);
+            }
+            (BackendEvent::CommandFailed { command, message }, _)
+                if matches!(
+                    command.as_str(),
+                    "skip_next" | "set_volume" | "pause" | "get_state"
+                ) =>
+            {
+                return Err(PlaybackError::WebSocket(format!("{command}: {message}")).into());
+            }
+            (BackendEvent::TrackChanged(_), DrainWait::Skip) => return Ok(true),
+            (BackendEvent::TrackChanged(Some(t)), DrainWait::RestoredTrack(uri))
+                if track_matches_uri_or_relink(t, uri) =>
+            {
+                return Ok(true);
+            }
+            (BackendEvent::PlaybackState(s), DrainWait::RestoredTrack(uri))
+                if s.item
+                    .as_ref()
+                    .is_some_and(|t| track_matches_uri_or_relink(t, uri)) =>
+            {
+                return Ok(true);
+            }
+            (
+                BackendEvent::PlaybackState(_)
+                | BackendEvent::VolumeChanged(_)
+                | BackendEvent::PlaybackStatusChanged(_)
+                | BackendEvent::TrackChanged(_),
+                DrainWait::FinalState(tracker),
+            ) => {
+                if let Some(final_snap) = tracker.observe(event) {
+                    self.on_backend_event(BackendEvent::PlaybackState(final_snap))
+                        .await;
+                    return Ok(true);
+                }
+            }
+            (
+                BackendEvent::Ready { .. }
+                | BackendEvent::AuthState { .. }
+                | BackendEvent::DeviceChanged { .. }
+                | BackendEvent::OptionsChanged { .. }
+                | BackendEvent::CommandFailed { .. },
+                _,
+            ) => self.on_backend_event(event).await,
+            _ => {}
+        }
+        Ok(false)
+    }
+
     async fn claim_synthetic_webapi_context(&mut self) -> Result<(), SyncError> {
         let local_id = self
             .backend
@@ -1126,6 +1380,108 @@ where
 enum TransportRoute {
     Local,
     Remote(Option<DeviceId>),
+}
+
+enum DrainWait<'a> {
+    Skip,
+    RestoredTrack(&'a TrackUri),
+    Cleanup,
+    FinalState(Box<FinalStateTracker<'a>>),
+}
+
+/// Reconciles the post-drain `get_state` snapshot with incremental `VolumeChanged`,
+/// `PlaybackStatusChanged`, and `TrackChanged` pushes so async cleanup commands or
+/// `Buffering` playback transitions do not cause spurious drain timeouts.
+struct FinalStateTracker<'a> {
+    expected_volume: Option<u8>,
+    expected_restore: Option<(&'a TrackUri, bool)>,
+    pending_snapshot: Option<BackendPlaybackSnapshot>,
+    confirmed_volume: Option<u8>,
+    confirmed_status: Option<PlaybackStatus>,
+    confirmed_track: Option<TrackSummary>,
+}
+
+impl<'a> FinalStateTracker<'a> {
+    fn new(expected_volume: Option<u8>, expected_restore: Option<(&'a TrackUri, bool)>) -> Self {
+        Self {
+            expected_volume,
+            expected_restore,
+            pending_snapshot: None,
+            confirmed_volume: None,
+            confirmed_status: None,
+            confirmed_track: None,
+        }
+    }
+
+    fn observe(&mut self, event: BackendEvent) -> Option<BackendPlaybackSnapshot> {
+        match event {
+            BackendEvent::PlaybackState(mut state) => {
+                if let Some(vol) = self.confirmed_volume {
+                    state.volume_pct = vol;
+                }
+                if let Some(status) = self.confirmed_status {
+                    state.status = status;
+                }
+                if let Some(track) = &self.confirmed_track {
+                    state.item = Some(track.clone());
+                }
+                self.pending_snapshot = Some(state);
+            }
+            BackendEvent::VolumeChanged(vol)
+                if self.expected_volume.is_none_or(|expected| vol == expected) =>
+            {
+                self.confirmed_volume = Some(vol);
+                if let Some(snap) = self.pending_snapshot.as_mut() {
+                    snap.volume_pct = vol;
+                }
+            }
+            BackendEvent::PlaybackStatusChanged(status)
+                if self
+                    .expected_restore
+                    .is_none_or(|(_, playing)| status_matches_expected(status, playing)) =>
+            {
+                self.confirmed_status = Some(status);
+                if let Some(snap) = self.pending_snapshot.as_mut() {
+                    snap.status = status;
+                }
+            }
+            BackendEvent::TrackChanged(Some(track))
+                if self
+                    .expected_restore
+                    .is_none_or(|(uri, _)| track_matches_uri_or_relink(&track, uri)) =>
+            {
+                self.confirmed_track = Some(track.clone());
+                if let Some(snap) = self.pending_snapshot.as_mut() {
+                    snap.item = Some(track);
+                }
+            }
+            _ => {}
+        }
+
+        let ready = self.pending_snapshot.as_ref().is_some_and(|snap| {
+            self.expected_volume
+                .is_none_or(|pct| snap.volume_pct == pct)
+                && self.expected_restore.is_none_or(|(uri, playing)| {
+                    snap.item
+                        .as_ref()
+                        .is_some_and(|track| track_matches_uri_or_relink(track, uri))
+                        && status_matches_expected(snap.status, playing)
+                })
+        });
+        if ready {
+            self.pending_snapshot.take()
+        } else {
+            None
+        }
+    }
+}
+
+fn status_matches_expected(status: PlaybackStatus, expected_playing: bool) -> bool {
+    if expected_playing {
+        matches!(status, PlaybackStatus::Playing | PlaybackStatus::Buffering)
+    } else {
+        status == PlaybackStatus::Paused
+    }
 }
 
 fn split_backend_queue(

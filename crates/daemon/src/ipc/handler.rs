@@ -1,7 +1,5 @@
 //! Single-owner daemon state actor and typed `Command` router.
 
-mod queue_drain;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,7 +34,7 @@ pub(crate) struct DaemonCore<B, N> {
     store: Store,
     stages: StageManager,
     sync: SyncEngine<B, N>,
-    pub(super) backend_rx: broadcast::Receiver<BackendEvent>,
+    backend_rx: broadcast::Receiver<BackendEvent>,
     sync_event_rx: mpsc::UnboundedReceiver<Event>,
     net: N,
     #[cfg(feature = "extras")]
@@ -201,6 +199,13 @@ where
             let health = self.health_telemetry().await;
             self.emit_event(Event::HealthChanged(health));
         }
+    }
+
+    /// Receives the next `BackendEvent` from the shared backend broadcast receiver.
+    pub(crate) async fn recv_backend_event(
+        &mut self,
+    ) -> Result<BackendEvent, broadcast::error::RecvError> {
+        self.backend_rx.recv().await
     }
 
     /// Requests a fresh playback snapshot from the backend after event buffer lag.
@@ -519,11 +524,30 @@ where
                 self.emit_event(Event::QueueChanged(summary.clone()));
                 Ok(ResponseData::QueueSummary(summary))
             }
-            Command::QueueClearExternal => self
-                .clear_external_queue()
-                .await
-                .map(|_| ResponseData::QueueSummary(self.sync.queue().summary()))
-                .map_err(map_sync_err),
+            Command::QueueClearExternal => {
+                let prev_health = (
+                    self.sync.backend().is_connected(),
+                    self.sync.backend().device_id(),
+                    self.sync.backend().expires_in_days(),
+                );
+                let res = self
+                    .sync
+                    .clear_external_queue(&mut self.backend_rx)
+                    .await
+                    .map(|_| ResponseData::QueueSummary(self.sync.queue().summary()))
+                    .map_err(map_sync_err);
+                let next_health = (
+                    self.sync.backend().is_connected(),
+                    self.sync.backend().device_id(),
+                    self.sync.backend().expires_in_days(),
+                );
+                if next_health != prev_health {
+                    self.drain_sync_events();
+                    let health = self.health_telemetry().await;
+                    self.emit_event(Event::HealthChanged(health));
+                }
+                res
+            }
             Command::QueueUndo => match self.sync.queue_mut().undo() {
                 Ok(summary) => {
                     self.emit_event(Event::QueueChanged(summary.clone()));
