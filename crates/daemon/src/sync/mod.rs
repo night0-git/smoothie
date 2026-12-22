@@ -66,6 +66,7 @@ mod tests {
         volumes: Vec<u8>,
         queue_snapshot: BackendQueueSnapshot,
         skip_tracks: Vec<TrackSummary>,
+        playback_snapshot: Option<BackendPlaybackSnapshot>,
     }
 
     #[derive(Clone)]
@@ -156,6 +157,7 @@ mod tests {
 
         async fn set_volume(&self, pct: u8) -> Result<(), PlaybackError> {
             self.state.lock().unwrap().volumes.push(pct);
+            let _ = self.event_tx.send(BackendEvent::VolumeChanged(pct));
             Ok(())
         }
 
@@ -168,11 +170,18 @@ mod tests {
         }
 
         async fn request_state(&self) -> Result<(), PlaybackError> {
+            if let Some(snapshot) = self.state.lock().unwrap().playback_snapshot.clone() {
+                let _ = self.event_tx.send(BackendEvent::PlaybackState(snapshot));
+            }
             Ok(())
         }
 
         async fn fetch_queue(&self, _limit: usize) -> Result<BackendQueueSnapshot, PlaybackError> {
-            Ok(self.state.lock().unwrap().queue_snapshot.clone())
+            let snapshot = self.state.lock().unwrap().queue_snapshot.clone();
+            let _ = self
+                .event_tx
+                .send(BackendEvent::QueueChanged(snapshot.clone()));
+            Ok(snapshot)
         }
 
         async fn shutdown(&self) {}
@@ -186,7 +195,6 @@ mod tests {
         pauses: Vec<Option<DeviceId>>,
         created_playlists: usize,
         write_plans: usize,
-        fail_next_play_uris: bool,
     }
 
     #[derive(Clone)]
@@ -258,13 +266,6 @@ mod tests {
         ) -> Result<(), NetError> {
             {
                 let mut st = self.state.lock().unwrap();
-                if st.fail_next_play_uris {
-                    st.fail_next_play_uris = false;
-                    return Err(NetError::Api {
-                        status: 502,
-                        message: "simulated error".to_owned(),
-                    });
-                }
                 st.play_uris_calls
                     .push((device_id.cloned(), uris.to_vec(), offset, position_ms));
             }
@@ -728,102 +729,178 @@ mod tests {
         assert_eq!(net.state.lock().unwrap().write_plans, 2);
     }
 
+    impl crate::ipc::NetRuntime for MockNet {
+        async fn is_authenticated(&self) -> bool {
+            false
+        }
+        fn telemetry_snapshot(&self) -> crate::net::NetTelemetrySnapshot {
+            Default::default()
+        }
+        async fn start_oauth_login(
+            &self,
+            _: String,
+            _: String,
+        ) -> Result<(String, tokio::task::JoinHandle<Result<(), NetError>>), NetError> {
+            unreachable!("queue tests use an already active synthetic backend")
+        }
+    }
+
     #[tokio::test]
-    async fn clear_external_queue_mutes_drains_restores_and_suppresses_transients() {
+    async fn clear_external_queue_consumes_transients_on_the_daemon_event_stream() {
+        for confirm_restore in [true, false] {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                exercise_external_drain(confirm_restore),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn exercise_external_drain(confirm_restore: bool) {
+        use crate::ipc::{DaemonConfig, run_daemon_server};
+        use protocol::{
+            Command, ConnectOptions, DaemonClient, Endpoint, IpcListener, ResponseData,
+        };
+        let name = format!("smoothie-drain-{}-{confirm_restore}", std::process::id());
+        #[cfg(unix)]
+        let endpoint = Endpoint::UnixSocket(std::env::temp_dir().join(name).join("ipc.sock"));
+        #[cfg(windows)]
+        let endpoint = Endpoint::NamedPipe(format!(r"\\.\pipe\{name}"));
+        let listener = IpcListener::bind(&endpoint).unwrap();
         let backend = MockBackend::new("local-dev");
-        let net = MockNet::new(Some(backend.event_tx.clone()));
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-        let mut engine = SyncEngine::new(
-            backend.clone(),
-            net.clone(),
-            SyncConfig {
-                transfer_cooldown: Duration::ZERO,
-                confirm_timeout: Duration::from_secs(2),
+        let net = MockNet::new(confirm_restore.then(|| backend.event_tx.clone()));
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let cfg = DaemonConfig {
+            sync: SyncConfig {
+                confirm_timeout: Duration::from_millis(100),
                 ..Default::default()
             },
-            None,
-            ev_tx,
-        );
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            crate::store::Store::open_in_memory().unwrap(),
+            backend.clone(),
+            net.clone(),
+            cfg,
+            shutdown,
+        ));
+        let client = DaemonClient::connect_or_spawn(&ConnectOptions::new(
+            endpoint.clone(),
+            true,
+            false,
+            "drain-test",
+        ))
+        .await
+        .unwrap();
+        let (handle, mut events) = client.split();
+        let current = mk_track("current");
+        let external = mk_track("external");
+        let manual = mk_track("manual");
+        let snapshot = BackendPlaybackSnapshot {
+            status: PlaybackStatus::Paused,
+            is_active: true,
+            context_uri: None,
+            item: Some(current.clone()),
+            position: Some(PositionAnchor {
+                position_ms: 20_000,
+                timestamp_ms: 0,
+                speed: 0.0,
+            }),
+            volume_pct: 65,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+        };
+        backend.state.lock().unwrap().playback_snapshot = Some(snapshot.clone());
+        backend
+            .event_tx
+            .send(BackendEvent::PlaybackState(snapshot))
+            .unwrap();
+        let queue = BackendQueueSnapshot {
+            previous: vec![],
+            upcoming: vec![BackendQueueItem {
+                uid: "external_1".into(),
+                source: BackendQueueSource::ExternalQueue,
+                track: external.clone(),
+            }],
+        };
+        backend.set_queue_snapshot(queue.clone());
+        backend.set_skip_tracks(vec![external.clone()]);
+        backend
+            .event_tx
+            .send(BackendEvent::QueueChanged(queue))
+            .unwrap();
+        while !matches!(events.next().await.unwrap().1, Event::QueueChanged(q) if q.external_len == 1)
+        {
+        }
+        handle
+            .request(Command::QueueAppend {
+                uris: vec![manual.uri.clone()],
+            })
+            .await
+            .unwrap();
 
-        let cur = mk_track("cur");
-        let e1 = mk_track("ext1");
-        let e2 = mk_track("ext2");
-        backend.set_queue_snapshot(BackendQueueSnapshot {
-            previous: Vec::new(),
-            upcoming: vec![
-                BackendQueueItem {
-                    uid: "u1".to_owned(),
-                    source: BackendQueueSource::ExternalQueue,
-                    track: e1.clone(),
-                },
-                BackendQueueItem {
-                    uid: "u2".to_owned(),
-                    source: BackendQueueSource::ExternalQueue,
-                    track: e2.clone(),
-                },
-            ],
-        });
-        backend.set_skip_tracks(vec![e1.clone(), e2.clone()]);
+        let result = handle.request(Command::QueueClearExternal).await;
+        if confirm_restore {
+            assert!(
+                matches!(result.unwrap().1, ResponseData::QueueSummary(q) if q.external_len == 0 && !q.dirty)
+            );
+        } else {
+            assert!(
+                matches!(result, Err(protocol::ClientError::Daemon(protocol::IpcError::BackendUnavailable { detail })) if detail.contains("timed out"))
+            );
+        }
 
-        engine
-            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
-                status: PlaybackStatus::Playing,
-                is_active: true,
-                context_uri: None,
-                item: Some(cur.clone()),
-                position: Some(PositionAnchor {
-                    position_ms: 20_000,
-                    timestamp_ms: 0,
-                    speed: 0.0,
-                }),
-                volume_pct: 65,
-                shuffle: false,
-                repeat: RepeatMode::Off,
-            }))
-            .await;
-        engine.queue_mut().sync_from_remote(
-            None,
-            Some(cur.clone()),
-            vec![e1.clone(), e2.clone()],
-            vec![mk_track("c1")],
-        );
-        let _ = drain_events(&mut ev_rx);
-
-        let drained = engine.clear_external_queue().await.unwrap();
-        assert_eq!(drained, 2);
-        assert_eq!(backend.state.lock().unwrap().skip_nexts, 2);
-        assert_eq!(backend.state.lock().unwrap().volumes, vec![0, 65]);
-        assert_eq!(engine.queue().external_queue().len(), 0);
-        assert_eq!(engine.playback_state().volume_pct, 65);
-
-        let emitted = drain_events(&mut ev_rx);
-        // Zero transient ext1/ext2 tracks should ever appear in broadcast events.
-        for ev in &emitted {
-            if let Event::PlaybackChanged(pb) = ev {
-                let uri = pb.item.as_ref().map(|t| t.uri.as_str());
-                assert_ne!(uri, Some("spotify:track:ext1"));
-                assert_ne!(uri, Some("spotify:track:ext2"));
+        // A later volume push is a FIFO marker for every pending backend event.
+        backend
+            .event_tx
+            .send(BackendEvent::VolumeChanged(71))
+            .unwrap();
+        loop {
+            if let Event::PlaybackChanged(pb) = events.next().await.unwrap().1 {
+                assert_eq!(pb.item.as_ref().unwrap().uri, current.uri);
+                assert_ne!(pb.volume_pct, 0);
+                if pb.volume_pct == 71 {
+                    break;
+                }
             }
         }
-        assert!(emitted.iter().any(|e| matches!(
-            e,
-            Event::QueueChanged(q) if q.external_len == 0
-        )));
+        let (_, ResponseData::Snapshot(state)) =
+            handle.request(Command::GetSnapshot).await.unwrap()
+        else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(state.queue.current.unwrap().uri, current.uri);
+        assert_eq!(state.queue.manual_len, 1);
+        assert_eq!(state.queue.external_len, 0);
+        assert_eq!(state.queue.dirty, !confirm_restore);
+        assert_eq!(backend.state.lock().unwrap().volumes, [0, 65]);
+        assert_eq!(backend.state.lock().unwrap().pauses, 1);
+        {
+            let net = net.state.lock().unwrap();
+            assert_eq!(net.play_uris_calls.len(), 1);
+            assert_eq!(net.play_uris_calls[0].1, [current.uri, manual.uri.clone()]);
+            assert_eq!(net.play_uris_calls[0].3, 20_000);
+        }
 
-        // Even when restore fails, volume must be restored deterministically.
-        backend.set_skip_tracks(vec![e1.clone()]);
-        backend.set_queue_snapshot(BackendQueueSnapshot {
-            previous: Vec::new(),
-            upcoming: vec![BackendQueueItem {
-                uid: "u3".to_owned(),
-                source: BackendQueueSource::ExternalQueue,
-                track: e1,
-            }],
-        });
-        net.state.lock().unwrap().fail_next_play_uris = true;
-        backend.state.lock().unwrap().volumes.clear();
-        assert!(engine.clear_external_queue().await.is_err());
-        assert_eq!(backend.state.lock().unwrap().volumes, vec![0, 65]);
+        backend
+            .event_tx
+            .send(BackendEvent::TrackChanged(Some(manual.clone())))
+            .unwrap();
+        while !matches!(events.next().await.unwrap().1, Event::QueueChanged(q) if q.current.as_ref().is_some_and(|t| t.uri == manual.uri))
+        {
+        }
+        assert_eq!(
+            net.state.lock().unwrap().play_uris_calls.len(),
+            if confirm_restore { 1 } else { 2 }
+        );
+        handle.request(Command::ShutdownDaemon).await.unwrap();
+        server.await.unwrap();
+        #[cfg(unix)]
+        if let Endpoint::UnixSocket(path) = endpoint {
+            let _ = std::fs::remove_dir(path.parent().unwrap());
+        }
     }
 
     #[tokio::test]

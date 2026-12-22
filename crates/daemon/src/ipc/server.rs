@@ -63,7 +63,6 @@ pub async fn run_daemon_server<B, N>(
     let mut extras_rx = ();
     let (actor_tx, mut actor_rx) = mpsc::unbounded_channel::<ActorReq>();
 
-    let mut backend_rx = backend.subscribe();
     let mut core = DaemonCore::new(
         store,
         backend,
@@ -152,7 +151,7 @@ pub async fn run_daemon_server<B, N>(
                 #[cfg(not(feature = "extras"))]
                 match msg {}
             }
-            ev = backend_rx.recv(), if backend_open => {
+            ev = core.backend_rx.recv(), if backend_open => {
                 match ev {
                     Ok(backend_ev) => core.on_backend_event(backend_ev).await,
                     Err(broadcast::error::RecvError::Lagged(_)) => {

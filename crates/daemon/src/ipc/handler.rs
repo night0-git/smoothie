@@ -1,5 +1,7 @@
 //! Single-owner daemon state actor and typed `Command` router.
 
+mod queue_drain;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,6 +36,7 @@ pub(crate) struct DaemonCore<B, N> {
     store: Store,
     stages: StageManager,
     sync: SyncEngine<B, N>,
+    pub(super) backend_rx: broadcast::Receiver<BackendEvent>,
     sync_event_rx: mpsc::UnboundedReceiver<Event>,
     net: N,
     #[cfg(feature = "extras")]
@@ -72,6 +75,7 @@ where
         let scratch_id = store.get_scratch_playlist_id().ok().flatten();
         let last_completed_ms = store.get_last_library_sync_ms().ok().flatten();
         let (sync_event_tx, sync_event_rx) = mpsc::unbounded_channel();
+        let backend_rx = backend.subscribe();
         let sync = SyncEngine::new(
             backend,
             net.clone(),
@@ -88,6 +92,7 @@ where
             stages: StageManager::new(),
             sync,
             sync_event_rx,
+            backend_rx,
             net,
             #[cfg(feature = "extras")]
             extras,
@@ -515,7 +520,6 @@ where
                 Ok(ResponseData::QueueSummary(summary))
             }
             Command::QueueClearExternal => self
-                .sync
                 .clear_external_queue()
                 .await
                 .map(|_| ResponseData::QueueSummary(self.sync.queue().summary()))
