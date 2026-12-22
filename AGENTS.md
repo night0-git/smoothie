@@ -41,3 +41,4 @@ Minimal, reliable desktop Spotify client in **Rust** for Linux and Windows, focu
   - Explain design rationale directly in source comments rather than citing internal benchmarks or informal feature nicknames; use lowercase concepts or exact Rust type names (`QueueBuilder`, `PlaylistStage`).
   - Do not introduce unverified catalog or protocol heuristics; verify external API behavior against official Spotify developer documentation and link reference docs in protocol modules.
   - Prefer deterministic state-gated control over fixed timers or sleep windows, extract named constants instead of magic numbers, and keep conversions and matchers on their owning types.
+  - **Verify GUI bugs with `smoothie-ctl` first:** Always reproduce and verify bugs reported from a GUI frontend directly via `smoothie-ctl` (and `SMOOTHIE_LOG=debug smoothied`) before attributing them to `crates/daemon` or modifying backend code.
