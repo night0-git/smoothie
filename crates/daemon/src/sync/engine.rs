@@ -243,8 +243,10 @@ where
                 logged_in,
                 is_active,
             } => {
+                let session_dropped = self.backend_logged_in && !logged_in;
+                let unpaired = !logged_in && !self.backend.has_saved_credentials();
                 self.backend_logged_in = logged_in || is_active;
-                if !logged_in {
+                if session_dropped || unpaired {
                     self.emit_always(Event::Notice {
                         level: NoticeLevel::Warning,
                         code: NoticeCode::AuthRequired,
@@ -731,7 +733,8 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.pause().await?;
         } else {
-            self.net.pause(self.playback.active_device_id()).await?;
+            let target = self.preferred_playback_device_id();
+            self.net.pause(target.as_ref()).await?;
         }
         Ok(())
     }
@@ -741,7 +744,8 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.resume().await?;
         } else {
-            self.net.resume(self.playback.active_device_id()).await?;
+            let target = self.preferred_playback_device_id();
+            self.net.resume(target.as_ref()).await?;
         }
         Ok(())
     }
@@ -765,9 +769,8 @@ where
             }
             self.backend.skip_next().await?;
         } else {
-            self.net
-                .next_track(self.playback.active_device_id())
-                .await?;
+            let target = self.preferred_playback_device_id();
+            self.net.next_track(target.as_ref()).await?;
         }
         Ok(())
     }
@@ -782,9 +785,8 @@ where
             }
             self.backend.skip_prev().await?;
         } else {
-            self.net
-                .prev_track(self.playback.active_device_id())
-                .await?;
+            let target = self.preferred_playback_device_id();
+            self.net.prev_track(target.as_ref()).await?;
         }
         Ok(())
     }
@@ -794,9 +796,8 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.seek(position_ms).await?;
         } else {
-            self.net
-                .seek(self.playback.active_device_id(), position_ms)
-                .await?;
+            let target = self.preferred_playback_device_id();
+            self.net.seek(target.as_ref(), position_ms).await?;
         }
         let anchor = self.anchor_now(position_ms);
         self.playback.position = Some(anchor);
@@ -812,9 +813,8 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.set_volume(clamped).await?;
         } else {
-            self.net
-                .set_volume(self.playback.active_device_id(), clamped)
-                .await?;
+            let target = self.preferred_playback_device_id();
+            self.net.set_volume(target.as_ref(), clamped).await?;
         }
         Ok(())
     }
@@ -824,9 +824,8 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.set_shuffle(enabled).await?;
         } else {
-            self.net
-                .set_shuffle(self.playback.active_device_id(), enabled)
-                .await?;
+            let target = self.preferred_playback_device_id();
+            self.net.set_shuffle(target.as_ref(), enabled).await?;
         }
         self.playback.shuffle = enabled;
         self.emit_playback_changed();
@@ -838,9 +837,8 @@ where
         if self.sync_state == SyncState::LocalActive {
             self.backend.set_repeat(mode).await?;
         } else {
-            self.net
-                .set_repeat(self.playback.active_device_id(), mode)
-                .await?;
+            let target = self.preferred_playback_device_id();
+            self.net.set_repeat(target.as_ref(), mode).await?;
         }
         self.playback.repeat = mode;
         self.emit_playback_changed();

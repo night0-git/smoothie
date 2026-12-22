@@ -32,7 +32,9 @@ use crate::playback::backend::{
 pub const SOLOIST_EXPIRED_EXIT_CODE: i32 = 10;
 
 const LISTENING_LINE: &str = "websocket server listening on ";
-const REGISTERED_LINE: &str = "hm://connect-state/v1/cluster";
+const REGISTERED_CLUSTER_LINE: &str = "hm://connect-state/v1/cluster";
+const REGISTERED_CONNECTIVITY_LINE: &str =
+    "ConnectConnectivityListener: received new_connection_id";
 const INVALID_API_KEY_MARKER: &str = "make sure the API key is valid";
 const RECENT_STDIO_LINES: usize = 8;
 const STDIO_DRAIN_GRACE: Duration = Duration::from_millis(200);
@@ -151,11 +153,49 @@ struct SoloistRuntime {
     device_id: RwLock<Option<DeviceId>>,
     expires_in_days: RwLock<Option<i32>>,
     connected: AtomicBool,
+    /// True once Soloist has registered with Spotify Connect (dealer/cluster) and its
+    /// `device_id` can be targeted by Web API playback commands.
     registered: AtomicBool,
+    /// True once Soloist's WS `auth_state` reports an authenticated Spotify session
+    /// (occurs before Connect registration finishes).
+    logged_in: AtomicBool,
     cmd_tx: mpsc::UnboundedSender<Value>,
     event_tx: broadcast::Sender<BackendEvent>,
     child: Mutex<Option<Child>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl SoloistRuntime {
+    /// Updates auth/registration flags from an incoming Soloist WS event and fetches
+    /// `get_state` once Soloist transitions into a logged-in session.
+    fn observe_ws_event(&self, event: &BackendEvent) {
+        if let BackendEvent::AuthState {
+            logged_in,
+            is_active,
+        } = event
+        {
+            let now_logged_in = *logged_in || *is_active;
+            let just_logged_in =
+                !self.logged_in.swap(now_logged_in, Ordering::AcqRel) && now_logged_in;
+            if just_logged_in {
+                let _ = self.cmd_tx.send(json!({ "command": "get_state" }));
+            }
+        }
+        if matches!(
+            event,
+            BackendEvent::DeviceChanged { is_active: true }
+                | BackendEvent::AuthState {
+                    is_active: true,
+                    ..
+                }
+                | BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                    is_active: true,
+                    ..
+                })
+        ) {
+            self.registered.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Primary playback backend managing a Soloist child process over one persistent WebSocket.
@@ -166,8 +206,11 @@ pub struct SoloistBackend {
 
 impl SoloistBackend {
     /// Spawns Soloist, discovers its local WS port and stderr `device_id`, and connects the
-    /// persistent multiplexed WebSocket stream.
-    pub async fn start(cfg: SoloistConfig) -> Result<Self, PlaybackError> {
+    /// persistent multiplexed WebSocket stream publishing directly into `event_tx`.
+    pub async fn start(
+        cfg: SoloistConfig,
+        event_tx: broadcast::Sender<BackendEvent>,
+    ) -> Result<Self, PlaybackError> {
         let bin = resolve_soloist_bin(cfg.soloist_bin.as_deref())?;
         fs::create_dir_all(&cfg.data_dir)?;
         fs::create_dir_all(&cfg.cache_dir)?;
@@ -216,7 +259,6 @@ impl SoloistBackend {
             .map_err(|e| PlaybackError::SpawnFailed(format!("{}: {e}", bin.display())))?;
 
         let listening = Arc::new(Notify::new());
-        let (event_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Value>();
 
         let stdout = child.stdout.take();
@@ -228,6 +270,7 @@ impl SoloistBackend {
             expires_in_days: RwLock::new(None),
             connected: AtomicBool::new(false),
             registered: AtomicBool::new(false),
+            logged_in: AtomicBool::new(false),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),
@@ -302,11 +345,7 @@ impl SoloistBackend {
         *rt.child.lock().await = Some(child);
         *rt.tasks.lock().await = spawned_tasks;
 
-        let backend = Self { rt };
-        // Query auth and full state once on connect; subsequent updates arrive via pushes.
-        backend.send_raw(json!({ "command": "get_auth_state" }))?;
-        backend.send_raw(json!({ "command": "get_state" }))?;
-        Ok(backend)
+        Ok(Self { rt })
     }
 
     /// Connects directly to an existing Soloist-compatible WebSocket endpoint without spawning a
@@ -324,6 +363,7 @@ impl SoloistBackend {
             expires_in_days: RwLock::new(expires_in_days),
             connected: AtomicBool::new(false),
             registered: AtomicBool::new(true),
+            logged_in: AtomicBool::new(false),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),
@@ -334,8 +374,7 @@ impl SoloistBackend {
         rt.tasks.lock().await.push(ws_task);
 
         let backend = Self { rt };
-        backend.send_raw(json!({ "command": "get_auth_state" }))?;
-        backend.send_raw(json!({ "command": "get_state" }))?;
+        backend.request_state().await?;
         Ok(backend)
     }
 
@@ -365,6 +404,13 @@ impl PlaybackBackend for SoloistBackend {
 
     fn is_registered(&self) -> bool {
         self.rt.connected.load(Ordering::Acquire) && self.rt.registered.load(Ordering::Acquire)
+    }
+
+    fn has_saved_credentials(&self) -> bool {
+        self.rt
+            .data_dir
+            .as_deref()
+            .is_some_and(has_soloist_user_dir)
     }
 
     fn apply_settings(&self, settings: &PlaybackSettings) {
@@ -432,7 +478,13 @@ impl PlaybackBackend for SoloistBackend {
     }
 
     async fn request_state(&self) -> Result<(), PlaybackError> {
-        self.send_raw(json!({ "command": "get_state" }))
+        if self.rt.logged_in.load(Ordering::Acquire) {
+            self.send_raw(json!({ "command": "get_state" }))
+        } else {
+            // Soloist opens its WS before finishing login; `spawn_ws_loop` automatically sends
+            // `get_state` once `auth_state` reports `logged_in: true`.
+            self.send_raw(json!({ "command": "get_auth_state" }))
+        }
     }
 
     async fn fetch_queue(&self, limit: usize) -> Result<BackendQueueSnapshot, PlaybackError> {
@@ -674,7 +726,7 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
         if line.contains(LISTENING_LINE) {
             listening.notify_waiters();
         }
-        if line.contains(REGISTERED_LINE) {
+        if is_connect_registered_line(&line) {
             rt.registered.store(true, Ordering::Release);
         }
         if is_invalid_api_key_line(&line) {
@@ -734,22 +786,7 @@ async fn spawn_ws_loop(
                             if let Ok(payload) = serde_json::from_str::<Value>(&text)
                                 && let Some(event) = parse_ws_event(&payload)
                             {
-                                if matches!(
-                                    &event,
-                                    BackendEvent::DeviceChanged { is_active: true }
-                                        | BackendEvent::AuthState {
-                                            is_active: true,
-                                            ..
-                                        }
-                                        | BackendEvent::PlaybackState(
-                                            BackendPlaybackSnapshot {
-                                                is_active: true,
-                                                ..
-                                            }
-                                        )
-                                ) {
-                                    rt.registered.store(true, Ordering::Release);
-                                }
+                                rt.observe_ws_event(&event);
                                 let _ = rt.event_tx.send(event);
                             }
                         }
@@ -767,6 +804,7 @@ async fn spawn_ws_loop(
 
         rt.connected.store(false, Ordering::Release);
         rt.registered.store(false, Ordering::Release);
+        rt.logged_in.store(false, Ordering::Release);
         // Check whether the child process exited with the expiry code before reporting disconnect.
         let expired = if let Some(child) = rt.child.lock().await.as_mut() {
             matches!(
@@ -788,6 +826,16 @@ async fn spawn_ws_loop(
     Ok(task)
 }
 
+fn has_soloist_user_dir(data_dir: &Path) -> bool {
+    let users_dir = data_dir.join(SOLOIST_SETTINGS_DIR).join(SOLOIST_USERS_DIR);
+    fs::read_dir(users_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.path().is_dir())
+}
+
 /// Strips ANSI CSI escape sequences (such as `\x1b[0m`) from Soloist's colored stderr logs.
 fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -805,6 +853,12 @@ fn strip_ansi(input: &str) -> String {
         }
     }
     out
+}
+
+/// Returns true when a Soloist log line confirms Spotify Connect dealer/cluster registration.
+pub(crate) fn is_connect_registered_line(line: &str) -> bool {
+    let clean = strip_ansi(line);
+    clean.contains(REGISTERED_CLUSTER_LINE) || clean.contains(REGISTERED_CONNECTIVITY_LINE)
 }
 
 /// Returns true when a Soloist log line indicates Spotify rejected the Soloist API key.
@@ -841,16 +895,17 @@ pub(crate) fn parse_expires_in_days(line: &str) -> Option<i32> {
 pub(crate) fn parse_ws_event(payload: &Value) -> Option<BackendEvent> {
     let kind = payload.get("type")?.as_str()?;
     match kind {
-        "auth_state" => Some(BackendEvent::AuthState {
-            logged_in: payload
-                .get("logged_in")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            is_active: payload
+        "auth_state" => {
+            let logged_in = payload.get("logged_in")?.as_bool()?;
+            let is_active = payload
                 .get("is_active")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
-        }),
+                .unwrap_or(false);
+            Some(BackendEvent::AuthState {
+                logged_in: logged_in || is_active,
+                is_active,
+            })
+        }
         "device_changed" => Some(BackendEvent::DeviceChanged {
             is_active: payload
                 .get("is_active")

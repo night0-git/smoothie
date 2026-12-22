@@ -252,11 +252,12 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         soloist_cfg.device_name = cli.device_name;
 
         let backend_c = backend.clone();
+        let event_tx = backend.event_sender();
         let mut boot_shutdown = shutdown_rx.clone();
         Some(tokio::spawn(async move {
             tokio::select! {
                 _ = wait_shutdown(&mut boot_shutdown) => {}
-                res = SoloistBackend::start(soloist_cfg) => {
+                res = SoloistBackend::start(soloist_cfg, event_tx) => {
                     match res {
                         Ok(soloist) => {
                             if *boot_shutdown.borrow() {

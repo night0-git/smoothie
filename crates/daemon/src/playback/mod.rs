@@ -64,7 +64,8 @@ mod tests {
 
     use super::*;
     use crate::playback::soloist::{
-        is_invalid_api_key_line, parse_expires_in_days, parse_ready_device_id,
+        is_connect_registered_line, is_invalid_api_key_line, parse_expires_in_days,
+        parse_ready_device_id,
     };
 
     #[test]
@@ -95,6 +96,13 @@ mod tests {
         assert!(!is_invalid_api_key_line(
             "pairing complete, credentials stored"
         ));
+        assert!(is_connect_registered_line(
+            "websocket: received message with ident: hm://connect-state/v1/cluster"
+        ));
+        assert!(is_connect_registered_line(
+            "ConnectConnectivityListener: received new_connection_id synthetic-conn - starting"
+        ));
+        assert!(!is_connect_registered_line("unrelated log line"));
     }
 
     #[tokio::test]
@@ -114,6 +122,16 @@ mod tests {
                     received_srv.lock().await.push(cmd);
 
                     match name.as_str() {
+                        "get_auth_state" => {
+                            let auth = json!({
+                                "type": "auth_state",
+                                "logged_in": true,
+                                "is_active": false
+                            });
+                            ws.send(Message::Text(auth.to_string().into()))
+                                .await
+                                .unwrap();
+                        }
                         "get_state" => {
                             let state = json!({
                                 "type": "playback_state",

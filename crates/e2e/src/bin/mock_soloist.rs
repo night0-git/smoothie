@@ -69,6 +69,11 @@ async fn main() -> ExitCode {
         _ => {}
     }
 
+    let start_gate = env::var("MOCK_SOLOIST_START_GATE").ok().map(PathBuf::from);
+    if let Some(gate) = &start_gate {
+        wait_for_gate(gate).await;
+    }
+
     let delay_ms: u64 = env::var("MOCK_SOLOIST_DELAY_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -102,9 +107,16 @@ async fn main() -> ExitCode {
         );
     }
     eprintln!("websocket server listening on 127.0.0.1:{port}");
-    eprintln!("hm://connect-state/v1/cluster registered");
+    let unpaired = env::var("MOCK_SOLOIST_UNPAIRED").ok().as_deref() == Some("1");
+    let login_gate = env::var("MOCK_SOLOIST_LOGIN_GATE").ok().map(PathBuf::from);
+    let mut logged_in = !unpaired && login_gate.is_none();
+    if logged_in {
+        eprintln!("hm://connect-state/v1/cluster registered");
+    }
 
     let initial_active = env::var("MOCK_SOLOIST_INITIAL_ACTIVE").ok().as_deref() == Some("1");
+    let initial_status =
+        env::var("MOCK_SOLOIST_INITIAL_STATUS").unwrap_or_else(|_| "playing".to_owned());
     let initial_context = env::var("MOCK_SOLOIST_INITIAL_CONTEXT")
         .unwrap_or_else(|_| "spotify:playlist:pl_alpha".to_owned());
     let mut external_queue: Vec<String> = env::var("MOCK_SOLOIST_EXTERNAL_QUEUE")
@@ -116,7 +128,7 @@ async fn main() -> ExitCode {
         .collect();
 
     let mut is_active = initial_active;
-    let mut status = "playing".to_owned();
+    let mut status = initial_status;
     let mut context_uri = initial_context;
     let mut volume: u64 = 75;
     let mut shuffle = false;
@@ -128,7 +140,35 @@ async fn main() -> ExitCode {
             continue;
         };
 
-        while let Some(Ok(msg)) = ws.next().await {
+        let mut login_pending = !unpaired && login_gate.is_some() && !logged_in;
+        let login_gate_ref = login_gate.clone();
+
+        loop {
+            let msg = tokio::select! {
+                _ = async {
+                    if let Some(gate) = &login_gate_ref {
+                        wait_for_gate(gate).await;
+                    }
+                }, if login_pending => {
+                    login_pending = false;
+                    logged_in = true;
+                    eprintln!("ConnectConnectivityListener: received new_connection_id synthetic-conn - starting");
+                    let _ = send_json(
+                        &mut ws,
+                        json!({
+                            "type": "auth_state",
+                            "logged_in": true,
+                            "is_active": is_active
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                next = ws.next() => match next {
+                    Some(Ok(msg)) => msg,
+                    _ => break,
+                }
+            };
             let Message::Text(text) = msg else {
                 continue;
             };
@@ -142,17 +182,18 @@ async fn main() -> ExitCode {
                         &mut ws,
                         json!({
                             "type": "auth_state",
-                            "logged_in": true,
+                            "logged_in": logged_in,
                             "is_active": is_active
                         }),
                     )
                     .await;
                 }
                 "get_state" => {
+                    let reported_status = if logged_in { status.as_str() } else { "idle" };
                     let _ = send_json(
                         &mut ws,
                         playback_state_json(
-                            &status,
+                            reported_status,
                             is_active,
                             &context_uri,
                             position_ms,
@@ -264,7 +305,7 @@ async fn main() -> ExitCode {
                             "type": "position_sync",
                             "position": {
                                 "position_ms": position_ms,
-                                "timestamp_ms": 1_700_000_000_000i64,
+                                "timestamp_ms": now_epoch_ms(),
                                 "speed": if status == "playing" { 1.0 } else { 0.0 }
                             }
                         }),
@@ -327,6 +368,14 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
 fn playback_state_json(
     status: &str,
     is_active: bool,
@@ -336,29 +385,48 @@ fn playback_state_json(
     shuffle: bool,
     repeat: &str,
 ) -> Value {
+    // Match real Soloist idle frames (`context`/`item`/`position` are null) so `SyncEngine`
+    // enters `SyncState::Detached` rather than `SyncState::RemoteActive`.
+    let (context, item, position) = if status == "idle" {
+        (Value::Null, Value::Null, Value::Null)
+    } else {
+        (
+            json!({ "uri": context_uri }),
+            json!({
+                "uri": "spotify:track:trk_001",
+                "name": "Synthetic Track trk_001",
+                "duration_ms": 180_000,
+                "artists": [{ "id": "art_001", "name": "Synthetic Artist" }],
+                "album": { "id": "alb_001", "name": "Synthetic Album" }
+            }),
+            json!({
+                "position_ms": position_ms,
+                "timestamp_ms": now_epoch_ms(),
+                "speed": if status == "playing" { 1.0 } else { 0.0 }
+            }),
+        )
+    };
     json!({
         "type": "playback_state",
         "status": status,
         "is_active": is_active,
-        "context": { "uri": context_uri },
-        "item": {
-            "uri": "spotify:track:trk_001",
-            "name": "Synthetic Track trk_001",
-            "duration_ms": 180_000,
-            "artists": [{ "id": "art_001", "name": "Synthetic Artist" }],
-            "album": { "id": "alb_001", "name": "Synthetic Album" }
-        },
-        "position": {
-            "position_ms": position_ms,
-            "timestamp_ms": 1_700_000_000_000i64,
-            "speed": if status == "playing" { 1.0 } else { 0.0 }
-        },
+        "context": context,
+        "item": item,
+        "position": position,
         "volume": volume,
         "options": {
             "shuffle": shuffle,
             "repeat": repeat
         }
     })
+}
+
+const GATE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+async fn wait_for_gate(path: &std::path::Path) {
+    while !path.exists() {
+        tokio::time::sleep(GATE_POLL_INTERVAL).await;
+    }
 }
 
 async fn send_json(

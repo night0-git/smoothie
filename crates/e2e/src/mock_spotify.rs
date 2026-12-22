@@ -388,6 +388,19 @@ fn route_request(
         ("PUT", "/v1/me/player/play") => {
             if let Some(dev) = query_params.get("device_id") {
                 st.active_device_id = Some(dev.clone());
+            } else if st.active_device_id.is_none() {
+                return (
+                    "404 Not Found",
+                    vec![],
+                    json!({
+                        "error": {
+                            "status": 404,
+                            "message": "Player command failed: No active device found",
+                            "reason": "NO_ACTIVE_DEVICE"
+                        }
+                    })
+                    .to_string(),
+                );
             }
             if let Ok(val) = serde_json::from_str::<Value>(&req.body) {
                 if let Some(uris) = val.get("uris").and_then(Value::as_array) {

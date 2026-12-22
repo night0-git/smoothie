@@ -6,7 +6,7 @@
 use std::sync::{Arc, RwLock};
 
 use protocol::{DeviceId, RepeatMode};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::broadcast;
 
 use crate::playback::{BackendEvent, BackendQueueSnapshot, PlaybackBackend, PlaybackError};
 
@@ -15,7 +15,6 @@ const DEFERRED_EVENT_CAPACITY: usize = 256;
 struct DeferredInner<B> {
     backend: RwLock<Option<B>>,
     event_tx: broadcast::Sender<BackendEvent>,
-    forwarder: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// `PlaybackBackend` handle that begins detached and binds a live backend once ready.
@@ -51,41 +50,25 @@ where
             inner: Arc::new(DeferredInner {
                 backend: RwLock::new(None),
                 event_tx,
-                forwarder: Mutex::new(None),
             }),
         }
     }
 
-    /// Attaches a running `PlaybackBackend`, starts forwarding its events, and requests a fresh
-    /// playback snapshot so `SyncEngine` catches up immediately.
+    /// Returns a clone of the shared event sender so a concrete backend can publish directly
+    /// into `SyncEngine`'s already-subscribed broadcast channel.
+    pub fn event_sender(&self) -> broadcast::Sender<BackendEvent> {
+        self.inner.event_tx.clone()
+    }
+
+    /// Attaches a running `PlaybackBackend` that publishes into [`Self::event_sender`],
+    /// emits `Ready` if metadata is present, and requests initial playback state once bound.
     pub async fn attach(&self, backend: B) {
-        let mut rx = backend.subscribe();
         let device_id = backend.device_id();
         let expires_in_days = backend.expires_in_days();
 
         {
             let mut slot = self.inner.backend.write().unwrap();
             *slot = Some(backend.clone());
-        }
-
-        let tx = self.inner.event_tx.clone();
-        let forwarder = tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        let _ = tx.send(ev);
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-
-        {
-            let mut prev = self.inner.forwarder.lock().await;
-            if let Some(old) = prev.replace(forwarder) {
-                old.abort();
-            }
         }
 
         if device_id.is_some() || expires_in_days.is_some() {
@@ -131,6 +114,10 @@ where
 
     fn is_registered(&self) -> bool {
         self.current().is_some_and(|b| b.is_registered())
+    }
+
+    fn has_saved_credentials(&self) -> bool {
+        self.current().is_some_and(|b| b.has_saved_credentials())
     }
 
     fn apply_settings(&self, settings: &protocol::PlaybackSettings) {
@@ -205,9 +192,6 @@ where
 
     async fn shutdown(&self) {
         let backend = { self.inner.backend.write().unwrap().take() };
-        if let Some(handle) = self.inner.forwarder.lock().await.take() {
-            handle.abort();
-        }
         if let Some(b) = backend {
             b.shutdown().await;
         }

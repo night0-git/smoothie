@@ -117,6 +117,13 @@ pub trait PlaybackBackend: Send + Sync {
         self.is_connected()
     }
 
+    /// Returns true when the backend already has persisted pairing/login credentials on disk.
+    ///
+    /// Used to distinguish an in-progress cold-start login from a genuinely unpaired backend.
+    fn has_saved_credentials(&self) -> bool {
+        false
+    }
+
     /// Projects persisted `PlaybackSettings` onto any backend-specific runtime or prefs files.
     fn apply_settings(&self, _settings: &protocol::PlaybackSettings) {}
 

@@ -218,6 +218,10 @@ mod tests {
     impl MockBackend {
         fn new(device_id: &str) -> Self {
             let (event_tx, _) = broadcast::channel(64);
+            Self::with_sender(device_id, event_tx)
+        }
+
+        fn with_sender(device_id: &str, event_tx: broadcast::Sender<BackendEvent>) -> Self {
             Self {
                 device_id: Some(DeviceId::from(device_id)),
                 event_tx,
@@ -1145,8 +1149,8 @@ mod tests {
             other => panic!("expected Health, got {other:?}"),
         }
 
-        // 2. Attach real backend dynamically and emit a playback snapshot.
-        let real = MockBackend::new("late-dev");
+        // 2. Attach real backend dynamically using the shared event sender and emit a playback snapshot.
+        let real = MockBackend::with_sender("late-dev", deferred.event_sender());
         deferred.attach(real.clone()).await;
         let _ = real
             .event_tx

@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use protocol::{
-    BuilderOp, ClientError, Command, DeviceId, Event, IpcError, ResponseData, SyncState, TrackUri,
+    BuilderOp, ClientError, Command, ContextUri, DeviceId, Event, IpcError, NoticeCode,
+    NoticeLevel, ResponseData, SyncState, TrackUri,
 };
 use serde_json::Value;
 use smoothie_e2e::harness::{
-    DaemonProcess, DaemonSpawnConfig, TestEnv, mock_soloist_bin, wait_for_event,
+    DaemonProcess, DaemonSpawnConfig, TestEnv, mock_soloist_bin, run_ctl, wait_for_event,
 };
 use smoothie_e2e::mock_spotify::MockSpotifyServer;
+
+const SYNC_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn wait_for_sync_state(
     handle: &protocol::DaemonHandle,
@@ -24,7 +27,7 @@ async fn wait_for_sync_state(
     {
         return;
     }
-    wait_for_event(events, Duration::from_secs(5), |ev| match ev {
+    wait_for_event(events, SYNC_TEST_TIMEOUT, |ev| match ev {
         Event::SyncStateChanged { state, .. } if *state == expected => Some(()),
         _ => None,
     })
@@ -63,6 +66,14 @@ async fn standard_context_claim_uses_ws_activate_zero_http_and_remote_volume_403
     let client = env.connect_client("e2e-claim-std").await;
     let (handle, mut events) = client.split();
     wait_for_sync_state(&handle, &mut events, SyncState::RemoteActive).await;
+    let (_seq, snap) = handle.request(Command::GetSnapshot).await.unwrap();
+    if !matches!(snap, ResponseData::Snapshot(s) if s.health.soloist_connected) {
+        wait_for_event(&mut events, SYNC_TEST_TIMEOUT, |ev| match ev {
+            Event::HealthChanged(h) if h.soloist_connected => Some(()),
+            _ => None,
+        })
+        .await;
+    }
 
     // Remote device volume 403 (`VOLUME_CONTROL_DISALLOW`) surfaces cleanly without breaking sync.
     let vol_err = handle
@@ -93,7 +104,7 @@ async fn standard_context_claim_uses_ws_activate_zero_http_and_remote_volume_403
     );
 
     let _ = handle.request(Command::ShutdownDaemon).await;
-    assert!(daemon.wait_exit(Duration::from_secs(5)).await.success());
+    assert!(daemon.wait_exit(SYNC_TEST_TIMEOUT).await.success());
 }
 
 #[tokio::test]
@@ -138,7 +149,7 @@ async fn synthetic_webapi_claim_bypasses_ws_activate_and_pulls_via_direct_play_u
     if let ResponseData::Snapshot(s) = snap
         && !s.health.soloist_connected
     {
-        wait_for_event(&mut events, Duration::from_secs(5), |ev| match ev {
+        wait_for_event(&mut events, SYNC_TEST_TIMEOUT, |ev| match ev {
             Event::HealthChanged(h) if h.soloist_connected => Some(()),
             _ => None,
         })
@@ -190,7 +201,7 @@ async fn synthetic_webapi_claim_bypasses_ws_activate_and_pulls_via_direct_play_u
     assert!(body["position_ms"].is_u64());
 
     let _ = handle.request(Command::ShutdownDaemon).await;
-    assert!(daemon.wait_exit(Duration::from_secs(5)).await.success());
+    assert!(daemon.wait_exit(SYNC_TEST_TIMEOUT).await.success());
 }
 
 #[tokio::test]
@@ -283,7 +294,7 @@ async fn local_queue_mutations_are_zero_http_until_next_flush_and_external_drain
     }
 
     let _ = handle.request(Command::ShutdownDaemon).await;
-    assert!(daemon.wait_exit(Duration::from_secs(5)).await.success());
+    assert!(daemon.wait_exit(SYNC_TEST_TIMEOUT).await.success());
 }
 
 #[tokio::test]
@@ -374,5 +385,308 @@ async fn transfer_out_direct_uris_handoff_and_cooldown_gating() {
     );
 
     let _ = handle.request(Command::ShutdownDaemon).await;
-    assert!(daemon.wait_exit(Duration::from_secs(5)).await.success());
+    assert!(daemon.wait_exit(SYNC_TEST_TIMEOUT).await.success());
+}
+
+#[tokio::test]
+async fn cold_start_detached_play_targets_local_soloist_and_ctl_status_extrapolates_position() {
+    let spotify = MockSpotifyServer::start().await;
+    // Simulate a real cold start with no active Spotify Connect device or playback anywhere;
+    // GET /me/player returns 204 and PUT /me/player/play without ?device_id= returns 404 NO_ACTIVE_DEVICE.
+    {
+        let st = spotify.state();
+        let mut guard = st.lock().unwrap();
+        guard.active_device_id = None;
+        guard.current_track_id = None;
+    }
+
+    let env = TestEnv::new("sync-cold-detached");
+    env.seed_oauth_token(false);
+
+    let mut extra_env = HashMap::new();
+    extra_env.insert("MOCK_SOLOIST_INITIAL_ACTIVE".to_owned(), "0".to_owned());
+    extra_env.insert("MOCK_SOLOIST_INITIAL_STATUS".to_owned(), "idle".to_owned());
+
+    let mut daemon = DaemonProcess::spawn(
+        &env,
+        DaemonSpawnConfig {
+            spotify_api_base: Some(spotify.api_base()),
+            token_url: Some(spotify.token_url()),
+            soloist_bin: Some(mock_soloist_bin()),
+            enable_soloist: true,
+            auto_sync_on_start: false,
+            extra_env,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let client = env.connect_client("e2e-cold-detached").await;
+    let (handle, mut events) = client.split();
+
+    // Wait for DeferredBackend::attach() to connect Soloist and process its initial
+    // `get_auth_state` + `get_state` reply while remaining Detached.
+    let (_seq, snap) = handle.request(Command::GetSnapshot).await.unwrap();
+    let ResponseData::Snapshot(initial) = snap else {
+        panic!("expected snapshot");
+    };
+    let mut connected = initial.health.soloist_connected;
+    let mut state_synced = initial.playback.volume_pct == 75;
+    while !(connected && state_synced) {
+        wait_for_event(&mut events, SYNC_TEST_TIMEOUT, |ev| match ev {
+            Event::HealthChanged(h) if h.soloist_connected && !connected => {
+                connected = true;
+                Some(())
+            }
+            Event::PlaybackChanged(pb) if pb.volume_pct == 75 && !state_synced => {
+                state_synced = true;
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+    let (_seq, snap) = handle.request(Command::GetSnapshot).await.unwrap();
+    let ResponseData::Snapshot(s) = snap else {
+        panic!("expected snapshot");
+    };
+    assert!(s.health.soloist_connected, "soloist must be connected");
+    assert_eq!(s.sync_state, SyncState::Detached);
+
+    // Starting playback directly from Detached without ClaimLocal must target the local
+    // Soloist device_id rather than failing with 404 NO_ACTIVE_DEVICE.
+    handle
+        .request(Command::PlayContext {
+            context_uri: ContextUri::from("spotify:playlist:pl_alpha"),
+            offset: None,
+            position_ms: 0,
+            resume_saved: false,
+            apply_saved_prefs: false,
+        })
+        .await
+        .expect("cold-start Detached PlayContext must succeed against local Soloist");
+
+    let play_req = spotify
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.method == "PUT" && r.path == "/v1/me/player/play")
+        .expect("PUT /me/player/play must be issued");
+    assert!(
+        play_req.query.contains("device_id=mock-soloist-dev-1"),
+        "cold-start Detached play must target local Soloist device_id, query={}",
+        play_req.query
+    );
+
+    // PositionAnchor must extrapolate forward over time in human-readable `smoothie-ctl status`.
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    let status_out = run_ctl(&env, &["--no-spawn", "status"], &[]).await;
+    assert!(
+        status_out.success,
+        "smoothie-ctl status failed: {}",
+        status_out.stderr
+    );
+    let pos_line = status_out
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("position:"))
+        .unwrap_or_else(|| panic!("missing position line in status:\n{}", status_out.stdout));
+    assert!(
+        !pos_line.contains("position: 0:00 /"),
+        "human-readable `smoothie-ctl status` must extrapolate playing position past 0:00, got: {pos_line}"
+    );
+
+    // Explicit seek must immediately update the projected position shown by `smoothie-ctl status`.
+    handle
+        .request(Command::Seek {
+            position_ms: 42_000,
+        })
+        .await
+        .unwrap();
+    let seek_out = run_ctl(&env, &["--no-spawn", "status"], &[]).await;
+    assert!(seek_out.success);
+    let seek_pos_line = seek_out
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("position:"))
+        .unwrap_or_else(|| panic!("missing position line after seek:\n{}", seek_out.stdout));
+    assert!(
+        seek_pos_line.contains("0:42 /") || seek_pos_line.contains("0:43 /"),
+        "expected sought position ~0:42, got: {seek_pos_line}"
+    );
+
+    let _ = handle.request(Command::ShutdownDaemon).await;
+    assert!(daemon.wait_exit(SYNC_TEST_TIMEOUT).await.success());
+}
+
+#[tokio::test]
+async fn delayed_soloist_login_suppresses_false_auth_notice_and_hydrates_state_on_login() {
+    let spotify = MockSpotifyServer::start().await;
+    {
+        let st = spotify.state();
+        let mut guard = st.lock().unwrap();
+        guard.active_device_id = None;
+        guard.current_track_id = None;
+    }
+
+    let env = TestEnv::new("sync-delayed-login");
+    env.seed_oauth_token(false);
+    // Seed a saved Soloist user directory to represent an already-paired installation.
+    std::fs::create_dir_all(
+        env.data_dir
+            .join("soloist-data/settings/Users/synthetic-user"),
+    )
+    .unwrap();
+
+    let start_gate = env.data_dir.join("start.gate");
+    let login_gate = env.data_dir.join("login.gate");
+
+    let mut extra_env = HashMap::new();
+    extra_env.insert("MOCK_SOLOIST_INITIAL_ACTIVE".to_owned(), "0".to_owned());
+    extra_env.insert(
+        "MOCK_SOLOIST_INITIAL_STATUS".to_owned(),
+        "paused".to_owned(),
+    );
+    extra_env.insert(
+        "MOCK_SOLOIST_START_GATE".to_owned(),
+        start_gate.display().to_string(),
+    );
+    extra_env.insert(
+        "MOCK_SOLOIST_LOGIN_GATE".to_owned(),
+        login_gate.display().to_string(),
+    );
+
+    let mut daemon = DaemonProcess::spawn(
+        &env,
+        DaemonSpawnConfig {
+            spotify_api_base: Some(spotify.api_base()),
+            token_url: Some(spotify.token_url()),
+            soloist_bin: Some(mock_soloist_bin()),
+            enable_soloist: true,
+            auto_sync_on_start: false,
+            extra_env,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Connect before releasing Soloist so every broadcast event is deterministically observed.
+    let client = env.connect_client("e2e-delayed-login").await;
+    let (handle, mut events) = client.split();
+
+    std::fs::write(&start_gate, "go").unwrap();
+    let mut saw_auth_notice = false;
+    wait_for_event(&mut events, SYNC_TEST_TIMEOUT, |ev| match ev {
+        Event::Notice {
+            code: NoticeCode::AuthRequired,
+            ..
+        } => {
+            saw_auth_notice = true;
+            None
+        }
+        Event::HealthChanged(h) if h.soloist_connected => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Release login completion; mock-soloist logs `ConnectConnectivityListener: received new_connection_id`
+    // and pushes only `auth_state: { logged_in: true }`, and SoloistBackend must follow up with `get_state`.
+    std::fs::write(&login_gate, "go").unwrap();
+    wait_for_event(&mut events, SYNC_TEST_TIMEOUT, |ev| match ev {
+        Event::Notice {
+            code: NoticeCode::AuthRequired,
+            ..
+        } => {
+            saw_auth_notice = true;
+            None
+        }
+        Event::PlaybackChanged(pb) if pb.item.is_some() => Some(()),
+        _ => None,
+    })
+    .await;
+
+    assert!(
+        !saw_auth_notice,
+        "paired Soloist in mid-login startup must not emit a false AuthRequired warning"
+    );
+
+    let (_seq, snap) = handle.request(Command::GetSnapshot).await.unwrap();
+    let ResponseData::Snapshot(s) = snap else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(
+        s.playback.item.as_ref().map(|t| t.uri.as_str()),
+        Some("spotify:track:trk_001"),
+        "SoloistBackend must hydrate PlaybackState automatically upon logged_in: false -> true"
+    );
+    assert_eq!(s.sync_state, SyncState::RemoteActive);
+    assert!(s.playback.active_device_id().is_none());
+
+    // Resuming the restored paused track while `active_device` is None must target local
+    // Soloist via `preferred_playback_device_id()` rather than failing with 404 NO_ACTIVE_DEVICE.
+    handle
+        .request(Command::TogglePlay)
+        .await
+        .expect("resuming restored paused track must target registered local Soloist");
+    let play_req = spotify
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.method == "PUT" && r.path == "/v1/me/player/play")
+        .expect("PUT /me/player/play must be issued");
+    assert!(
+        play_req.query.contains("device_id=mock-soloist-dev-1"),
+        "resume from restored paused state must target local Soloist device_id, query={}",
+        play_req.query
+    );
+
+    let _ = handle.request(Command::ShutdownDaemon).await;
+    assert!(daemon.wait_exit(SYNC_TEST_TIMEOUT).await.success());
+}
+
+#[tokio::test]
+async fn unpaired_soloist_without_saved_credentials_emits_auth_required_notice() {
+    let spotify = MockSpotifyServer::start().await;
+    let env = TestEnv::new("sync-unpaired-soloist");
+    env.seed_oauth_token(false);
+
+    let start_gate = env.data_dir.join("start.gate");
+    let mut extra_env = HashMap::new();
+    extra_env.insert("MOCK_SOLOIST_UNPAIRED".to_owned(), "1".to_owned());
+    extra_env.insert(
+        "MOCK_SOLOIST_START_GATE".to_owned(),
+        start_gate.display().to_string(),
+    );
+
+    let mut daemon = DaemonProcess::spawn(
+        &env,
+        DaemonSpawnConfig {
+            spotify_api_base: Some(spotify.api_base()),
+            token_url: Some(spotify.token_url()),
+            soloist_bin: Some(mock_soloist_bin()),
+            enable_soloist: true,
+            auto_sync_on_start: false,
+            extra_env,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Subscribe before releasing Soloist so the fire-and-forget AuthRequired notice cannot race.
+    let client = env.connect_client("e2e-unpaired").await;
+    let (handle, mut events) = client.split();
+
+    std::fs::write(&start_gate, "go").unwrap();
+    wait_for_event(&mut events, SYNC_TEST_TIMEOUT, |ev| match ev {
+        Event::Notice {
+            level: NoticeLevel::Warning,
+            code: NoticeCode::AuthRequired,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let _ = handle.request(Command::ShutdownDaemon).await;
+    assert!(daemon.wait_exit(SYNC_TEST_TIMEOUT).await.success());
 }
