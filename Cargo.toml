@@ -5,9 +5,7 @@ members = [
     "crates/daemon",
     "crates/ctl",
     "crates/e2e",
-]
-exclude = [
-    "frontends",
+    "frontends/smoothie",
 ]
 
 [workspace.package]
