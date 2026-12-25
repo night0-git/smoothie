@@ -1378,7 +1378,7 @@ async fn spawn_ws_loop(
                                         rt.observe_ws_event(&event);
                                         let _ = rt.event_tx.send(event);
                                     } else {
-                                        tracing::trace!(
+                                        tracing::debug!(
                                             target: "daemon::ws",
                                             frame_type = %frame_type,
                                             "ignored ws frame"
