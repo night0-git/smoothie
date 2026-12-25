@@ -1352,7 +1352,10 @@ async fn spawn_ws_loop(
                         .unwrap_or("unknown");
                     let serialized = cmd.to_string();
                     tracing::debug!(target: "daemon::ws", command = %cmd_name, "ws tx");
-                    tracing::trace!(target: "daemon::ws", payload = %serialized, "ws tx frame");
+                    if tracing::enabled!(target: "daemon::ws", tracing::Level::TRACE) {
+                        let clipped = crate::log::truncate_for_log(&serialized);
+                        tracing::trace!(target: "daemon::ws", payload = %clipped, "ws tx frame");
+                    }
                     if let Err(err) = write.send(Message::Text(serialized.into())).await {
                         break format!("websocket send error: {err}");
                     }
@@ -1360,7 +1363,10 @@ async fn spawn_ws_loop(
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(Message::Text(text))) => {
-                            tracing::trace!(target: "daemon::ws", payload = %text, "ws rx frame");
+                            if tracing::enabled!(target: "daemon::ws", tracing::Level::TRACE) {
+                                let clipped = crate::log::truncate_for_log(&text);
+                                tracing::trace!(target: "daemon::ws", payload = %clipped, "ws rx frame");
+                            }
                             match serde_json::from_str::<Value>(&text) {
                                 Ok(payload) => {
                                     let frame_type = payload
@@ -1368,11 +1374,7 @@ async fn spawn_ws_loop(
                                         .and_then(Value::as_str)
                                         .unwrap_or("unknown");
                                     if let Some(event) = parse_ws_event(&payload) {
-                                        tracing::debug!(
-                                            target: "daemon::ws",
-                                            frame_type = %frame_type,
-                                            "ws rx"
-                                        );
+                                        log_ws_event_summary(frame_type, &event);
                                         rt.observe_ws_event(&event);
                                         let _ = rt.event_tx.send(event);
                                     } else {
@@ -1436,6 +1438,92 @@ async fn spawn_ws_loop(
     });
 
     Ok(task)
+}
+
+fn log_ws_event_summary(frame_type: &str, event: &BackendEvent) {
+    match event {
+        BackendEvent::AuthState {
+            logged_in,
+            is_active,
+        } => {
+            tracing::debug!(
+                target: "daemon::ws",
+                frame_type,
+                logged_in,
+                is_active,
+                "ws rx"
+            );
+        }
+        BackendEvent::DeviceChanged { is_active } => {
+            tracing::debug!(target: "daemon::ws", frame_type, is_active, "ws rx");
+        }
+        BackendEvent::PlaybackState(snap) => {
+            tracing::debug!(
+                target: "daemon::ws",
+                frame_type,
+                is_active = snap.is_active,
+                status = ?snap.status,
+                shuffle = snap.shuffle,
+                repeat = ?snap.repeat,
+                volume = snap.volume_pct,
+                context = ?snap.context_uri.as_ref().map(|c| c.as_str()),
+                track = ?snap.item.as_ref().map(|t| t.uri.as_str()),
+                "ws rx"
+            );
+        }
+        BackendEvent::PlaybackStatusChanged(status) => {
+            tracing::debug!(target: "daemon::ws", frame_type, status = ?status, "ws rx");
+        }
+        BackendEvent::TrackChanged(item) => {
+            tracing::debug!(
+                target: "daemon::ws",
+                frame_type,
+                track = ?item.as_ref().map(|t| t.uri.as_str()),
+                "ws rx"
+            );
+        }
+        BackendEvent::ContextChanged(ctx) => {
+            tracing::debug!(
+                target: "daemon::ws",
+                frame_type,
+                context = ?ctx.as_ref().map(|c| c.as_str()),
+                "ws rx"
+            );
+        }
+        BackendEvent::OptionsChanged { shuffle, repeat } => {
+            tracing::debug!(
+                target: "daemon::ws",
+                frame_type,
+                shuffle,
+                repeat = ?repeat,
+                "ws rx"
+            );
+        }
+        BackendEvent::VolumeChanged(vol) => {
+            tracing::debug!(target: "daemon::ws", frame_type, volume = vol, "ws rx");
+        }
+        BackendEvent::QueueChanged(q) => {
+            tracing::debug!(
+                target: "daemon::ws",
+                frame_type,
+                previous = q.previous.len(),
+                upcoming = q.upcoming.len(),
+                "ws rx"
+            );
+        }
+        BackendEvent::CommandFailed { command, message } => {
+            tracing::warn!(
+                target: "daemon::ws",
+                frame_type,
+                command = %command,
+                message = %crate::log::truncate_for_log(message),
+                "ws rx command failed"
+            );
+        }
+        _ => {
+            tracing::debug!(target: "daemon::ws", frame_type, "ws rx");
+        }
+    }
 }
 
 fn has_soloist_user_dir(data_dir: &Path) -> bool {

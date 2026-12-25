@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +20,9 @@ pub const LOG_ENV_VAR: &str = "SMOOTHIE_LOG";
 /// Environment variable overriding the rotating log directory.
 pub const LOG_DIR_ENV_VAR: &str = "SMOOTHIE_LOG_DIR";
 
+/// Environment variable disabling verbose payload truncation when set to `1` or `true`.
+pub const LOG_FULL_ENV_VAR: &str = "SMOOTHIE_LOG_FULL";
+
 /// File name prefix for rotating daemon log files (`smoothied.YYYY-MM-DD[.N].log`).
 pub const LOG_FILE_PREFIX: &str = "smoothied";
 
@@ -32,6 +35,11 @@ pub const DEFAULT_MAX_FILES: usize = 7;
 /// Bounded queue capacity between callers and the background log writer thread.
 const WRITER_CHANNEL_CAPACITY: usize = 2048;
 
+/// Default character ceiling for verbose payload fields formatted into tracing events.
+pub(crate) const MAX_LOG_FIELD_CHARS: usize = 512;
+
+static TRUNCATE_FIELDS: AtomicBool = AtomicBool::new(true);
+
 const DEFAULT_STDERR_FILTER: &str = "smoothie_daemon=info,daemon=info,warn";
 const DEFAULT_VERBOSE_FILTER: &str = "smoothie_daemon=debug,daemon=debug,warn";
 const DEFAULT_FILE_FILTER: &str = "smoothie_daemon=debug,daemon=debug,warn";
@@ -41,6 +49,8 @@ const DEFAULT_FILE_FILTER: &str = "smoothie_daemon=debug,daemon=debug,warn";
 pub struct LogConfig {
     /// Elevates stderr output from `info` to `debug` when `SMOOTHIE_LOG` is unset.
     pub verbose: bool,
+    /// Truncates unbounded payload fields (such as raw WS frames) unless disabled.
+    pub truncate_fields: bool,
     /// Directory for rotating log files, or `None` to disable file logging.
     pub log_dir: Option<PathBuf>,
     /// Maximum size of a single log file before size-based rollover.
@@ -51,9 +61,10 @@ pub struct LogConfig {
 
 impl LogConfig {
     /// Creates a standard configuration with default rotation and retention limits.
-    pub fn new(verbose: bool, log_dir: Option<PathBuf>) -> Self {
+    pub fn new(verbose: bool, truncate_fields: bool, log_dir: Option<PathBuf>) -> Self {
         Self {
             verbose,
+            truncate_fields,
             log_dir,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_files: DEFAULT_MAX_FILES,
@@ -87,6 +98,12 @@ impl Drop for LogGuard {
 
 /// Initializes the global `tracing` subscriber with stderr and optional rotating file output.
 pub fn init(cfg: LogConfig) -> LogGuard {
+    let env_full = std::env::var(LOG_FULL_ENV_VAR)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    TRUNCATE_FIELDS.store(cfg.truncate_fields && !env_full, Ordering::Release);
+
     let env_spec = std::env::var(LOG_ENV_VAR)
         .ok()
         .map(|v| v.trim().to_owned())
@@ -165,6 +182,26 @@ fn parse_env_filter(spec: &str, fallback: &str) -> EnvFilter {
     let directive = parse_filter_directive(spec);
     EnvFilter::try_new(&directive)
         .unwrap_or_else(|_| EnvFilter::try_new(fallback).expect("valid fallback filter"))
+}
+
+/// Truncates a string to `MAX_LOG_FIELD_CHARS` Unicode scalar values for compact log fields,
+/// unless field truncation was disabled via `--log-full` or `SMOOTHIE_LOG_FULL=1`.
+pub(crate) fn truncate_for_log(s: &str) -> String {
+    if !TRUNCATE_FIELDS.load(Ordering::Acquire) {
+        return s.to_owned();
+    }
+    truncate_chars(s, MAX_LOG_FIELD_CHARS)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    let remaining = chars.count();
+    if remaining == 0 {
+        prefix
+    } else {
+        format!("{prefix}... (+{remaining} chars)")
+    }
 }
 
 /// Redacts sensitive query parameter values from a URL before logging.
@@ -625,6 +662,22 @@ mod tests {
         assert!(!sanitized.contains("xyz"));
         assert!(sanitized.contains("state=abc"));
         assert!(sanitized.contains("REDACTED"));
+    }
+
+    #[test]
+    fn truncate_for_log_clips_utf8_and_respects_disable_flag() {
+        assert_eq!(truncate_chars("short", 10), "short");
+        assert_eq!(truncate_chars("abcdef", 3), "abc... (+3 chars)");
+        assert_eq!(truncate_chars("ééééé", 2), "éé... (+3 chars)");
+
+        let oversized = "x".repeat(MAX_LOG_FIELD_CHARS + 10);
+        TRUNCATE_FIELDS.store(false, Ordering::Release);
+        assert_eq!(truncate_for_log(&oversized), oversized);
+        TRUNCATE_FIELDS.store(true, Ordering::Release);
+        assert_eq!(
+            truncate_for_log(&oversized),
+            format!("{}... (+10 chars)", "x".repeat(MAX_LOG_FIELD_CHARS))
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ struct CliArgs {
     cache_dir: PathBuf,
     log_dir: Option<PathBuf>,
     disable_log_file: bool,
+    log_full: bool,
     custom_data_dir: bool,
     soloist_bin: Option<PathBuf>,
     soloist_api_key: Option<String>,
@@ -48,6 +49,7 @@ impl CliArgs {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let mut disable_log_file = false;
+        let mut log_full = false;
         let mut custom_data_dir = false;
         let mut soloist_bin = None;
         let mut soloist_api_key = env::var("SPOTIFY_SOLOIST_KEY").ok();
@@ -89,6 +91,9 @@ impl CliArgs {
                 }
                 "--no-log-file" => {
                     disable_log_file = true;
+                }
+                "--log-full" => {
+                    log_full = true;
                 }
                 "--soloist-bin" => {
                     soloist_bin = Some(PathBuf::from(next_value(&mut args, "--soloist-bin")?));
@@ -135,6 +140,7 @@ impl CliArgs {
             cache_dir,
             log_dir,
             disable_log_file,
+            log_full,
             custom_data_dir,
             soloist_bin,
             soloist_api_key,
@@ -169,6 +175,7 @@ fn print_usage() {
          \t--cache-dir <PATH>     Cache directory for Soloist audio cache\n\
          \t--log-dir <PATH>       Directory for rotating daemon log files (fallback: SMOOTHIE_LOG_DIR)\n\
          \t--no-log-file          Disable rotating file logging (stderr only)\n\
+         \t--log-full             Disable truncation of verbose log payload fields (fallback: SMOOTHIE_LOG_FULL=1)\n\
          \t--soloist-bin <PATH>   Explicit path to the Soloist executable\n\
          \t--soloist-key <KEY>    Soloist API key (fallback: SPOTIFY_SOLOIST_KEY)\n\
          \t--pair-soloist         Run one-time Soloist ZeroConf pairing into --data-dir and exit\n\
@@ -219,7 +226,8 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         } else {
             Some(default_log_dir())
         };
-    let _log_guard = smoothie_daemon::log::init(LogConfig::new(cli.verbose, resolved_log_dir));
+    let _log_guard =
+        smoothie_daemon::log::init(LogConfig::new(cli.verbose, !cli.log_full, resolved_log_dir));
 
     if cli.update_soloist_only {
         let builds_dir = cli.data_dir.join("soloist").join("builds");

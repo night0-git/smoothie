@@ -170,7 +170,62 @@ where
 
     /// Forwards an incoming `BackendEvent` into `SyncEngine` and persists context state changes.
     pub(crate) async fn on_backend_event(&mut self, event: BackendEvent) {
-        tracing::debug!(target: "daemon::ipc", event = ?event, "backend event received");
+        if tracing::enabled!(target: "daemon::ipc", tracing::Level::DEBUG) {
+            let summary = match &event {
+                BackendEvent::Ready {
+                    device_id,
+                    expires_in_days,
+                } => format!("Ready(device_id={device_id:?}, expires_in_days={expires_in_days:?})"),
+                BackendEvent::AuthState {
+                    logged_in,
+                    is_active,
+                } => format!("AuthState(logged_in={logged_in}, is_active={is_active})"),
+                BackendEvent::DeviceChanged { is_active } => {
+                    format!("DeviceChanged(is_active={is_active})")
+                }
+                BackendEvent::PlaybackState(s) => format!(
+                    "PlaybackState(active={}, status={:?}, shuffle={}, repeat={:?}, ctx={:?}, track={:?})",
+                    s.is_active,
+                    s.status,
+                    s.shuffle,
+                    s.repeat,
+                    s.context_uri.as_ref().map(|c| c.as_str()),
+                    s.item.as_ref().map(|t| t.uri.as_str())
+                ),
+                BackendEvent::PlaybackStatusChanged(st) => {
+                    format!("PlaybackStatusChanged({st:?})")
+                }
+                BackendEvent::TrackChanged(t) => {
+                    format!("TrackChanged({:?})", t.as_ref().map(|tr| tr.uri.as_str()))
+                }
+                BackendEvent::ContextChanged(c) => {
+                    format!("ContextChanged({:?})", c.as_ref().map(|u| u.as_str()))
+                }
+                BackendEvent::PositionSync(a) => {
+                    format!("PositionSync(pos={}ms, speed={})", a.position_ms, a.speed)
+                }
+                BackendEvent::OptionsChanged { shuffle, repeat } => {
+                    format!("OptionsChanged(shuffle={shuffle}, repeat={repeat:?})")
+                }
+                BackendEvent::VolumeChanged(v) => format!("VolumeChanged({v})"),
+                BackendEvent::QueueChanged(q) => {
+                    format!(
+                        "QueueChanged(prev={}, upcoming={})",
+                        q.previous.len(),
+                        q.upcoming.len()
+                    )
+                }
+                BackendEvent::CommandFailed { command, message } => {
+                    format!(
+                        "CommandFailed({command}: {})",
+                        crate::log::truncate_for_log(message)
+                    )
+                }
+                BackendEvent::Expired => "Expired".to_owned(),
+                BackendEvent::Disconnected { reason } => format!("Disconnected({reason})"),
+            };
+            tracing::debug!(target: "daemon::ipc", event = %summary, "backend event received");
+        }
         // These lifecycle events change local backend availability or device metadata in
         // `HealthTelemetry`; push `Event::HealthChanged` so clients update without probing.
         let broadcast_health = matches!(
@@ -242,7 +297,7 @@ where
         };
 
         let cmd_debug = if tracing::enabled!(target: "daemon::ipc", tracing::Level::DEBUG) {
-            Some(format!("{cmd:?}"))
+            Some(crate::log::truncate_for_log(&format!("{cmd:?}")))
         } else {
             None
         };
