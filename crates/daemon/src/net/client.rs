@@ -30,6 +30,10 @@ const PLAYLIST_PAGE_LIMIT: usize = 50;
 const PLAYLIST_ITEMS_PAGE_LIMIT: usize = 100;
 const LIKED_TRACKS_PAGE_LIMIT: usize = 50;
 const ALBUM_TRACKS_PAGE_LIMIT: usize = 50;
+/// Maximum albums per page accepted by Spotify's 2026 Personal tier `GET /artists/{id}/albums`
+/// (`limit` range `1..=10`, default `5`; `limit > 10` returns HTTP 400 `Invalid limit`).
+/// Ref: <https://developer.spotify.com/documentation/web-api/reference/get-an-artists-albums>.
+const ARTIST_ALBUMS_PAGE_LIMIT: usize = 10;
 const LIBRARY_URIS_BATCH_LIMIT: usize = 40;
 const RECENTLY_PLAYED_MAX_LIMIT: usize = 50;
 /// Maximum results per type accepted by Spotify's 2026 Personal tier `GET /search` (`limit > 10`
@@ -776,9 +780,13 @@ impl NetClient for SpotifyNetClient {
     ) -> Result<ArtistDetail, NetError> {
         let artist_path = format!("/artists/{}", artist_id.as_str());
         let albums_path = format!("/artists/{}/albums", artist_id.as_str());
+        let limit_s = ARTIST_ALBUMS_PAGE_LIMIT.to_string();
         let albums_url = self.build_url_with_query(
             &albums_path,
-            &[("include_groups", "album,single"), ("limit", "50")],
+            &[
+                ("include_groups", "album,single"),
+                ("limit", limit_s.as_str()),
+            ],
         )?;
 
         let (artist_res, albums_res) = tokio::join!(
