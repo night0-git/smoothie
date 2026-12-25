@@ -355,3 +355,114 @@ async fn rotating_log_file_captures_daemon_ipc_ws_and_http_events() {
         "expected clean shutdown flush in log file:\n{contents}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_downloads_soloist_once_and_reuses_managed_build_untouched_on_restart() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let spotify = MockSpotifyServer::start().await;
+    let env = TestEnv::new("soloist-autodownload");
+    env.seed_oauth_token(false);
+
+    // Pack compiled `mock-soloist` into a `.tar.gz` named `soloist` alongside a dummy changelog.
+    let staging = env.root.join("archive-src");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::copy(mock_soloist_bin(), staging.join("soloist")).unwrap();
+    std::fs::write(staging.join("CHANGELOG.md"), b"synthetic changelog\n").unwrap();
+    let archive_path = env.root.join("soloist_release.tar.gz");
+    let tar_status = std::process::Command::new("tar")
+        .args([
+            "-czf",
+            archive_path.to_str().unwrap(),
+            "-C",
+            staging.to_str().unwrap(),
+            "CHANGELOG.md",
+            "soloist",
+        ])
+        .status()
+        .expect("tar must be available on Unix");
+    assert!(tar_status.success(), "failed creating synthetic tar.gz");
+    let archive_bytes = Arc::new(std::fs::read(&archive_path).unwrap());
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits_srv = Arc::clone(&hits);
+    let body_srv = Arc::clone(&archive_bytes);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            hits_srv.fetch_add(1, Ordering::Relaxed);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"e2e-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_srv.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body_srv).await;
+        }
+    });
+
+    let mut extra_env = HashMap::new();
+    extra_env.insert("SOLOIST_BIN".to_owned(), String::new());
+    extra_env.insert("PATH".to_owned(), String::new());
+    extra_env.insert(
+        "SMOOTHIE_SOLOIST_DOWNLOAD_URL".to_owned(),
+        format!("http://{addr}/soloist_release_x86_64.tar.gz"),
+    );
+
+    let cfg = DaemonSpawnConfig {
+        spotify_api_base: Some(spotify.api_base()),
+        token_url: Some(spotify.token_url()),
+        soloist_bin: None,
+        enable_soloist: true,
+        auto_sync_on_start: false,
+        extra_env,
+        ..Default::default()
+    };
+
+    // 1. First boot has no Soloist binary -> downloads once and attaches cleanly.
+    let mut d1 = DaemonProcess::spawn(&env, cfg.clone()).await;
+    let (h1, mut ev1) = env.connect_client("dl-first").await.split();
+    if !h1.initial_snapshot().health.soloist_connected {
+        wait_for_event(&mut ev1, Duration::from_secs(10), |ev| match ev {
+            Event::HealthChanged(h) if h.soloist_connected => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        1,
+        "expected exactly 1 download"
+    );
+    let _ = h1.request(Command::ShutdownDaemon).await;
+    assert!(d1.wait_exit(Duration::from_secs(5)).await.success());
+
+    // 2. Second boot finds the managed build locally and makes zero download requests.
+    let mut d2 = DaemonProcess::spawn(&env, cfg).await;
+    let (h2, mut ev2) = env.connect_client("dl-second").await.split();
+    if !h2.initial_snapshot().health.soloist_connected {
+        wait_for_event(&mut ev2, Duration::from_secs(10), |ev| match ev {
+            Event::HealthChanged(h) if h.soloist_connected => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        1,
+        "subsequent daemon startups must reuse the installed Soloist build with 0 HTTP hits"
+    );
+    let _ = h2.request(Command::ShutdownDaemon).await;
+    assert!(d2.wait_exit(Duration::from_secs(5)).await.success());
+
+    server.abort();
+}

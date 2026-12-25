@@ -15,7 +15,8 @@ pub use backend::{
 };
 pub use deferred::DeferredBackend;
 pub use soloist::{
-    SOLOIST_EXPIRED_EXIT_CODE, SoloistBackend, SoloistConfig, pair_soloist, resolve_soloist_bin,
+    SOLOIST_EXPIRED_EXIT_CODE, SoloistBackend, SoloistConfig, download_soloist, pair_soloist,
+    resolve_soloist_bin,
 };
 
 /// Errors produced when starting, controlling, or communicating with a playback backend.
@@ -23,6 +24,9 @@ pub use soloist::{
 pub enum PlaybackError {
     #[error("soloist binary not found: {0}")]
     BinaryNotFound(String),
+
+    #[error("failed to download soloist binary: {0}")]
+    DownloadFailed(String),
 
     #[error("failed to spawn playback backend: {0}")]
     SpawnFailed(String),
@@ -367,5 +371,230 @@ mod tests {
         assert!(root_auto.contains("audio.normalize_v2=true"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_test_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, *name, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, raw, deflate) in entries {
+            let local_offset = out.len() as u32;
+            let crc = crc32fast::hash(raw);
+            let (method, payload): (u16, Vec<u8>) = if *deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(raw).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, raw.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+
+            // Local file header.
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&payload);
+
+            // Central directory header.
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        // End of central directory.
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extract_soloist_binary_handles_tar_gz_and_zip_while_ignoring_extra_files() {
+        let tar_gz = build_test_tar_gz(&[
+            ("CHANGELOG.md", b"release notes"),
+            ("THIRD_PARTY_LICENSES.txt", b"licenses"),
+            ("nested/soloist", b"synthetic-elf-binary"),
+        ]);
+        let extracted = soloist::extract_soloist_binary(&tar_gz, "soloist").unwrap();
+        assert_eq!(extracted, b"synthetic-elf-binary");
+
+        let zip_deflated = build_test_zip(&[
+            ("CHANGELOG.md", b"notes", false),
+            ("win/soloist.exe", b"synthetic-pe-binary-deflated", true),
+        ]);
+        let extracted_zip = soloist::extract_soloist_binary(&zip_deflated, "soloist.exe").unwrap();
+        assert_eq!(extracted_zip, b"synthetic-pe-binary-deflated");
+
+        let zip_stored = build_test_zip(&[("soloist.exe", b"synthetic-pe-stored", false)]);
+        let extracted_stored = soloist::extract_soloist_binary(&zip_stored, "soloist.exe").unwrap();
+        assert_eq!(extracted_stored, b"synthetic-pe-stored");
+
+        assert!(soloist::extract_soloist_binary(b"not-an-archive", "soloist").is_err());
+    }
+
+    #[tokio::test]
+    async fn download_soloist_installs_atomically_reuses_304_and_prunes_old_builds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let exe_name = if cfg!(windows) {
+            "soloist.exe"
+        } else {
+            "soloist"
+        };
+        let archive_v1 = Arc::new(build_test_tar_gz(&[
+            ("CHANGELOG.md", b"v1"),
+            (exe_name, b"synthetic-soloist-v1"),
+        ]));
+        let archive_v2 = Arc::new(build_test_tar_gz(&[(exe_name, b"synthetic-soloist-v2")]));
+        let archive_v3 = Arc::new(build_test_tar_gz(&[(exe_name, b"synthetic-soloist-v3")]));
+
+        let stage = Arc::new(AtomicUsize::new(1));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let stage_srv = Arc::clone(&stage);
+        let hits_srv = Arc::clone(&hits);
+        let a1 = Arc::clone(&archive_v1);
+        let a2 = Arc::clone(&archive_v2);
+        let a3 = Arc::clone(&archive_v3);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = vec![0u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                hits_srv.fetch_add(1, Ordering::Relaxed);
+
+                let cur_stage = stage_srv.load(Ordering::Relaxed);
+                let (etag, body): (&str, &[u8]) = match cur_stage {
+                    1 => ("\"etag-v1\"", &a1),
+                    2 => ("\"etag-v2\"", &a2),
+                    _ => ("\"etag-v3\"", &a3),
+                };
+
+                if req_text.contains(&format!("if-none-match: {etag}"))
+                    || req_text.contains(&format!("If-None-Match: {etag}"))
+                {
+                    let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                }
+            }
+        });
+
+        let builds_dir =
+            std::env::temp_dir().join(format!("smoothie-soloist-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&builds_dir);
+        let url = format!("http://{addr}/soloist_release_x86_64.tar.gz");
+
+        // 1. Fresh download installs v1 and resolves locally with zero network I/O afterward.
+        let p1 = soloist::download_soloist_from_url(&builds_dir, &url, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&p1).unwrap(), b"synthetic-soloist-v1");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let resolved = resolve_soloist_bin(None, Some(&builds_dir)).unwrap();
+        assert_eq!(resolved, p1);
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "resolving an already-installed build must not touch the network"
+        );
+
+        // 2. Conditional refresh receives HTTP 304 and leaves the existing build untouched.
+        let p1_again = soloist::download_soloist_from_url(&builds_dir, &url, false)
+            .await
+            .unwrap();
+        assert_eq!(p1_again, p1);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // 3. Updating through v2 and v3 prunes the oldest build directory (retaining latest 2).
+        stage.store(2, Ordering::Relaxed);
+        let p2 = soloist::download_soloist_from_url(&builds_dir, &url, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&p2).unwrap(), b"synthetic-soloist-v2");
+
+        // Ensure distinct directory mtimes on coarse filesystems before pruning.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stage.store(3, Ordering::Relaxed);
+        let p3 = soloist::download_soloist_from_url(&builds_dir, &url, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&p3).unwrap(), b"synthetic-soloist-v3");
+        assert_eq!(resolve_soloist_bin(None, Some(&builds_dir)).unwrap(), p3);
+
+        let dir_count = std::fs::read_dir(&builds_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count();
+        assert_eq!(dir_count, 2, "must retain only the latest 2 builds");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&builds_dir);
     }
 }

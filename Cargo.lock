@@ -4751,6 +4751,8 @@ name = "smoothie-daemon"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
+ "flate2",
  "futures-util",
  "rand 0.8.8",
  "reqwest",
@@ -4759,6 +4761,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smoothie-protocol",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",

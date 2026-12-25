@@ -4,18 +4,23 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use flate2::read::{DeflateDecoder, GzDecoder};
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use smoothie_protocol::{
     AlbumId, AlbumRef, ArtistId, ArtistRef, AudioQuality, ContextUri, DeviceId, PlaybackSettings,
     PlaybackStatus, PositionAnchor, RepeatMode, TrackSummary, TrackUri,
 };
+use tar::Archive;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
@@ -47,10 +52,33 @@ const SOLOIST_USERS_DIR: &str = "Users";
 const SOLOIST_PREFS_FILE: &str = "prefs";
 const SOLOIST_PREFS_TMP_EXT: &str = "smoothie-tmp";
 
+/// Environment variable overriding the official Spotify Soloist archive URL (used in tests).
+const SOLOIST_DOWNLOAD_URL_ENV: &str = "SMOOTHIE_SOLOIST_DOWNLOAD_URL";
+const SOLOIST_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_SOLOIST_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RETAINED_BUILDS: usize = 2;
+const CURRENT_BUILD_META_FILE: &str = "current.json";
+
+/// Official Spotify Soloist prebuilt archive URLs.
+///
+/// Reference: <https://developer.spotify.com/documentation/soloist/downloads>.
+const SOLOIST_URL_LINUX_X86_64: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz";
+const SOLOIST_URL_LINUX_AARCH64: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz";
+const SOLOIST_URL_LINUX_ARM: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_arm32.tar.gz";
+const SOLOIST_URL_MACOS_AARCH64: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz";
+const SOLOIST_URL_WINDOWS_X86_64: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
+
 /// Configuration for launching a managed Soloist child process.
 #[derive(Debug, Clone)]
 pub struct SoloistConfig {
     pub soloist_bin: Option<PathBuf>,
+    pub builds_dir: Option<PathBuf>,
+    pub auto_download: bool,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub device_name: String,
@@ -67,9 +95,17 @@ impl SoloistConfig {
     /// Creates a configuration with standard defaults for a given state root directory.
     pub fn with_dirs(data_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
         let defaults = PlaybackSettings::default();
+        let data_dir = data_dir.into();
+        let builds_dir = data_dir
+            .parent()
+            .unwrap_or(&data_dir)
+            .join("soloist")
+            .join("builds");
         Self {
             soloist_bin: None,
-            data_dir: data_dir.into(),
+            builds_dir: Some(builds_dir),
+            auto_download: true,
+            data_dir,
             cache_dir: cache_dir.into(),
             device_name: "Smoothie".to_owned(),
             api_key: std::env::var("SPOTIFY_SOLOIST_KEY").ok(),
@@ -207,11 +243,41 @@ pub struct SoloistBackend {
 impl SoloistBackend {
     /// Spawns Soloist, discovers its local WS port and stderr `device_id`, and connects the
     /// persistent multiplexed WebSocket stream publishing directly into `event_tx`.
+    ///
+    /// Once a local binary is present, startup makes zero network requests. When no binary is
+    /// found (or a managed build exits with expiry code 10) and `cfg.auto_download` is enabled,
+    /// downloads the official Soloist archive into `cfg.builds_dir` automatically.
     pub async fn start(
         cfg: SoloistConfig,
         event_tx: broadcast::Sender<BackendEvent>,
     ) -> Result<Self, PlaybackError> {
-        let bin = resolve_soloist_bin(cfg.soloist_bin.as_deref())?;
+        let (bin, downloaded_now) = ensure_soloist_bin(&cfg).await?;
+        match Self::start_with_bin(&cfg, &bin, event_tx.clone()).await {
+            Ok(backend) => Ok(backend),
+            Err(PlaybackError::Expired)
+                if !downloaded_now
+                    && cfg.soloist_bin.is_none()
+                    && cfg.auto_download
+                    && cfg.builds_dir.is_some() =>
+            {
+                let builds_dir = cfg.builds_dir.as_deref().expect("checked is_some");
+                tracing::warn!(
+                    target: "daemon::soloist",
+                    expired_bin = %bin.display(),
+                    "Soloist build expired (exit code 10); downloading a fresh build"
+                );
+                let refreshed = download_soloist(builds_dir, true).await?;
+                Self::start_with_bin(&cfg, &refreshed, event_tx).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn start_with_bin(
+        cfg: &SoloistConfig,
+        bin: &Path,
+        event_tx: broadcast::Sender<BackendEvent>,
+    ) -> Result<Self, PlaybackError> {
         fs::create_dir_all(&cfg.data_dir)?;
         fs::create_dir_all(&cfg.cache_dir)?;
         apply_soloist_prefs(&cfg.data_dir, cfg.quality, cfg.normalize);
@@ -220,7 +286,7 @@ impl SoloistBackend {
             let _ = fs::remove_file(cfg.data_dir.join(stale));
         }
 
-        let mut cmd = Command::new(&bin);
+        let mut cmd = Command::new(bin);
         cmd.args([
             "--device-name",
             &cfg.device_name,
@@ -540,7 +606,7 @@ impl PlaybackBackend for SoloistBackend {
 /// Streams Soloist output to stderr and fails explicitly with `PlaybackError::InvalidApiKey` if
 /// Spotify rejects the API key during pairing.
 pub async fn pair_soloist(cfg: SoloistConfig) -> Result<(), PlaybackError> {
-    let bin = resolve_soloist_bin(cfg.soloist_bin.as_deref())?;
+    let (bin, _) = ensure_soloist_bin(&cfg).await?;
     fs::create_dir_all(&cfg.data_dir)?;
 
     if let Some(key) = cfg
@@ -634,9 +700,12 @@ pub async fn pair_soloist(cfg: SoloistConfig) -> Result<(), PlaybackError> {
     Ok(())
 }
 
-/// Locates an installed Soloist binary using explicit path, `SOLOIST_BIN`, `PATH`, or known local
-/// state directories.
-pub fn resolve_soloist_bin(explicit: Option<&Path>) -> Result<PathBuf, PlaybackError> {
+/// Locates an installed Soloist binary using explicit path, `SOLOIST_BIN`, Smoothie's managed
+/// builds directory, or `PATH`. Performs zero network I/O.
+pub fn resolve_soloist_bin(
+    explicit: Option<&Path>,
+    builds_dir: Option<&Path>,
+) -> Result<PathBuf, PlaybackError> {
     if let Some(path) = explicit {
         if path.is_file() {
             return Ok(path.to_path_buf());
@@ -644,18 +713,22 @@ pub fn resolve_soloist_bin(explicit: Option<&Path>) -> Result<PathBuf, PlaybackE
         return Err(PlaybackError::BinaryNotFound(path.display().to_string()));
     }
 
-    if let Ok(env_path) = std::env::var("SOLOIST_BIN") {
+    if let Ok(env_path) = std::env::var("SOLOIST_BIN")
+        && !env_path.trim().is_empty()
+    {
         let p = PathBuf::from(env_path);
         if p.is_file() {
             return Ok(p);
         }
     }
 
-    let exe_name = if cfg!(windows) {
-        "soloist.exe"
-    } else {
-        "soloist"
-    };
+    if let Some(dir) = builds_dir
+        && let Some(found) = resolve_managed_build(dir)
+    {
+        return Ok(found);
+    }
+
+    let exe_name = soloist_exe_name();
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(exe_name);
@@ -665,25 +738,491 @@ pub fn resolve_soloist_bin(explicit: Option<&Path>) -> Result<PathBuf, PlaybackE
         }
     }
 
-    #[cfg(unix)]
-    if let Ok(home) = std::env::var("HOME") {
-        let builds_dir = PathBuf::from(home).join(".local/state/spotifast/soloist/builds");
-        if let Ok(entries) = fs::read_dir(&builds_dir) {
-            let mut candidates: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("soloist"))
-                .filter(|p| p.is_file())
-                .collect();
-            candidates.sort();
-            if let Some(found) = candidates.pop() {
-                return Ok(found);
-            }
+    Err(PlaybackError::BinaryNotFound(
+        "set SOLOIST_BIN, install soloist on PATH, or run `smoothied --update-soloist`".to_owned(),
+    ))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManagedBuildMeta {
+    sha256: String,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+    downloaded_at_epoch: u64,
+}
+
+const fn soloist_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "soloist.exe"
+    } else {
+        "soloist"
+    }
+}
+
+fn resolve_managed_build(builds_dir: &Path) -> Option<PathBuf> {
+    let exe_name = soloist_exe_name();
+    let meta_path = builds_dir.join(CURRENT_BUILD_META_FILE);
+    if let Ok(raw) = fs::read_to_string(&meta_path)
+        && let Ok(meta) = serde_json::from_str::<ManagedBuildMeta>(&raw)
+        && !meta.sha256.is_empty()
+    {
+        let candidate = builds_dir.join(&meta.sha256).join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
 
-    Err(PlaybackError::BinaryNotFound(
-        "set SOLOIST_BIN or install soloist on PATH".to_owned(),
-    ))
+    // Fallback: pick the most recently modified binary inside `builds_dir/*/<exe_name>`.
+    let mut candidates: Vec<(SystemTime, PathBuf)> = fs::read_dir(builds_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let bin = entry.path().join(exe_name);
+            if !bin.is_file() {
+                return None;
+            }
+            let modified = fs::metadata(&bin)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            Some((modified, bin))
+        })
+        .collect();
+    candidates.sort_by_key(|(mtime, _)| *mtime);
+    candidates.pop().map(|(_, path)| path)
+}
+
+async fn ensure_soloist_bin(cfg: &SoloistConfig) -> Result<(PathBuf, bool), PlaybackError> {
+    match resolve_soloist_bin(cfg.soloist_bin.as_deref(), cfg.builds_dir.as_deref()) {
+        Ok(path) => Ok((path, false)),
+        Err(err) => {
+            if cfg.soloist_bin.is_none()
+                && cfg.auto_download
+                && let Some(builds_dir) = cfg.builds_dir.as_deref()
+            {
+                tracing::info!(
+                    target: "daemon::soloist",
+                    builds_dir = %builds_dir.display(),
+                    "no local Soloist binary found; downloading official build"
+                );
+                let path = download_soloist(builds_dir, false).await?;
+                return Ok((path, true));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn default_soloist_download_url() -> Result<&'static str, PlaybackError> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok(SOLOIST_URL_LINUX_X86_64),
+        ("linux", "aarch64") => Ok(SOLOIST_URL_LINUX_AARCH64),
+        ("linux", "arm") => Ok(SOLOIST_URL_LINUX_ARM),
+        ("macos", "aarch64") => Ok(SOLOIST_URL_MACOS_AARCH64),
+        ("windows", "x86_64") => Ok(SOLOIST_URL_WINDOWS_X86_64),
+        (os, arch) => Err(PlaybackError::DownloadFailed(format!(
+            "no official Spotify Soloist build is available for {os}/{arch}"
+        ))),
+    }
+}
+
+/// Downloads and installs the official Spotify Soloist executable atomically into `builds_dir`.
+///
+/// When `force` is false and an existing managed build has a saved `ETag` or `Last-Modified`
+/// header, sends a conditional GET and reuses the installed binary on HTTP 304.
+pub async fn download_soloist(builds_dir: &Path, force: bool) -> Result<PathBuf, PlaybackError> {
+    let url = match std::env::var(SOLOIST_DOWNLOAD_URL_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => custom,
+        None => default_soloist_download_url()?.to_owned(),
+    };
+    download_soloist_from_url(builds_dir, &url, force).await
+}
+
+/// Downloads and installs a Soloist archive from `url` into `builds_dir`.
+pub(crate) async fn download_soloist_from_url(
+    builds_dir: &Path,
+    url: &str,
+    force: bool,
+) -> Result<PathBuf, PlaybackError> {
+    let existing_meta = fs::read_to_string(builds_dir.join(CURRENT_BUILD_META_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ManagedBuildMeta>(&raw).ok());
+    let existing_bin = existing_meta.as_ref().and_then(|meta| {
+        let p = builds_dir.join(&meta.sha256).join(soloist_exe_name());
+        p.is_file().then_some(p)
+    });
+
+    let http = reqwest::Client::builder()
+        .timeout(SOLOIST_DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(|e| PlaybackError::DownloadFailed(format!("failed to init HTTP client: {e}")))?;
+
+    let mut req = http.get(url);
+    if !force
+        && existing_bin.is_some()
+        && let Some(meta) = &existing_meta
+    {
+        if let Some(etag) = &meta.etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(last_mod) = &meta.last_modified {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, last_mod);
+        }
+    }
+
+    tracing::info!(target: "daemon::soloist", url = %url, force, "downloading Soloist archive");
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| PlaybackError::DownloadFailed(format!("request failed: {e}")))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED
+        && let Some(bin) = existing_bin
+    {
+        tracing::info!(
+            target: "daemon::soloist",
+            path = %bin.display(),
+            "Soloist build is already up to date (HTTP 304)"
+        );
+        return Ok(bin);
+    }
+
+    if !resp.status().is_success() {
+        return Err(PlaybackError::DownloadFailed(format!(
+            "server returned HTTP {} for {url}",
+            resp.status().as_u16()
+        )));
+    }
+
+    if let Some(len) = resp.content_length()
+        && len > MAX_SOLOIST_ARCHIVE_BYTES as u64
+    {
+        return Err(PlaybackError::DownloadFailed(format!(
+            "archive size {len} bytes exceeds limit of {MAX_SOLOIST_ARCHIVE_BYTES} bytes"
+        )));
+    }
+
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let last_modified = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let mut archive_bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| PlaybackError::DownloadFailed(format!("failed reading archive body: {e}")))?
+    {
+        if archive_bytes.len().saturating_add(chunk.len()) > MAX_SOLOIST_ARCHIVE_BYTES {
+            return Err(PlaybackError::DownloadFailed(format!(
+                "archive exceeded maximum allowed size ({MAX_SOLOIST_ARCHIVE_BYTES} bytes)"
+            )));
+        }
+        archive_bytes.extend_from_slice(&chunk);
+    }
+
+    let builds_dir = builds_dir.to_path_buf();
+    let installed = tokio::task::spawn_blocking(move || {
+        install_soloist_archive(&builds_dir, &archive_bytes, etag, last_modified)
+    })
+    .await
+    .map_err(|e| PlaybackError::DownloadFailed(format!("install task failed: {e}")))??;
+
+    tracing::info!(
+        target: "daemon::soloist",
+        path = %installed.display(),
+        "installed Soloist build"
+    );
+    Ok(installed)
+}
+
+fn install_soloist_archive(
+    builds_dir: &Path,
+    archive_bytes: &[u8],
+    etag: Option<String>,
+    last_modified: Option<String>,
+) -> Result<PathBuf, PlaybackError> {
+    let exe_name = soloist_exe_name();
+    let binary_bytes = extract_soloist_binary(archive_bytes, exe_name)?;
+    if binary_bytes.is_empty() {
+        return Err(PlaybackError::DownloadFailed(
+            "extracted Soloist executable is empty".to_owned(),
+        ));
+    }
+
+    let sha256 = hex_sha256(&binary_bytes);
+    let build_dir = builds_dir.join(&sha256);
+    fs::create_dir_all(&build_dir)?;
+
+    let final_path = build_dir.join(exe_name);
+    if !final_path.is_file() {
+        let tmp_path = build_dir.join(format!("{exe_name}.smoothie-tmp"));
+        fs::write(&tmp_path, &binary_bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+    }
+
+    let meta = ManagedBuildMeta {
+        sha256: sha256.clone(),
+        etag,
+        last_modified,
+        downloaded_at_epoch: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    };
+    let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| {
+        PlaybackError::DownloadFailed(format!("failed serializing build meta: {e}"))
+    })?;
+    let meta_path = builds_dir.join(CURRENT_BUILD_META_FILE);
+    let meta_tmp = builds_dir.join("current.json.smoothie-tmp");
+    fs::write(&meta_tmp, meta_json)?;
+    fs::rename(&meta_tmp, &meta_path)?;
+
+    prune_old_builds(builds_dir, &sha256);
+    Ok(final_path)
+}
+
+fn prune_old_builds(builds_dir: &Path, active_sha: &str) {
+    let Ok(entries) = fs::read_dir(builds_dir) else {
+        return;
+    };
+    let mut others: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name();
+            if name.to_str() == Some(active_sha) {
+                return None;
+            }
+            let mtime = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            Some((mtime, path))
+        })
+        .collect();
+
+    let keep_previous = MAX_RETAINED_BUILDS.saturating_sub(1);
+    if others.len() <= keep_previous {
+        return;
+    }
+    others.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = others.len().saturating_sub(keep_previous);
+    for (_, dir) in others.into_iter().take(remove_count) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Extracts strictly the named regular executable (`soloist` or `soloist.exe`) from either a
+/// `.tar.gz` or `.zip` archive, ignoring supplementary documentation files.
+pub(crate) fn extract_soloist_binary(
+    archive_bytes: &[u8],
+    target_exe_name: &str,
+) -> Result<Vec<u8>, PlaybackError> {
+    if archive_bytes.len() >= 2 && archive_bytes[0] == 0x1f && archive_bytes[1] == 0x8b {
+        extract_from_tar_gz(archive_bytes, target_exe_name)
+    } else if archive_bytes.len() >= 4 && &archive_bytes[..4] == b"PK\x03\x04" {
+        extract_from_zip(archive_bytes, target_exe_name)
+    } else {
+        Err(PlaybackError::DownloadFailed(
+            "unrecognized Soloist archive format (expected .tar.gz or .zip)".to_owned(),
+        ))
+    }
+}
+
+fn extract_from_tar_gz(
+    archive_bytes: &[u8],
+    target_exe_name: &str,
+) -> Result<Vec<u8>, PlaybackError> {
+    let gz = GzDecoder::new(Cursor::new(archive_bytes));
+    let mut archive = Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| PlaybackError::DownloadFailed(format!("invalid tar.gz archive: {e}")))?;
+
+    for entry in entries {
+        let mut entry = entry
+            .map_err(|e| PlaybackError::DownloadFailed(format!("corrupt tar.gz entry: {e}")))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|e| PlaybackError::DownloadFailed(format!("invalid tar entry path: {e}")))?;
+        let matches = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(target_exe_name));
+        if matches {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| {
+                PlaybackError::DownloadFailed(format!("failed reading binary: {e}"))
+            })?;
+            return Ok(buf);
+        }
+    }
+
+    Err(PlaybackError::DownloadFailed(format!(
+        "archive did not contain `{target_exe_name}`"
+    )))
+}
+
+fn extract_from_zip(archive_bytes: &[u8], target_exe_name: &str) -> Result<Vec<u8>, PlaybackError> {
+    // Locate the End of Central Directory (EOCD) signature from the tail of the archive.
+    let eocd_sig = b"PK\x05\x06";
+    let search_start = archive_bytes.len().saturating_sub(65_557);
+    let eocd_pos = archive_bytes[search_start..]
+        .windows(4)
+        .rposition(|w| w == eocd_sig)
+        .map(|rel| search_start + rel)
+        .ok_or_else(|| PlaybackError::DownloadFailed("invalid zip: missing EOCD".to_owned()))?;
+    if eocd_pos + 22 > archive_bytes.len() {
+        return Err(PlaybackError::DownloadFailed(
+            "invalid zip: truncated EOCD".to_owned(),
+        ));
+    }
+
+    let cd_entries =
+        u16::from_le_bytes([archive_bytes[eocd_pos + 10], archive_bytes[eocd_pos + 11]]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        archive_bytes[eocd_pos + 16],
+        archive_bytes[eocd_pos + 17],
+        archive_bytes[eocd_pos + 18],
+        archive_bytes[eocd_pos + 19],
+    ]) as usize;
+
+    let mut pos = cd_offset;
+    for _ in 0..cd_entries {
+        if pos + 46 > archive_bytes.len() || &archive_bytes[pos..pos + 4] != b"PK\x01\x02" {
+            return Err(PlaybackError::DownloadFailed(
+                "invalid zip: corrupt central directory header".to_owned(),
+            ));
+        }
+        let method = u16::from_le_bytes([archive_bytes[pos + 10], archive_bytes[pos + 11]]);
+        let expected_crc = u32::from_le_bytes([
+            archive_bytes[pos + 16],
+            archive_bytes[pos + 17],
+            archive_bytes[pos + 18],
+            archive_bytes[pos + 19],
+        ]);
+        let comp_size = u32::from_le_bytes([
+            archive_bytes[pos + 20],
+            archive_bytes[pos + 21],
+            archive_bytes[pos + 22],
+            archive_bytes[pos + 23],
+        ]) as usize;
+        let name_len =
+            u16::from_le_bytes([archive_bytes[pos + 28], archive_bytes[pos + 29]]) as usize;
+        let extra_len =
+            u16::from_le_bytes([archive_bytes[pos + 30], archive_bytes[pos + 31]]) as usize;
+        let comment_len =
+            u16::from_le_bytes([archive_bytes[pos + 32], archive_bytes[pos + 33]]) as usize;
+        let local_offset = u32::from_le_bytes([
+            archive_bytes[pos + 42],
+            archive_bytes[pos + 43],
+            archive_bytes[pos + 44],
+            archive_bytes[pos + 45],
+        ]) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        if name_end > archive_bytes.len() {
+            return Err(PlaybackError::DownloadFailed(
+                "invalid zip: truncated entry name".to_owned(),
+            ));
+        }
+        let entry_name = std::str::from_utf8(&archive_bytes[name_start..name_end]).unwrap_or("");
+        pos = name_end + extra_len + comment_len;
+
+        if entry_name.ends_with('/') {
+            continue;
+        }
+        let basename = entry_name.rsplit(['/', '\\']).next().unwrap_or(entry_name);
+        if !basename.eq_ignore_ascii_case(target_exe_name) {
+            continue;
+        }
+
+        if local_offset + 30 > archive_bytes.len()
+            || &archive_bytes[local_offset..local_offset + 4] != b"PK\x03\x04"
+        {
+            return Err(PlaybackError::DownloadFailed(
+                "invalid zip: corrupt local file header".to_owned(),
+            ));
+        }
+        let local_name_len = u16::from_le_bytes([
+            archive_bytes[local_offset + 26],
+            archive_bytes[local_offset + 27],
+        ]) as usize;
+        let local_extra_len = u16::from_le_bytes([
+            archive_bytes[local_offset + 28],
+            archive_bytes[local_offset + 29],
+        ]) as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_end = data_start.saturating_add(comp_size);
+        if data_end > archive_bytes.len() {
+            return Err(PlaybackError::DownloadFailed(
+                "invalid zip: truncated entry data".to_owned(),
+            ));
+        }
+        let compressed = &archive_bytes[data_start..data_end];
+        let decompressed = match method {
+            0 => compressed.to_vec(),
+            8 => {
+                let mut out = Vec::new();
+                DeflateDecoder::new(compressed)
+                    .read_to_end(&mut out)
+                    .map_err(|e| {
+                        PlaybackError::DownloadFailed(format!("zip deflate decode failed: {e}"))
+                    })?;
+                out
+            }
+            other => {
+                return Err(PlaybackError::DownloadFailed(format!(
+                    "unsupported zip compression method: {other}"
+                )));
+            }
+        };
+
+        let actual_crc = crc32fast::hash(&decompressed);
+        if actual_crc != expected_crc {
+            return Err(PlaybackError::DownloadFailed(format!(
+                "zip CRC32 mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+            )));
+        }
+        return Ok(decompressed);
+    }
+
+    Err(PlaybackError::DownloadFailed(format!(
+        "zip archive did not contain `{target_exe_name}`"
+    )))
 }
 
 async fn wait_for_ws_port(

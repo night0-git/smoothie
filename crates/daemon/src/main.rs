@@ -12,7 +12,7 @@ use smoothie_daemon::ipc::{DEFAULT_OAUTH_REDIRECT_URI, DaemonConfig, run_daemon_
 use smoothie_daemon::log::{LOG_DIR_ENV_VAR, LogConfig};
 use smoothie_daemon::net::{AuthManager, SpotifyNetClient};
 use smoothie_daemon::playback::{
-    DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig, pair_soloist,
+    DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig, download_soloist, pair_soloist,
 };
 use smoothie_daemon::store::Store;
 use smoothie_protocol::{Endpoint, IpcListener, default_endpoint};
@@ -31,7 +31,9 @@ struct CliArgs {
     oauth_client_id: Option<String>,
     oauth_redirect_uri: String,
     enable_soloist: bool,
+    auto_download_soloist: bool,
     pair_soloist_only: bool,
+    update_soloist_only: bool,
     auto_sync_on_start: bool,
     verbose: bool,
     show_help: bool,
@@ -54,7 +56,9 @@ impl CliArgs {
         let mut oauth_redirect_uri = env::var("SPOTIFY_REDIRECT_URI")
             .unwrap_or_else(|_| DEFAULT_OAUTH_REDIRECT_URI.to_owned());
         let mut enable_soloist = true;
+        let mut auto_download_soloist = true;
         let mut pair_soloist_only = false;
+        let mut update_soloist_only = false;
         let mut auto_sync_on_start = true;
         let mut verbose = false;
         let mut show_help = false;
@@ -95,6 +99,12 @@ impl CliArgs {
                 "--pair-soloist" => {
                     pair_soloist_only = true;
                 }
+                "--update-soloist" => {
+                    update_soloist_only = true;
+                }
+                "--no-soloist-download" => {
+                    auto_download_soloist = false;
+                }
                 "--device-name" => {
                     device_name = next_value(&mut args, "--device-name")?;
                 }
@@ -132,7 +142,9 @@ impl CliArgs {
             oauth_client_id,
             oauth_redirect_uri,
             enable_soloist,
+            auto_download_soloist,
             pair_soloist_only,
+            update_soloist_only,
             auto_sync_on_start,
             verbose,
             show_help,
@@ -160,6 +172,8 @@ fn print_usage() {
          \t--soloist-bin <PATH>   Explicit path to the Soloist executable\n\
          \t--soloist-key <KEY>    Soloist API key (fallback: SPOTIFY_SOLOIST_KEY)\n\
          \t--pair-soloist         Run one-time Soloist ZeroConf pairing into --data-dir and exit\n\
+         \t--update-soloist       Download or refresh the managed Soloist binary into --data-dir and exit\n\
+         \t--no-soloist-download  Do not automatically download Soloist when missing or expired\n\
          \t--device-name <NAME>   Spotify Connect device name (default: Smoothie)\n\
          \t--client-id <ID>       Spotify OAuth client ID (fallback: SPOTIFY_CLIENT_ID)\n\
          \t--redirect-uri <URI>   OAuth redirect URI (fallback: SPOTIFY_REDIRECT_URI)\n\
@@ -195,16 +209,26 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: CliArgs) -> Result<(), String> {
-    let resolved_log_dir = if cli.disable_log_file || cli.pair_soloist_only {
-        None
-    } else if let Some(dir) = cli.log_dir {
-        Some(dir)
-    } else if cli.custom_data_dir {
-        Some(cli.data_dir.join("logs"))
-    } else {
-        Some(default_log_dir())
-    };
+    let resolved_log_dir =
+        if cli.disable_log_file || cli.pair_soloist_only || cli.update_soloist_only {
+            None
+        } else if let Some(dir) = cli.log_dir {
+            Some(dir)
+        } else if cli.custom_data_dir {
+            Some(cli.data_dir.join("logs"))
+        } else {
+            Some(default_log_dir())
+        };
     let _log_guard = smoothie_daemon::log::init(LogConfig::new(cli.verbose, resolved_log_dir));
+
+    if cli.update_soloist_only {
+        let builds_dir = cli.data_dir.join("soloist").join("builds");
+        let path = download_soloist(&builds_dir, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!("Soloist ready at {}", path.display());
+        return Ok(());
+    }
 
     if cli.pair_soloist_only {
         let mut soloist_cfg = SoloistConfig::with_dirs(
@@ -212,6 +236,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
             cli.cache_dir.join("soloist-cache"),
         );
         soloist_cfg.soloist_bin = cli.soloist_bin;
+        soloist_cfg.auto_download = cli.auto_download_soloist;
         soloist_cfg.api_key = cli.soloist_api_key;
         soloist_cfg.device_name = cli.device_name;
         return pair_soloist(soloist_cfg).await.map_err(|e| e.to_string());
@@ -282,6 +307,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         );
         soloist_cfg.apply_playback_settings(&playback_settings);
         soloist_cfg.soloist_bin = cli.soloist_bin;
+        soloist_cfg.auto_download = cli.auto_download_soloist;
         soloist_cfg.api_key = cli.soloist_api_key;
         soloist_cfg.device_name = cli.device_name;
 
