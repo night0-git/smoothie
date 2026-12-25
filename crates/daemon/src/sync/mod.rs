@@ -18,7 +18,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use protocol::{
+    use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, DeviceInfo, Event,
         NoticeCode, PlaybackStatus, PlaylistId, PositionAnchor, RepeatMode, SyncState,
         TrackSummary, TrackUri,
@@ -182,7 +182,12 @@ mod tests {
     struct MockNetState {
         transfers: Vec<(DeviceId, bool)>,
         play_uris_calls: Vec<(Option<DeviceId>, Vec<TrackUri>, usize, u64)>,
-        play_context_calls: Vec<(Option<DeviceId>, ContextUri, Option<protocol::Offset>, u64)>,
+        play_context_calls: Vec<(
+            Option<DeviceId>,
+            ContextUri,
+            Option<smoothie_protocol::Offset>,
+            u64,
+        )>,
         pauses: Vec<Option<DeviceId>>,
         created_playlists: usize,
         write_plans: usize,
@@ -212,8 +217,8 @@ mod tests {
         async fn get_current_user_profile(
             &self,
             _lane: PriorityLane,
-        ) -> Result<protocol::UserProfile, NetError> {
-            Ok(protocol::UserProfile {
+        ) -> Result<smoothie_protocol::UserProfile, NetError> {
+            Ok(smoothie_protocol::UserProfile {
                 id: "synthetic_user".to_owned(),
                 display_name: Some("Synthetic User".to_owned()),
                 avatar_url: None,
@@ -282,7 +287,7 @@ mod tests {
             &self,
             device_id: Option<&DeviceId>,
             context_uri: &ContextUri,
-            offset: Option<&protocol::Offset>,
+            offset: Option<&smoothie_protocol::Offset>,
             position_ms: u64,
         ) -> Result<(), NetError> {
             self.state.lock().unwrap().play_context_calls.push((
@@ -399,7 +404,7 @@ mod tests {
             _time_range: &str,
             _limit: usize,
             _lane: PriorityLane,
-        ) -> Result<Vec<protocol::ArtistSummary>, NetError> {
+        ) -> Result<Vec<smoothie_protocol::ArtistSummary>, NetError> {
             Ok(Vec::new())
         }
 
@@ -408,7 +413,7 @@ mod tests {
             _limit: usize,
             _offset: usize,
             _lane: PriorityLane,
-        ) -> Result<Vec<protocol::AlbumSummary>, NetError> {
+        ) -> Result<Vec<smoothie_protocol::AlbumSummary>, NetError> {
             Ok(Vec::new())
         }
 
@@ -417,8 +422,8 @@ mod tests {
             _limit: usize,
             _after: Option<&str>,
             _lane: PriorityLane,
-        ) -> Result<protocol::FollowedArtistsPage, NetError> {
-            Ok(protocol::FollowedArtistsPage {
+        ) -> Result<smoothie_protocol::FollowedArtistsPage, NetError> {
+            Ok(smoothie_protocol::FollowedArtistsPage {
                 artists: Vec::new(),
                 next_cursor: None,
             })
@@ -428,15 +433,15 @@ mod tests {
             &self,
             _album_id: &AlbumId,
             _lane: PriorityLane,
-        ) -> Result<protocol::AlbumDetail, NetError> {
+        ) -> Result<smoothie_protocol::AlbumDetail, NetError> {
             Err(NetError::NotAuthenticated)
         }
 
         async fn get_artist_detail(
             &self,
-            _artist_id: &protocol::ArtistId,
+            _artist_id: &smoothie_protocol::ArtistId,
             _lane: PriorityLane,
-        ) -> Result<protocol::ArtistDetail, NetError> {
+        ) -> Result<smoothie_protocol::ArtistDetail, NetError> {
             Err(NetError::NotAuthenticated)
         }
 
@@ -444,7 +449,7 @@ mod tests {
             &self,
             _playlist_id: &PlaylistId,
             _lane: PriorityLane,
-        ) -> Result<protocol::PlaylistDetail, NetError> {
+        ) -> Result<smoothie_protocol::PlaylistDetail, NetError> {
             Err(NetError::NotAuthenticated)
         }
 
@@ -453,8 +458,8 @@ mod tests {
             query: &str,
             _limit: usize,
             _lane: PriorityLane,
-        ) -> Result<protocol::CatalogSearchResults, NetError> {
-            Ok(protocol::CatalogSearchResults {
+        ) -> Result<smoothie_protocol::CatalogSearchResults, NetError> {
+            Ok(smoothie_protocol::CatalogSearchResults {
                 query: query.to_owned(),
                 tracks: Vec::new(),
                 albums: Vec::new(),

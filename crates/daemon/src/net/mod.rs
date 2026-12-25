@@ -59,8 +59,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use protocol::{DeviceId, PlaylistId, RepeatMode, TrackUri};
     use serde_json::{Value, json};
+    use smoothie_protocol::{DeviceId, PlaylistId, RepeatMode, TrackUri};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -594,7 +594,10 @@ mod tests {
         client.remove_from_library(&uris).await.unwrap();
 
         let album_tracks = client
-            .fetch_album_tracks(&protocol::AlbumId::from("alb_9"), PriorityLane::Interactive)
+            .fetch_album_tracks(
+                &smoothie_protocol::AlbumId::from("alb_9"),
+                PriorityLane::Interactive,
+            )
             .await
             .unwrap();
         assert_eq!(album_tracks.len(), 1);

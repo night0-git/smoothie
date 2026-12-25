@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use protocol::{Command, IpcError, ResponseData};
 use sha2::{Digest, Sha256};
+use smoothie_protocol::{Command, IpcError, ResponseData};
 use tokio::sync::Semaphore;
 use url::Url;
 

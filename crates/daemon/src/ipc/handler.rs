@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use protocol::{
+use smoothie_protocol::{
     AlbumRef, Command, ContextUri, DaemonSnapshot, Event, HealthTelemetry, IpcError,
     LibrarySyncPhase, LibrarySyncState, NoticeCode, NoticeLevel, PlaylistId, PlaylistSummary,
     QueueLayer, ResponseData, TrackSummary, TrackUri,
@@ -211,7 +211,7 @@ where
     /// Spawns a non-blocking one-shot `GET /me/player` hydration when authenticated and `Detached`
     /// so already-active remote Connect devices surface immediately without delaying IPC bind.
     pub(crate) async fn maybe_start_initial_reconcile(&mut self) {
-        if self.sync.sync_state() == protocol::SyncState::Detached
+        if self.sync.sync_state() == smoothie_protocol::SyncState::Detached
             && self.net.is_authenticated().await
         {
             self.spawn_initial_reconcile();
@@ -680,7 +680,7 @@ where
                 #[cfg(feature = "extras")]
                 self.extras.on_authenticated();
                 let _ = self.trigger_library_sync(false);
-                if self.sync.sync_state() == protocol::SyncState::Detached {
+                if self.sync.sync_state() == smoothie_protocol::SyncState::Detached {
                     self.spawn_initial_reconcile();
                 }
             }
@@ -847,7 +847,7 @@ where
     async fn handle_play_context(
         &mut self,
         context_uri: ContextUri,
-        offset: Option<protocol::Offset>,
+        offset: Option<smoothie_protocol::Offset>,
         position_ms: u64,
         resume_saved: bool,
         apply_saved_prefs: bool,
@@ -878,7 +878,7 @@ where
                 .iter()
                 .position(|t| track_matches_uri_or_relink(t, last_uri))
         {
-            eff_offset = Some(protocol::Offset::Position(idx));
+            eff_offset = Some(smoothie_protocol::Offset::Position(idx));
             eff_pos = resume.prefs.last_position_ms;
         }
 
@@ -943,7 +943,7 @@ where
 
     async fn handle_resume_session_snapshot(
         &mut self,
-        id: protocol::SnapshotId,
+        id: smoothie_protocol::SnapshotId,
     ) -> Result<ResponseData, IpcError> {
         let record = self
             .store
@@ -1068,7 +1068,7 @@ where
 
     async fn handle_stage_commit(
         &mut self,
-        stage_id: protocol::StageId,
+        stage_id: smoothie_protocol::StageId,
     ) -> Result<ResponseData, IpcError> {
         let (playlist_id, plan, final_tracks) = {
             let stage = self.stages.get(stage_id).map_err(map_builder_err)?;
@@ -1257,7 +1257,7 @@ where
         if is_synthetic_webapi_context(Some(ctx)) {
             return;
         }
-        let prefs = protocol::ContextPlaybackPrefs {
+        let prefs = smoothie_protocol::ContextPlaybackPrefs {
             shuffle: pb.shuffle,
             repeat: pb.repeat,
             last_track_uri: None,

@@ -47,7 +47,7 @@ pub enum BuilderError {
 
 #[cfg(test)]
 mod tests {
-    use protocol::{
+    use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, ContextUri, PlaylistId, PlaylistSetOp,
         QueueLayer, SortField, TrackSummary, TrackUri,
     };

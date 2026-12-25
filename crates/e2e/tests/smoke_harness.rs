@@ -3,12 +3,12 @@
 
 use std::time::Duration;
 
-use protocol::{Command, Event, ResponseData};
 use smoothie_e2e::harness::{
     DaemonProcess, DaemonSpawnConfig, TestEnv, mock_soloist_bin, run_ctl, wait_for_event,
 };
 use smoothie_e2e::mock_external::MockExternalServers;
 use smoothie_e2e::mock_spotify::MockSpotifyServer;
+use smoothie_protocol::{Command, Event, ResponseData};
 
 #[tokio::test]
 async fn e2e_harness_boots_real_binaries_against_mock_servers() {

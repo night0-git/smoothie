@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use protocol::{
+use rusqlite::{OptionalExtension, Transaction, params};
+use smoothie_protocol::{
     AlbumId, AlbumRef, ArtistRef, ContextPlaybackPrefs, PlaylistId, PlaylistSummary, RepeatMode,
     TrackSummary, TrackUri,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::store::{Store, StoreError};
 

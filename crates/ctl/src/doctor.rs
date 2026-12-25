@@ -6,11 +6,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use protocol::{
+use serde::Serialize;
+use smoothie_protocol::{
     Command, DaemonClient, DaemonHandle, DaemonSnapshot, DeviceInfo, Event, HealthTelemetry,
     LibrarySyncPhase, PlaybackStatus, RepeatMode, ResponseData, SyncState, TrackSummary, TrackUri,
 };
-use serde::Serialize;
 use tokio::sync::{Mutex, Notify};
 
 const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -1485,7 +1485,7 @@ async fn stage_extras(session: &mut DoctorSession) {
             } else {
                 for shelf in &home.shelves {
                     for item in &shelf.items {
-                        if let protocol::BrowseItem::Track(tr) = item {
+                        if let smoothie_protocol::BrowseItem::Track(tr) = item {
                             if sample_track.is_none() {
                                 sample_track = Some(tr.clone());
                             }
@@ -1729,7 +1729,7 @@ fn format_devices(devices: &[DeviceInfo]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{
+    use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, ClientFrame, ConnectOptions, DeviceId, Endpoint,
         IpcListener, LibrarySyncState, PROTOCOL_VERSION, PlaybackState, PlaylistId,
         PlaylistSummary, QueueSummary, ServerFrame, read_frame, write_frame,

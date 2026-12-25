@@ -4,15 +4,15 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use protocol::{
-    AudioQuality, ClientError, Command, ContextPlaybackPrefs, ContextUri, Event, IpcError,
-    LibrarySyncPhase, NoticeCode, PlaybackSettings, PlaylistId, RepeatMode, ResponseData, TrackUri,
-};
 use smoothie_e2e::harness::{
     DaemonProcess, DaemonSpawnConfig, TestEnv, mock_soloist_bin, read_soloist_prefs, wait_for_event,
 };
 use smoothie_e2e::mock_external::MockExternalServers;
 use smoothie_e2e::mock_spotify::MockSpotifyServer;
+use smoothie_protocol::{
+    AudioQuality, ClientError, Command, ContextPlaybackPrefs, ContextUri, Event, IpcError,
+    LibrarySyncPhase, NoticeCode, PlaybackSettings, PlaylistId, RepeatMode, ResponseData, TrackUri,
+};
 
 #[tokio::test]
 async fn rate_limit_429_fails_fast_on_interactive_and_waits_on_background() {

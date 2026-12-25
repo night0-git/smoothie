@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use protocol::{Command, IpcError, ResponseData, UserProfile};
+use smoothie_protocol::{Command, IpcError, ResponseData, UserProfile};
 use tokio::sync::mpsc;
 
 use crate::extras::{ExtrasContext, ExtrasMsg, ExtrasReply, ExtrasService};

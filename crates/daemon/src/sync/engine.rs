@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use protocol::{
+use smoothie_protocol::{
     ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, NoticeCode, NoticeLevel, Offset,
     PlaybackState, PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer, RepeatMode, SyncState,
     TrackSummary, TrackUri,
@@ -43,7 +43,7 @@ where
     B: PlaybackBackend,
     N: NetClient,
 {
-    /// Creates a new `SyncEngine` emitting outbound `protocol::Event` notifications onto `event_tx`.
+    /// Creates a new `SyncEngine` emitting outbound `smoothie_protocol::Event` notifications onto `event_tx`.
     pub fn new(
         backend: B,
         net: N,

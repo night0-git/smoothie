@@ -3,13 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use protocol::{
-    AlbumId, ArtistId, ClientError, Command, Event, IpcError, PlaylistId, ResponseData,
-    TopTimeRange, TrackUri,
-};
 use smoothie_e2e::harness::{DaemonProcess, DaemonSpawnConfig, TestEnv, wait_for_event};
 use smoothie_e2e::mock_external::MockExternalServers;
 use smoothie_e2e::mock_spotify::MockSpotifyServer;
+use smoothie_protocol::{
+    AlbumId, ArtistId, ClientError, Command, Event, IpcError, PlaylistId, ResponseData,
+    TopTimeRange, TrackUri,
+};
 
 #[tokio::test]
 async fn all_six_extras_services_round_trip_coalesce_and_cache_over_real_ipc() {

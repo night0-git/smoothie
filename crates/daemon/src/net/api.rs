@@ -2,12 +2,12 @@
 
 use std::future::Future;
 
-use protocol::{
+use serde_json::Value;
+use smoothie_protocol::{
     AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistRef, ArtistSummary,
     CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, FollowedArtistsPage, Offset,
     PlaylistDetail, PlaylistId, RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
-use serde_json::Value;
 
 use crate::builder::WritePlan;
 use crate::net::{NetError, PriorityLane};

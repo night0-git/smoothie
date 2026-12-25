@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use protocol::{ConnectOptions, DaemonClient, Endpoint, Event, EventStream};
 use serde_json::json;
+use smoothie_protocol::{ConnectOptions, DaemonClient, Endpoint, Event, EventStream};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -314,7 +314,7 @@ fn bin_path(name: &str) -> PathBuf {
     let path = target_bin_dir().join(file_name);
     assert!(
         path.is_file(),
-        "expected compiled binary at {} (run `cargo build -p daemon -p ctl -p smoothie-e2e`)",
+        "expected compiled binary at {} (run `cargo build -p smoothie-daemon -p smoothie-ctl -p smoothie-e2e`)",
         path.display()
     );
     path

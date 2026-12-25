@@ -6,7 +6,7 @@ mod sync_library;
 
 use std::future::Future;
 
-use protocol::{IpcError, PlaylistId};
+use smoothie_protocol::{IpcError, PlaylistId};
 
 use crate::builder::BuilderError;
 use crate::net::{NetClient, NetError, NetTelemetrySnapshot, SpotifyNetClient};
@@ -159,7 +159,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use protocol::{
+    use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, ClientFrame, Command,
         ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Endpoint, Event, IpcError,
         IpcListener, IpcStream, LibrarySyncPhase, PROTOCOL_VERSION, PlaybackStatus, PlaylistId,
@@ -304,7 +304,7 @@ mod tests {
         liked: Vec<StoredPlaylistTrack>,
         fetch_items_calls: usize,
         write_plan_calls: usize,
-        play_context_calls: Vec<(ContextUri, Option<protocol::Offset>, u64)>,
+        play_context_calls: Vec<(ContextUri, Option<smoothie_protocol::Offset>, u64)>,
         remote_playback: Option<RemotePlayback>,
         volume_disallowed: bool,
     }
@@ -346,9 +346,9 @@ mod tests {
         async fn get_current_user_profile(
             &self,
             _lane: PriorityLane,
-        ) -> Result<protocol::UserProfile, NetError> {
+        ) -> Result<smoothie_protocol::UserProfile, NetError> {
             self.req_count.fetch_add(1, Ordering::Relaxed);
-            Ok(protocol::UserProfile {
+            Ok(smoothie_protocol::UserProfile {
                 id: "synthetic_user_1".to_owned(),
                 display_name: Some("Synthetic Listener".to_owned()),
                 avatar_url: Some("https://example.invalid/avatar.jpg".to_owned()),
@@ -393,7 +393,7 @@ mod tests {
             &self,
             _device_id: Option<&DeviceId>,
             context_uri: &ContextUri,
-            offset: Option<&protocol::Offset>,
+            offset: Option<&smoothie_protocol::Offset>,
             position_ms: u64,
         ) -> Result<(), NetError> {
             self.state.lock().unwrap().play_context_calls.push((
@@ -578,7 +578,7 @@ mod tests {
             _time_range: &str,
             _limit: usize,
             _lane: PriorityLane,
-        ) -> Result<Vec<protocol::ArtistSummary>, NetError> {
+        ) -> Result<Vec<smoothie_protocol::ArtistSummary>, NetError> {
             Ok(Vec::new())
         }
 
@@ -587,7 +587,7 @@ mod tests {
             _limit: usize,
             _offset: usize,
             _lane: PriorityLane,
-        ) -> Result<Vec<protocol::AlbumSummary>, NetError> {
+        ) -> Result<Vec<smoothie_protocol::AlbumSummary>, NetError> {
             Ok(Vec::new())
         }
 
@@ -596,8 +596,8 @@ mod tests {
             _limit: usize,
             _after: Option<&str>,
             _lane: PriorityLane,
-        ) -> Result<protocol::FollowedArtistsPage, NetError> {
-            Ok(protocol::FollowedArtistsPage {
+        ) -> Result<smoothie_protocol::FollowedArtistsPage, NetError> {
+            Ok(smoothie_protocol::FollowedArtistsPage {
                 artists: Vec::new(),
                 next_cursor: None,
             })
@@ -607,15 +607,15 @@ mod tests {
             &self,
             _album_id: &AlbumId,
             _lane: PriorityLane,
-        ) -> Result<protocol::AlbumDetail, NetError> {
+        ) -> Result<smoothie_protocol::AlbumDetail, NetError> {
             Err(NetError::NotAuthenticated)
         }
 
         async fn get_artist_detail(
             &self,
-            _artist_id: &protocol::ArtistId,
+            _artist_id: &smoothie_protocol::ArtistId,
             _lane: PriorityLane,
-        ) -> Result<protocol::ArtistDetail, NetError> {
+        ) -> Result<smoothie_protocol::ArtistDetail, NetError> {
             Err(NetError::NotAuthenticated)
         }
 
@@ -623,7 +623,7 @@ mod tests {
             &self,
             _playlist_id: &PlaylistId,
             _lane: PriorityLane,
-        ) -> Result<protocol::PlaylistDetail, NetError> {
+        ) -> Result<smoothie_protocol::PlaylistDetail, NetError> {
             Err(NetError::NotAuthenticated)
         }
 
@@ -632,8 +632,8 @@ mod tests {
             query: &str,
             _limit: usize,
             _lane: PriorityLane,
-        ) -> Result<protocol::CatalogSearchResults, NetError> {
-            Ok(protocol::CatalogSearchResults {
+        ) -> Result<smoothie_protocol::CatalogSearchResults, NetError> {
+            Ok(smoothie_protocol::CatalogSearchResults {
                 query: query.to_owned(),
                 tracks: Vec::new(),
                 albums: Vec::new(),
@@ -1104,7 +1104,11 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0],
-            (ctx_uri, Some(protocol::Offset::Position(0)), 34_000)
+            (
+                ctx_uri,
+                Some(smoothie_protocol::Offset::Position(0)),
+                34_000
+            )
         );
 
         let _ = shutdown_tx.send(true);
@@ -1375,7 +1379,7 @@ mod tests {
             loop {
                 match send_cmd(&mut client, req_id, Command::GetSnapshot).await.1 {
                     Ok(ResponseData::Snapshot(s))
-                        if s.sync_state == protocol::SyncState::RemoteActive =>
+                        if s.sync_state == smoothie_protocol::SyncState::RemoteActive =>
                     {
                         req_id += 1;
                         return s;
@@ -1401,10 +1405,10 @@ mod tests {
         ));
         assert_eq!(
             call_ok!(Command::GetPlaybackSettings),
-            ResponseData::PlaybackSettings(protocol::PlaybackSettings::default())
+            ResponseData::PlaybackSettings(smoothie_protocol::PlaybackSettings::default())
         );
-        let custom_settings = protocol::PlaybackSettings {
-            quality: protocol::AudioQuality::VeryHigh,
+        let custom_settings = smoothie_protocol::PlaybackSettings {
+            quality: smoothie_protocol::AudioQuality::VeryHigh,
             normalize: false,
             audio_device: Some("alsa_output.default".to_owned()),
             initial_volume: 65,
@@ -1529,7 +1533,7 @@ mod tests {
                 req_id += 1;
                 if let Ok(ResponseData::Snapshot(s)) =
                     send_cmd(&mut client, id, Command::GetSnapshot).await.1
-                    && s.sync_state == protocol::SyncState::LocalActive
+                    && s.sync_state == smoothie_protocol::SyncState::LocalActive
                 {
                     break;
                 }
@@ -1611,7 +1615,7 @@ mod tests {
         ));
         assert!(matches!(
             call_err!(Command::ResumeSessionSnapshot {
-                id: protocol::SnapshotId(999_999)
+                id: smoothie_protocol::SnapshotId(999_999)
             }),
             IpcError::NotFound { .. }
         ));
@@ -1675,7 +1679,7 @@ mod tests {
         assert_eq!(
             call_ok!(Command::PlayContext {
                 context_uri: ctx_uri,
-                offset: Some(protocol::Offset::Position(0)),
+                offset: Some(smoothie_protocol::Offset::Position(0)),
                 position_ms: 0,
                 resume_saved: false,
                 apply_saved_prefs: true,
@@ -1715,7 +1719,7 @@ mod tests {
         assert!(matches!(
             call_ok!(Command::StageSetOp {
                 stage_id,
-                op: protocol::PlaylistSetOp::Merge,
+                op: smoothie_protocol::PlaylistSetOp::Merge,
                 other_playlist_id: PlaylistId::from("pl_beta"),
             }),
             ResponseData::Stage(s) if s.track_count == 3
@@ -1793,14 +1797,15 @@ mod tests {
             shutdown_tx,
         ));
 
-        let opts = protocol::ConnectOptions::new(endpoint.clone(), true, false, "split-a");
-        let (handle_a, mut events_a) = protocol::DaemonClient::connect_or_spawn(&opts)
+        let opts = smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "split-a");
+        let (handle_a, mut events_a) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
             .await
             .unwrap()
             .split();
 
-        let opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, false, "split-b");
-        let (handle_b, mut events_b) = protocol::DaemonClient::connect_or_spawn(&opts_b)
+        let opts_b =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "split-b");
+        let (handle_b, mut events_b) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts_b)
             .await
             .unwrap()
             .split();
@@ -1892,11 +1897,17 @@ mod tests {
         ));
 
         // Healthy sibling client stays attached throughout all misuse cases.
-        let opts = protocol::ConnectOptions::new(endpoint.clone(), true, false, "healthy-sibling");
-        let (healthy, mut healthy_events) = protocol::DaemonClient::connect_or_spawn(&opts)
-            .await
-            .unwrap()
-            .split();
+        let opts = smoothie_protocol::ConnectOptions::new(
+            endpoint.clone(),
+            true,
+            false,
+            "healthy-sibling",
+        );
+        let (healthy, mut healthy_events) =
+            smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+                .await
+                .unwrap()
+                .split();
 
         // 1. Sending Request before Hello returns structured InvalidArgument and closes cleanly.
         {
@@ -2008,14 +2019,16 @@ mod tests {
             shutdown_tx,
         ));
 
-        let opts_a = protocol::ConnectOptions::new(endpoint.clone(), true, false, "conv-a");
-        let (client_a, mut events_a) = protocol::DaemonClient::connect_or_spawn(&opts_a)
+        let opts_a =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "conv-a");
+        let (client_a, mut events_a) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts_a)
             .await
             .unwrap()
             .split();
 
-        let opts_b = protocol::ConnectOptions::new(endpoint.clone(), true, false, "conv-b");
-        let (client_b, mut events_b) = protocol::DaemonClient::connect_or_spawn(&opts_b)
+        let opts_b =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "conv-b");
+        let (client_b, mut events_b) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts_b)
             .await
             .unwrap()
             .split();

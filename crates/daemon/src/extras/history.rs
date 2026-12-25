@@ -6,7 +6,7 @@
 //! playlist metadata edits (`PUT /playlists/{id}`) through `daemon::net` off the `DaemonCore`
 //! actor loop.
 
-use protocol::{
+use smoothie_protocol::{
     AlbumSummary, ArtistSummary, Command, FollowedArtistsPage, IpcError, PlaylistId, ResponseData,
     TopTimeRange, TrackSummary,
 };
@@ -301,7 +301,7 @@ fn map_net_err(err: NetError) -> IpcError {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use protocol::{
+    use smoothie_protocol::{
         AlbumDetail, AlbumId, AlbumRef, ArtistDetail, ArtistId, ArtistRef, CatalogSearchResults,
         ContextUri, DeviceId, DeviceInfo, Offset, PlaylistDetail, RepeatMode, TrackUri,
         UserProfile,

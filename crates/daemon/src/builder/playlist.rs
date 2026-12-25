@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use protocol::{
+use smoothie_protocol::{
     BuilderOp, PlaylistDiffPreview, PlaylistId, PlaylistSetOp, StageId, StageSummary, TrackSummary,
     TrackUri,
 };

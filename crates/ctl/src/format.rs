@@ -1,11 +1,11 @@
 //! Human-readable and JSON output formatting for `smoothie-ctl`.
 
-use protocol::{
+use serde_json::json;
+use smoothie_protocol::{
     ContextPlaybackPrefs, DaemonSnapshot, DeviceInfo, Event, HealthTelemetry, PlaylistDiffPreview,
     PlaylistSummary, QueueLayer, QueueSlice, QueueSummary, ResponseData, SessionSnapshotSummary,
     StageSummary, TrackSummary,
 };
-use serde_json::json;
 
 /// Formats a `ResponseData` reply for stdout (`--json` or human-readable).
 pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
@@ -507,7 +507,7 @@ fn format_track_inline(track: &TrackSummary) -> String {
     )
 }
 
-fn project_position_ms(anchor: protocol::PositionAnchor, duration_ms: u64) -> u64 {
+fn project_position_ms(anchor: smoothie_protocol::PositionAnchor, duration_ms: u64) -> u64 {
     let raw = if anchor.timestamp_ms > 0 && anchor.speed > 0.0 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

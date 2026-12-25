@@ -1,5 +1,5 @@
 [package]
-name = "daemon"
+name = "smoothie-daemon"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [lib]
-name = "daemon"
+name = "smoothie_daemon"
 path = "src/lib.rs"
 
 [[bin]]
@@ -22,7 +22,7 @@ extras = []
 [dependencies]
 base64 = "0.22"
 futures-util = "0.3"
-protocol = { path = "../protocol" }
+smoothie-protocol = { path = "../protocol" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -37,4 +37,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
 
 [dev-dependencies]
-protocol = { path = "../protocol", features = ["client"] }
+smoothie-protocol = { path = "../protocol", features = ["client"] }

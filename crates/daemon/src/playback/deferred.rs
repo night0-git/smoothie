@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use protocol::{DeviceId, RepeatMode};
+use smoothie_protocol::{DeviceId, RepeatMode};
 use tokio::sync::broadcast;
 
 use crate::playback::{BackendEvent, BackendQueueSnapshot, PlaybackBackend, PlaybackError};
@@ -120,7 +120,7 @@ where
         self.current().is_some_and(|b| b.has_saved_credentials())
     }
 
-    fn apply_settings(&self, settings: &protocol::PlaybackSettings) {
+    fn apply_settings(&self, settings: &smoothie_protocol::PlaybackSettings) {
         if let Some(b) = self.current() {
             b.apply_settings(settings);
         }

@@ -8,7 +8,7 @@ GUI_BIN="$ROOT/frontends/spotifast/target/release/spotifast"
 STALE_SIBLING="$ROOT/frontends/spotifast/target/release/smoothied"
 
 echo "==> Building smoothied and smoothie-ctl (release)..."
-cargo build --release --manifest-path "$ROOT/Cargo.toml" -p daemon -p ctl
+cargo build --release --manifest-path "$ROOT/Cargo.toml" -p smoothie-daemon -p smoothie-ctl
 
 echo "==> Building spotifast (release)..."
 cargo build --release --manifest-path "$ROOT/frontends/spotifast/Cargo.toml"

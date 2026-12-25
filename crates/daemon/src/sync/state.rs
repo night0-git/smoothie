@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use protocol::{ContextUri, PositionAnchor};
+use smoothie_protocol::{ContextUri, PositionAnchor};
 use thiserror::Error;
 
 use crate::builder::BuilderError;

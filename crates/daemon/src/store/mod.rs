@@ -122,7 +122,7 @@ fn configure_connection(conn: &Connection, enable_wal: bool) -> Result<(), Store
 
 #[cfg(test)]
 mod tests {
-    use protocol::{
+    use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, ContextPlaybackPrefs, ContextUri, PlaylistId,
         QueueLayer, RepeatMode, TrackSummary, TrackUri,
     };

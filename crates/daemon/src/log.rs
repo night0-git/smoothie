@@ -32,9 +32,9 @@ pub const DEFAULT_MAX_FILES: usize = 7;
 /// Bounded queue capacity between callers and the background log writer thread.
 const WRITER_CHANNEL_CAPACITY: usize = 2048;
 
-const DEFAULT_STDERR_FILTER: &str = "daemon=info,warn";
-const DEFAULT_VERBOSE_FILTER: &str = "daemon=debug,warn";
-const DEFAULT_FILE_FILTER: &str = "daemon=debug,warn";
+const DEFAULT_STDERR_FILTER: &str = "smoothie_daemon=info,daemon=info,warn";
+const DEFAULT_VERBOSE_FILTER: &str = "smoothie_daemon=debug,daemon=debug,warn";
+const DEFAULT_FILE_FILTER: &str = "smoothie_daemon=debug,daemon=debug,warn";
 
 /// Configuration for initializing `smoothied` logging.
 #[derive(Debug, Clone)]
@@ -152,11 +152,11 @@ pub(crate) fn parse_filter_directive(spec: &str) -> String {
         return trimmed.to_owned();
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "1" | "true" | "verbose" | "debug" => "daemon=debug,warn".to_owned(),
-        "trace" => "daemon=trace,warn".to_owned(),
-        "info" => "daemon=info,warn".to_owned(),
-        "warn" | "warning" => "daemon=warn,warn".to_owned(),
-        "error" | "0" | "false" | "off" => "daemon=error,error".to_owned(),
+        "1" | "true" | "verbose" | "debug" => "smoothie_daemon=debug,daemon=debug,warn".to_owned(),
+        "trace" => "smoothie_daemon=trace,daemon=trace,warn".to_owned(),
+        "info" => "smoothie_daemon=info,daemon=info,warn".to_owned(),
+        "warn" | "warning" => "smoothie_daemon=warn,daemon=warn,warn".to_owned(),
+        "error" | "0" | "false" | "off" => "smoothie_daemon=error,daemon=error,error".to_owned(),
         _ => trimmed.to_owned(),
     }
 }
@@ -577,11 +577,26 @@ mod tests {
 
     #[test]
     fn parse_filter_directive_maps_shorthands_and_passes_directives_through() {
-        assert_eq!(parse_filter_directive("debug"), "daemon=debug,warn");
-        assert_eq!(parse_filter_directive("VERBOSE"), "daemon=debug,warn");
-        assert_eq!(parse_filter_directive("1"), "daemon=debug,warn");
-        assert_eq!(parse_filter_directive("trace"), "daemon=trace,warn");
-        assert_eq!(parse_filter_directive("info"), "daemon=info,warn");
+        assert_eq!(
+            parse_filter_directive("debug"),
+            "smoothie_daemon=debug,daemon=debug,warn"
+        );
+        assert_eq!(
+            parse_filter_directive("VERBOSE"),
+            "smoothie_daemon=debug,daemon=debug,warn"
+        );
+        assert_eq!(
+            parse_filter_directive("1"),
+            "smoothie_daemon=debug,daemon=debug,warn"
+        );
+        assert_eq!(
+            parse_filter_directive("trace"),
+            "smoothie_daemon=trace,daemon=trace,warn"
+        );
+        assert_eq!(
+            parse_filter_directive("info"),
+            "smoothie_daemon=info,daemon=info,warn"
+        );
         assert_eq!(
             parse_filter_directive("daemon::ws=trace,daemon::http=debug"),
             "daemon::ws=trace,daemon::http=debug"

@@ -5,7 +5,7 @@
 //! tracks (`GET /tracks/{id}`), and online catalog search (`GET /search`, 10-result 2026 Personal
 //! tier cap) through `daemon::net` on `PriorityLane::Interactive` off the `DaemonCore` loop.
 
-use protocol::{
+use smoothie_protocol::{
     AlbumDetail, AlbumId, ArtistDetail, ArtistId, CatalogSearchResults, Command, IpcError,
     PlaylistDetail, PlaylistId, ResponseData, TrackSummary,
 };
@@ -191,7 +191,7 @@ fn map_net_err(err: NetError) -> IpcError {
 
 #[cfg(test)]
 mod tests {
-    use protocol::{
+    use smoothie_protocol::{
         AlbumRef, AlbumSummary, ArtistRef, ArtistSummary, ContextUri, DeviceId, DeviceInfo, Offset,
         PlaylistSummary, RepeatMode, TrackUri, UserProfile,
     };
@@ -322,8 +322,8 @@ mod tests {
             _: usize,
             _: Option<&str>,
             _: PriorityLane,
-        ) -> Result<protocol::FollowedArtistsPage, NetError> {
-            Ok(protocol::FollowedArtistsPage {
+        ) -> Result<smoothie_protocol::FollowedArtistsPage, NetError> {
+            Ok(smoothie_protocol::FollowedArtistsPage {
                 artists: Vec::new(),
                 next_cursor: None,
             })

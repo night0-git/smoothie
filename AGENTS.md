@@ -14,7 +14,7 @@ Minimal, reliable desktop Spotify client in **Rust** for Linux and Windows, focu
 
 ## 2. Core Architectural Invariants
 
-1. **Strict client/daemon boundary:** `crates/protocol` is the only workspace dependency allowed for clients (`ctl` and any future GUI). Clients hold zero sync logic, API calls, or queue mutation rules.
+1. **Strict client/daemon boundary:** `crates/protocol` (`smoothie-protocol`) is the only workspace dependency allowed for clients (`smoothie-ctl` and any future GUI). Clients hold zero sync logic, API calls, or queue mutation rules.
 2. **Decoupled cold-start:** Open local SQLite (WAL + FTS5) and bind local IPC immediately so library search, playlist browsing, and queue editing work right away while playback backend startup and delta library sync run asynchronously in parallel.
 3. **Single network egress (`daemon::net`):** All Spotify Web API traffic flows through one HTTP/2 pool with 3-lane priority scheduling (`Interactive > Reconcile > Background`), request coalescing, strict `Retry-After` handling, and push-over-poll state updates.
 4. **Local-first storage (`daemon::store`):** SQLite keyed by playlist `snapshot_id` for zero-fetch unchanged syncs, offline FTS5 search, local playlist locks, per-context playback/resume state, and session snapshots.
@@ -24,9 +24,9 @@ Minimal, reliable desktop Spotify client in **Rust** for Linux and Windows, focu
 
 ## 3. Project Navigation
 
-- **`crates/protocol`** - Shared wire contract (`Command`, `ResponseData`, `Event`, `IpcError`, strongly typed IDs/models), 4-byte length-prefixed MessagePack framing, and cross-platform local IPC transport (Unix domain socket on Linux, Named Pipe on Windows).
-- **`crates/daemon` (`smoothied`)** - Headless core engine with internal modules: `store` (SQLite WAL/FTS5), `builder` (pure queue and playlist transforms), `net` (OAuth PKCE, HTTP/2 pool, scheduler), `playback` (`PlaybackBackend`, `SoloistBackend`, `DeferredBackend`), `sync` (Connect FSM), `ipc` (multi-client server, command router, delta library sync), and `main.rs` (cold-start orchestrator).
-- **`crates/ctl` (`smoothie-ctl`)** - Thin CLI client depending only on `protocol`, supporting lockfile-coordinated on-demand daemon startup, live event streaming (`watch --json`), and full command coverage.
+- **`crates/protocol` (`smoothie-protocol`)** - Shared wire contract (`Command`, `ResponseData`, `Event`, `IpcError`, strongly typed IDs/models), 4-byte length-prefixed MessagePack framing, and cross-platform local IPC transport (Unix domain socket on Linux, Named Pipe on Windows).
+- **`crates/daemon` (`smoothie-daemon` / `smoothied`)** - Headless core engine with internal modules: `store` (SQLite WAL/FTS5), `builder` (pure queue and playlist transforms), `net` (OAuth PKCE, HTTP/2 pool, scheduler), `playback` (`PlaybackBackend`, `SoloistBackend`, `DeferredBackend`), `sync` (Connect FSM), `ipc` (multi-client server, command router, delta library sync), and `main.rs` (cold-start orchestrator).
+- **`crates/ctl` (`smoothie-ctl`)** - Thin CLI client depending only on `smoothie-protocol`, supporting lockfile-coordinated on-demand daemon startup, live event streaming (`watch --json`), and full command coverage.
 
 ## 4. Notices & Working Standards
 
@@ -35,7 +35,7 @@ Minimal, reliable desktop Spotify client in **Rust** for Linux and Windows, focu
   - `cargo fmt`
   - `cargo test`
   - `cargo clippy --all-targets` (must stay at 0 warnings)
-  - `cargo build -p daemon -p ctl`
+  - `cargo build -p smoothie-daemon -p smoothie-ctl`
 - **Code and review standards (`crates/`):**
   - Use purely synthetic placeholders in tests and fixtures (never real songs, artists, Spotify URIs, or usernames).
   - Explain design rationale directly in source comments rather than citing internal benchmarks or informal feature nicknames; use lowercase concepts or exact Rust type names (`QueueBuilder`, `PlaylistStage`).

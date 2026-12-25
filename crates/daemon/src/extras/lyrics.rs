@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use protocol::{Command, IpcError, LyricsResult, ResponseData, SyncedLyricLine, TrackUri};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
+use smoothie_protocol::{Command, IpcError, LyricsResult, ResponseData, SyncedLyricLine, TrackUri};
 use tokio::sync::Semaphore;
 use url::Url;
 

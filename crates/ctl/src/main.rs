@@ -10,7 +10,7 @@ mod format;
 use std::process::ExitCode;
 
 use clap::Parser;
-use protocol::{
+use smoothie_protocol::{
     ClientError, Command, ConnectOptions, ContextPlaybackPrefs, ContextUri, DaemonClient, DeviceId,
     Event, NoticeCode, PlaylistId, ResponseData, SnapshotId, StageId, TrackUri,
 };
@@ -148,8 +148,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
             let mut next = match current {
-                protocol::ResponseData::PlaybackSettings(s) => s,
-                _ => protocol::PlaybackSettings::default(),
+                smoothie_protocol::ResponseData::PlaybackSettings(s) => s,
+                _ => smoothie_protocol::PlaybackSettings::default(),
             };
             if let Some(q) = quality {
                 next.quality = q.parse()?;
@@ -320,7 +320,7 @@ async fn run_auth(
             ev = client.next_event() => {
                 match ev.map_err(|e| e.to_string())? {
                     Some((ev_seq, Event::Notice {
-                        level: protocol::NoticeLevel::Info,
+                        level: smoothie_protocol::NoticeLevel::Info,
                         code: NoticeCode::AuthRequired,
                         message,
                         ..
@@ -329,7 +329,7 @@ async fn run_auth(
                             print_event(
                                 ev_seq,
                                 &Event::Notice {
-                                    level: protocol::NoticeLevel::Info,
+                                    level: smoothie_protocol::NoticeLevel::Info,
                                     code: NoticeCode::AuthRequired,
                                     message,
                                     retry_after_secs: None,
@@ -342,7 +342,7 @@ async fn run_auth(
                         return Ok(());
                     }
                     Some((ev_seq, Event::Notice {
-                        level: protocol::NoticeLevel::Error,
+                        level: smoothie_protocol::NoticeLevel::Error,
                         code: NoticeCode::AuthRequired,
                         message,
                         ..
@@ -351,7 +351,7 @@ async fn run_auth(
                             print_event(
                                 ev_seq,
                                 &Event::Notice {
-                                    level: protocol::NoticeLevel::Error,
+                                    level: smoothie_protocol::NoticeLevel::Error,
                                     code: NoticeCode::AuthRequired,
                                     message: message.clone(),
                                     retry_after_secs: None,
@@ -390,7 +390,7 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
             if let Some(ctx) = context {
                 Ok(Command::PlayContext {
                     context_uri: ContextUri::from(ctx),
-                    offset: offset.map(protocol::Offset::Position),
+                    offset: offset.map(smoothie_protocol::Offset::Position),
                     position_ms,
                     resume_saved,
                     apply_saved_prefs: !no_saved_prefs,
@@ -540,7 +540,7 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
 
 #[cfg(test)]
 mod tests {
-    use protocol::{ArtistId, ArtistRef, BuilderOp, SortField};
+    use smoothie_protocol::{ArtistId, ArtistRef, BuilderOp, SortField};
 
     use super::*;
 

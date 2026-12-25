@@ -11,11 +11,11 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use protocol::{
+use serde_json::{Value, json};
+use smoothie_protocol::{
     AlbumId, AlbumRef, ArtistId, ArtistRef, AudioQuality, ContextUri, DeviceId, PlaybackSettings,
     PlaybackStatus, PositionAnchor, RepeatMode, TrackSummary, TrackUri,
 };
-use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};

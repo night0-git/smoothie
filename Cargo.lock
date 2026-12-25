@@ -1010,17 +1010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctl"
-version = "0.1.0"
-dependencies = [
- "clap",
- "protocol",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "ctor"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1034,27 +1023,6 @@ name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
-
-[[package]]
-name = "daemon"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "futures-util",
- "protocol",
- "rand 0.8.8",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "url",
-]
 
 [[package]]
 name = "data-encoding"
@@ -3846,16 +3814,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
-name = "protocol"
-version = "0.1.0"
-dependencies = [
- "rmp-serde",
- "serde",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "pulldown-cmark"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4778,16 +4736,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "smoothie-ctl"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "smoothie-protocol",
+ "tokio",
+]
+
+[[package]]
+name = "smoothie-daemon"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "rand 0.8.8",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smoothie-protocol",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "smoothie-e2e"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "protocol",
  "serde",
  "serde_json",
+ "smoothie-protocol",
  "tokio",
  "tokio-tungstenite",
  "url",
+]
+
+[[package]]
+name = "smoothie-protocol"
+version = "0.1.0"
+dependencies = [
+ "rmp-serde",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

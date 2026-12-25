@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use protocol::{
+use smoothie_protocol::{
     AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, Endpoint, PlaylistSetOp, RepeatMode,
     SortField, default_endpoint,
 };

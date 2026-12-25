@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use protocol::{TrackSummary, TrackUri};
+use smoothie_protocol::{TrackSummary, TrackUri};
 
 /// Normalizes an ISRC string by stripping separators and uppercasing ASCII alphanumerics.
 ///

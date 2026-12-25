@@ -1,12 +1,12 @@
 //! Persistent client-only state: per-context playback prefs, session snapshots, and queue
 //! checkpoints.
 
-use protocol::{
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use smoothie_protocol::{
     ContextPlaybackPrefs, ContextUri, PlaybackSettings, PlaylistId, QueueLayer, RepeatMode,
     SessionSnapshotSummary, SnapshotId, TrackSummary, TrackUri, UserProfile,
 };
-use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 
 use crate::store::{Store, StoreError};
 

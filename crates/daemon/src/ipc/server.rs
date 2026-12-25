@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use protocol::{
+use smoothie_protocol::{
     ClientFrame, Command, DaemonSnapshot, Event, IpcError, IpcListener, IpcStream, NoticeCode,
     NoticeLevel, PROTOCOL_VERSION, ResponseData, ServerFrame, read_frame, write_frame,
 };
@@ -431,7 +431,7 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::QueueSummary;
+    use smoothie_protocol::QueueSummary;
 
     #[tokio::test]
     async fn lagged_broadcast_emits_client_resync_required_and_allows_recovery() {
@@ -522,7 +522,7 @@ mod tests {
                 );
                 let _ = reply.send((
                     6,
-                    Ok(ResponseData::QueueSlice(protocol::QueueSlice {
+                    Ok(ResponseData::QueueSlice(smoothie_protocol::QueueSlice {
                         revision: 6,
                         offset: 0,
                         total_len: 0,

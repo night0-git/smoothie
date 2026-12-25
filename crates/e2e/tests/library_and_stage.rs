@@ -4,19 +4,19 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use protocol::{
-    BuilderOp, ClientError, Command, ContextPlaybackPrefs, ContextUri, Event, IpcError,
-    LibrarySyncPhase, PlaylistId, PlaylistSetOp, RepeatMode, ResponseData, TrackUri,
-};
 use serde_json::Value;
 use smoothie_e2e::harness::{
     DaemonProcess, DaemonSpawnConfig, TestEnv, mock_soloist_bin, wait_for_event,
 };
 use smoothie_e2e::mock_spotify::MockSpotifyServer;
+use smoothie_protocol::{
+    BuilderOp, ClientError, Command, ContextPlaybackPrefs, ContextUri, Event, IpcError,
+    LibrarySyncPhase, PlaylistId, PlaylistSetOp, RepeatMode, ResponseData, TrackUri,
+};
 
 async fn trigger_and_wait_sync(
-    handle: &protocol::DaemonHandle,
-    events: &mut protocol::EventStream,
+    handle: &smoothie_protocol::DaemonHandle,
+    events: &mut smoothie_protocol::EventStream,
     force_full: bool,
 ) {
     handle

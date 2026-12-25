@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use protocol::{
+use smoothie_protocol::{
     BuilderOp, ContextUri, QueueEntry, QueueLayer, QueueSlice, QueueSummary, TrackSummary, TrackUri,
 };
 

@@ -2,13 +2,13 @@
 
 use std::time::{Duration, Instant};
 
-use protocol::{
+use reqwest::{Client, Method, header};
+use serde_json::{Value, json};
+use smoothie_protocol::{
     AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary,
     CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, FollowedArtistsPage, Offset,
     PlaylistDetail, PlaylistId, PlaylistSummary, RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
-use reqwest::{Client, Method, header};
-use serde_json::{Value, json};
 use url::Url;
 
 use crate::builder::{PlaylistWriteOp, WritePlan};

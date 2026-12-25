@@ -4,21 +4,21 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use protocol::{
-    BuilderOp, ClientError, Command, ContextUri, DeviceId, Event, IpcError, NoticeCode,
-    NoticeLevel, ResponseData, SyncState, TrackUri,
-};
 use serde_json::Value;
 use smoothie_e2e::harness::{
     DaemonProcess, DaemonSpawnConfig, TestEnv, mock_soloist_bin, run_ctl, wait_for_event,
 };
 use smoothie_e2e::mock_spotify::MockSpotifyServer;
+use smoothie_protocol::{
+    BuilderOp, ClientError, Command, ContextUri, DeviceId, Event, IpcError, NoticeCode,
+    NoticeLevel, ResponseData, SyncState, TrackUri,
+};
 
 const SYNC_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn wait_for_sync_state(
-    handle: &protocol::DaemonHandle,
-    events: &mut protocol::EventStream,
+    handle: &smoothie_protocol::DaemonHandle,
+    events: &mut smoothie_protocol::EventStream,
     expected: SyncState,
 ) {
     let (_seq, snap) = handle.request(Command::GetSnapshot).await.unwrap();

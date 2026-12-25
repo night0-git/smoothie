@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use protocol::{Command, Endpoint, Event, ResponseData};
 use serde_json::Value;
 use smoothie_e2e::harness::{
     DaemonProcess, DaemonSpawnConfig, TestEnv, mock_soloist_bin, run_ctl, smoothie_ctl_bin,
     wait_for_event,
 };
 use smoothie_e2e::mock_spotify::MockSpotifyServer;
+use smoothie_protocol::{Command, Endpoint, Event, ResponseData};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
 

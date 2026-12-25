@@ -14,7 +14,7 @@ pub mod profile;
 
 use std::path::{Path, PathBuf};
 
-use protocol::{Command, IpcError, ResponseData, UserProfile};
+use smoothie_protocol::{Command, IpcError, ResponseData, UserProfile};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::net::NetClient;

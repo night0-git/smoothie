@@ -55,8 +55,8 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::{SinkExt, StreamExt};
-    use protocol::{DeviceId, PlaybackStatus, RepeatMode};
     use serde_json::{Value, json};
+    use smoothie_protocol::{DeviceId, PlaybackStatus, RepeatMode};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
     use tokio_tungstenite::accept_async;
@@ -347,7 +347,7 @@ mod tests {
         )
         .unwrap();
 
-        soloist::apply_soloist_prefs(&dir, protocol::AudioQuality::Lossless, false);
+        soloist::apply_soloist_prefs(&dir, smoothie_protocol::AudioQuality::Lossless, false);
         let root_prefs = std::fs::read_to_string(settings_dir.join("prefs")).unwrap();
         assert!(root_prefs.contains("app.keep_me=1"));
         assert!(root_prefs.contains("audio.play_bitrate_enumeration=5"));
@@ -360,7 +360,7 @@ mod tests {
         assert!(user_prefs.contains("audio.normalize_v2=false"));
 
         // Auto removes explicit bitrate pins while keeping normalization.
-        soloist::apply_soloist_prefs(&dir, protocol::AudioQuality::Auto, true);
+        soloist::apply_soloist_prefs(&dir, smoothie_protocol::AudioQuality::Auto, true);
         let root_auto = std::fs::read_to_string(settings_dir.join("prefs")).unwrap();
         assert!(root_auto.contains("app.keep_me=1"));
         assert!(!root_auto.contains("audio.play_bitrate_enumeration="));

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use protocol::PlaylistId;
+use smoothie_protocol::PlaylistId;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 

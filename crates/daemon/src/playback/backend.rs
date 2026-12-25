@@ -6,7 +6,9 @@
 
 use std::future::Future;
 
-use protocol::{ContextUri, DeviceId, PlaybackStatus, PositionAnchor, RepeatMode, TrackSummary};
+use smoothie_protocol::{
+    ContextUri, DeviceId, PlaybackStatus, PositionAnchor, RepeatMode, TrackSummary,
+};
 use tokio::sync::broadcast;
 
 use crate::playback::PlaybackError;
@@ -125,7 +127,7 @@ pub trait PlaybackBackend: Send + Sync {
     }
 
     /// Projects persisted `PlaybackSettings` onto any backend-specific runtime or prefs files.
-    fn apply_settings(&self, _settings: &protocol::PlaybackSettings) {}
+    fn apply_settings(&self, _settings: &smoothie_protocol::PlaybackSettings) {}
 
     /// Subscribes to the broadcast stream of backend events.
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;

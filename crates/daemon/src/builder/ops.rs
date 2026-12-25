@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use protocol::{BuilderOp, PlaylistSetOp, SortField, TrackSummary};
+use smoothie_protocol::{BuilderOp, PlaylistSetOp, SortField, TrackSummary};
 
 use crate::builder::identity::{RelinkIndex, SmartDedupeIndex, normalize_text};
 

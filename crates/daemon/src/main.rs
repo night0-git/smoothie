@@ -8,14 +8,14 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use daemon::ipc::{DEFAULT_OAUTH_REDIRECT_URI, DaemonConfig, run_daemon_server};
-use daemon::log::{LOG_DIR_ENV_VAR, LogConfig};
-use daemon::net::{AuthManager, SpotifyNetClient};
-use daemon::playback::{
+use smoothie_daemon::ipc::{DEFAULT_OAUTH_REDIRECT_URI, DaemonConfig, run_daemon_server};
+use smoothie_daemon::log::{LOG_DIR_ENV_VAR, LogConfig};
+use smoothie_daemon::net::{AuthManager, SpotifyNetClient};
+use smoothie_daemon::playback::{
     DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig, pair_soloist,
 };
-use daemon::store::Store;
-use protocol::{Endpoint, IpcListener, default_endpoint};
+use smoothie_daemon::store::Store;
+use smoothie_protocol::{Endpoint, IpcListener, default_endpoint};
 use tokio::sync::watch;
 
 struct CliArgs {
@@ -204,7 +204,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
     } else {
         Some(default_log_dir())
     };
-    let _log_guard = daemon::log::init(LogConfig::new(cli.verbose, resolved_log_dir));
+    let _log_guard = smoothie_daemon::log::init(LogConfig::new(cli.verbose, resolved_log_dir));
 
     if cli.pair_soloist_only {
         let mut soloist_cfg = SoloistConfig::with_dirs(
@@ -245,7 +245,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         Some(api_base) => SpotifyNetClient::with_base_and_concurrency(
             auth,
             api_base,
-            daemon::net::BACKGROUND_MAX_CONCURRENCY,
+            smoothie_daemon::net::BACKGROUND_MAX_CONCURRENCY,
         ),
         None => SpotifyNetClient::new(auth),
     }
@@ -324,7 +324,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
 
     #[cfg(feature = "extras")]
     let extras_cfg = {
-        let mut cfg = daemon::extras::ExtrasConfig::from_cache_dir(&cli.cache_dir);
+        let mut cfg = smoothie_daemon::extras::ExtrasConfig::from_cache_dir(&cli.cache_dir);
         if let Ok(lyrics_base) = env::var("SMOOTHIE_LYRICS_API_BASE")
             && !lyrics_base.trim().is_empty()
         {
