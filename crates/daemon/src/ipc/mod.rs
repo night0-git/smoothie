@@ -30,7 +30,6 @@ pub struct DaemonConfig {
     pub oauth_redirect_uri: String,
     pub auto_sync_on_start: bool,
     pub broadcast_capacity: usize,
-    #[cfg(feature = "extras")]
     pub extras: crate::extras::ExtrasConfig,
 }
 
@@ -43,7 +42,6 @@ impl Default for DaemonConfig {
                 .unwrap_or_else(|_| DEFAULT_OAUTH_REDIRECT_URI.to_owned()),
             auto_sync_on_start: true,
             broadcast_capacity: EVENT_BROADCAST_CAPACITY,
-            #[cfg(feature = "extras")]
             extras: crate::extras::ExtrasConfig::default(),
         }
     }
@@ -1424,7 +1422,7 @@ mod tests {
             call_ok!(Command::GetPlaybackSettings),
             ResponseData::PlaybackSettings(custom_settings)
         );
-        #[cfg(feature = "extras")]
+        #[cfg(feature = "extras-profile")]
         {
             let before_reqs = net.req_count.load(Ordering::Relaxed);
             let fetched = call_ok!(Command::GetUserProfile {

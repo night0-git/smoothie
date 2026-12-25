@@ -278,7 +278,11 @@ impl<T: Send + 'static, E: Send + 'static> Drop for CoalesceCleanup<T, E> {
     }
 }
 
-#[cfg(feature = "extras")]
+#[cfg(any(
+    feature = "extras-art",
+    feature = "extras-lyrics",
+    feature = "extras-browse"
+))]
 impl<T: Clone + Send + 'static, E: Clone + Send + 'static> InflightCoalescer<T, E> {
     /// Joins an already in-flight request for `key`, or runs `fetch` once and fans out the result.
     pub(crate) async fn run_or_join_result<F, Fut>(

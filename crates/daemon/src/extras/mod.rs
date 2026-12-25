@@ -1,15 +1,22 @@
 //! Optional non-core daemon extras isolated from the playback, sync, and builder core.
 //!
 //! Core subsystems (`playback`, `sync`, `builder`, `store`, `net`) must never depend on this
-//! module. Extras commands are dispatched from `ipc` off the single-owner actor loop so slow
-//! external I/O (catalog views, browse/history, CDN cover downloads, lyrics providers) cannot
-//! stall interactive transport or queue mutations.
+//! module. Each extra service (`extras-profile`, `extras-art`, `extras-lyrics`, `extras-browse`,
+//! `extras-catalog`, `extras-history`) can be enabled independently via Cargo features, and
+//! executes asynchronously off the `DaemonCore` actor loop so slow external I/O cannot stall
+//! interactive transport or queue mutations.
 
+#[cfg(feature = "extras-art")]
 pub mod art;
+#[cfg(feature = "extras-browse")]
 pub mod browse;
+#[cfg(feature = "extras-catalog")]
 pub mod catalog;
+#[cfg(feature = "extras-history")]
 pub mod history;
+#[cfg(feature = "extras-lyrics")]
 pub mod lyrics;
+#[cfg(feature = "extras-profile")]
 pub mod profile;
 
 use std::path::{Path, PathBuf};
@@ -19,11 +26,17 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::net::NetClient;
 
+#[cfg(feature = "extras-art")]
 use self::art::ArtCacheService;
+#[cfg(feature = "extras-browse")]
 use self::browse::BrowseService;
+#[cfg(feature = "extras-catalog")]
 use self::catalog::CatalogService;
+#[cfg(feature = "extras-history")]
 use self::history::HistoryService;
+#[cfg(feature = "extras-lyrics")]
 use self::lyrics::LyricsService;
+#[cfg(feature = "extras-profile")]
 use self::profile::ProfileService;
 
 /// Default upper bound for the disposable cover art disk cache (512 MiB).
@@ -72,13 +85,15 @@ pub enum ExtrasMsg {
     UserProfileFetched(UserProfile),
 }
 
-/// Shared runtime handles passed to each `ExtrasService`.
+/// Shared runtime handles passed to each enabled `ExtrasService`.
+#[allow(dead_code)]
 pub(crate) struct ExtrasContext<N> {
     pub net: N,
     pub notify_tx: mpsc::UnboundedSender<ExtrasMsg>,
 }
 
-/// Uniform dispatch and lifecycle contract implemented by every `daemon::extras` submodule.
+/// Uniform dispatch and lifecycle contract implemented by every `extras` submodule.
+#[allow(dead_code)]
 pub(crate) trait ExtrasService<N>: Send + Sync {
     /// Attempts to claim and asynchronously execute `cmd` off the `DaemonCore` actor loop.
     ///
@@ -98,31 +113,43 @@ pub(crate) trait ExtrasService<N>: Send + Sync {
     fn shutdown(&self) {}
 }
 
-/// Coordinator owning non-core extras services (`profile`, `catalog`, `history`, `browse`, `art`,
-/// `lyrics`).
+/// Coordinator owning whichever non-core extras services are enabled at compile time.
 pub struct ExtrasHub<N> {
+    #[allow(dead_code)]
     ctx: ExtrasContext<N>,
     cfg: ExtrasConfig,
+    #[cfg(feature = "extras-profile")]
     profile: ProfileService,
+    #[cfg(feature = "extras-catalog")]
     catalog: CatalogService,
+    #[cfg(feature = "extras-history")]
     history: HistoryService,
+    #[cfg(feature = "extras-browse")]
     browse: BrowseService,
+    #[cfg(feature = "extras-art")]
     art: ArtCacheService,
+    #[cfg(feature = "extras-lyrics")]
     lyrics: LyricsService,
 }
 
 impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
     /// Creates a new `ExtrasHub` without blocking cold-start IPC bind on network or disk I/O.
     pub fn new(net: N, cfg: ExtrasConfig, notify_tx: mpsc::UnboundedSender<ExtrasMsg>) -> Self {
+        #[cfg(feature = "extras-profile")]
         let profile = ProfileService::new();
+        #[cfg(feature = "extras-catalog")]
         let catalog = CatalogService::new();
+        #[cfg(feature = "extras-history")]
         let history = HistoryService::new();
+        #[cfg(feature = "extras-browse")]
         let browse = BrowseService::new();
+        #[cfg(feature = "extras-art")]
         let art = ArtCacheService::new(
             cfg.art_cache_dir.clone(),
             cfg.art_cache_max_bytes,
             cfg.art_max_concurrency,
         );
+        #[cfg(feature = "extras-lyrics")]
         let lyrics = match &cfg.lyrics_base_url {
             Some(base_url) => LyricsService::with_base_url(
                 cfg.lyrics_cache_path.clone(),
@@ -134,11 +161,17 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
         Self {
             ctx: ExtrasContext { net, notify_tx },
             cfg,
+            #[cfg(feature = "extras-profile")]
             profile,
+            #[cfg(feature = "extras-catalog")]
             catalog,
+            #[cfg(feature = "extras-history")]
             history,
+            #[cfg(feature = "extras-browse")]
             browse,
+            #[cfg(feature = "extras-art")]
             art,
+            #[cfg(feature = "extras-lyrics")]
             lyrics,
         }
     }
@@ -150,59 +183,106 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
 
     /// Hydrates cached extras metadata from SQLite on cold start (zero network I/O).
     pub fn hydrate_user_profile(&self, profile: Option<UserProfile>) {
+        #[cfg(feature = "extras-profile")]
         self.profile.hydrate_cached(profile);
+        #[cfg(not(feature = "extras-profile"))]
+        let _ = profile;
     }
 
     /// Returns the cached `UserProfile` for `DaemonSnapshot`.
     pub fn cached_user_profile(&self) -> Option<UserProfile> {
-        self.profile.cached()
-    }
-
-    fn services(&self) -> [&dyn ExtrasService<N>; 6] {
-        [
-            &self.profile,
-            &self.art,
-            &self.catalog,
-            &self.history,
-            &self.browse,
-            &self.lyrics,
-        ]
+        #[cfg(feature = "extras-profile")]
+        {
+            self.profile.cached()
+        }
+        #[cfg(not(feature = "extras-profile"))]
+        {
+            None
+        }
     }
 
     /// Hook invoked after Spotify OAuth authentication succeeds (e.g. lazy `GET /me` refresh).
     pub fn on_authenticated(&self) {
-        for svc in self.services() {
-            svc.on_authenticated(&self.ctx);
-        }
+        #[cfg(feature = "extras-profile")]
+        self.profile.on_authenticated(&self.ctx);
+        #[cfg(feature = "extras-art")]
+        self.art.on_authenticated(&self.ctx);
+        #[cfg(feature = "extras-catalog")]
+        self.catalog.on_authenticated(&self.ctx);
+        #[cfg(feature = "extras-history")]
+        self.history.on_authenticated(&self.ctx);
+        #[cfg(feature = "extras-browse")]
+        self.browse.on_authenticated(&self.ctx);
+        #[cfg(feature = "extras-lyrics")]
+        self.lyrics.on_authenticated(&self.ctx);
     }
 
     /// Attempts to claim and execute an extras `Command` asynchronously off the `DaemonCore` loop.
     ///
-    /// Returns `None` when an extras service took ownership of `reply`, or `Some((cmd, reply))`
-    /// when `cmd` belongs to the core daemon router.
+    /// Returns `None` when an enabled extras service took ownership of `reply`, or
+    /// `Some((cmd, reply))` when `cmd` belongs to the core daemon router (or its feature is off).
     pub fn try_dispatch(
         &self,
-        mut cmd: Command,
+        cmd: Command,
         seq: u64,
-        mut reply: ExtrasReply,
+        reply: ExtrasReply,
     ) -> Option<(Command, ExtrasReply)> {
-        for svc in self.services() {
-            match svc.try_dispatch(&self.ctx, cmd, seq, reply) {
-                None => return None,
-                Some((unhandled_cmd, unhandled_reply)) => {
-                    cmd = unhandled_cmd;
-                    reply = unhandled_reply;
-                }
-            }
+        #[allow(unused_mut)]
+        let mut pending = (cmd, reply);
+        #[cfg(feature = "extras-profile")]
+        {
+            pending = self
+                .profile
+                .try_dispatch(&self.ctx, pending.0, seq, pending.1)?;
         }
-        Some((cmd, reply))
+        #[cfg(feature = "extras-art")]
+        {
+            pending = self
+                .art
+                .try_dispatch(&self.ctx, pending.0, seq, pending.1)?;
+        }
+        #[cfg(feature = "extras-catalog")]
+        {
+            pending = self
+                .catalog
+                .try_dispatch(&self.ctx, pending.0, seq, pending.1)?;
+        }
+        #[cfg(feature = "extras-history")]
+        {
+            pending = self
+                .history
+                .try_dispatch(&self.ctx, pending.0, seq, pending.1)?;
+        }
+        #[cfg(feature = "extras-browse")]
+        {
+            pending = self
+                .browse
+                .try_dispatch(&self.ctx, pending.0, seq, pending.1)?;
+        }
+        #[cfg(feature = "extras-lyrics")]
+        {
+            pending = self
+                .lyrics
+                .try_dispatch(&self.ctx, pending.0, seq, pending.1)?;
+        }
+        let _ = seq;
+        Some(pending)
     }
 
     /// Cancels any background extras work during daemon shutdown.
     pub fn shutdown(&mut self) {
-        for svc in self.services() {
-            svc.shutdown();
-        }
+        #[cfg(feature = "extras-profile")]
+        ExtrasService::<N>::shutdown(&self.profile);
+        #[cfg(feature = "extras-art")]
+        ExtrasService::<N>::shutdown(&self.art);
+        #[cfg(feature = "extras-catalog")]
+        ExtrasService::<N>::shutdown(&self.catalog);
+        #[cfg(feature = "extras-history")]
+        ExtrasService::<N>::shutdown(&self.history);
+        #[cfg(feature = "extras-browse")]
+        ExtrasService::<N>::shutdown(&self.browse);
+        #[cfg(feature = "extras-lyrics")]
+        ExtrasService::<N>::shutdown(&self.lyrics);
     }
 }
 

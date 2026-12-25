@@ -36,7 +36,6 @@ pub(crate) struct DaemonCore<B, N> {
     sync: SyncEngine<B, N>,
     sync_event_rx: mpsc::UnboundedReceiver<Event>,
     net: N,
-    #[cfg(feature = "extras")]
     extras: crate::extras::ExtrasHub<N>,
     cfg: DaemonConfig,
     library_sync: LibrarySyncState,
@@ -66,7 +65,7 @@ where
         seq: Arc<AtomicU64>,
         broadcast_tx: broadcast::Sender<(u64, Event)>,
         internal_tx: mpsc::UnboundedSender<InternalMsg>,
-        #[cfg(feature = "extras")] extras_tx: mpsc::UnboundedSender<crate::extras::ExtrasMsg>,
+        extras_tx: mpsc::UnboundedSender<crate::extras::ExtrasMsg>,
         shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let scratch_id = store.get_scratch_playlist_id().ok().flatten();
@@ -80,7 +79,6 @@ where
             sync_event_tx,
         );
 
-        #[cfg(feature = "extras")]
         let extras = crate::extras::ExtrasHub::new(net.clone(), cfg.extras.clone(), extras_tx);
 
         Self {
@@ -89,7 +87,6 @@ where
             sync,
             sync_event_rx,
             net,
-            #[cfg(feature = "extras")]
             extras,
             cfg,
             library_sync: LibrarySyncState {
@@ -114,7 +111,6 @@ where
     /// Restores the last local queue checkpoint and cached profile from SQLite without touching
     /// the network.
     pub(crate) fn restore_cold_start_state(&mut self) {
-        #[cfg(feature = "extras")]
         if let Ok(profile) = self.store.get_user_profile() {
             self.extras.hydrate_user_profile(profile);
         }
@@ -240,7 +236,6 @@ where
         cmd: Command,
         reply: oneshot::Sender<(u64, Result<ResponseData, IpcError>)>,
     ) -> bool {
-        #[cfg(feature = "extras")]
         let (cmd, reply) = match self.extras.try_dispatch(cmd, self.current_seq(), reply) {
             None => return false,
             Some(unhandled) => unhandled,
@@ -304,18 +299,28 @@ where
                 .get_playback_settings()
                 .map(ResponseData::PlaybackSettings)
                 .map_err(map_store_err),
-            // Only reached when compiled without the `extras` feature; `ExtrasHub::try_dispatch`
-            // handles these commands before `handle_command` otherwise.
-            Command::GetUserProfile { .. }
-            | Command::GetCoverArt { .. }
-            | Command::GetLyrics { .. }
-            | Command::GetBrowseHome { .. }
-            | Command::GetAlbum { .. }
+            // Only reached when the corresponding `extras-*` feature is disabled in this build;
+            // `ExtrasHub::try_dispatch` handles enabled extras commands before `handle_command`.
+            Command::GetUserProfile { .. } => Err(IpcError::BackendUnavailable {
+                detail: "extras-profile feature is disabled in this smoothied build".to_owned(),
+            }),
+            Command::GetCoverArt { .. } => Err(IpcError::BackendUnavailable {
+                detail: "extras-art feature is disabled in this smoothied build".to_owned(),
+            }),
+            Command::GetLyrics { .. } => Err(IpcError::BackendUnavailable {
+                detail: "extras-lyrics feature is disabled in this smoothied build".to_owned(),
+            }),
+            Command::GetBrowseHome { .. } => Err(IpcError::BackendUnavailable {
+                detail: "extras-browse feature is disabled in this smoothied build".to_owned(),
+            }),
+            Command::GetAlbum { .. }
             | Command::GetArtist { .. }
             | Command::GetExternalPlaylist { .. }
             | Command::GetTrack { .. }
-            | Command::SearchCatalog { .. }
-            | Command::GetRecentlyPlayed { .. }
+            | Command::SearchCatalog { .. } => Err(IpcError::BackendUnavailable {
+                detail: "extras-catalog feature is disabled in this smoothied build".to_owned(),
+            }),
+            Command::GetRecentlyPlayed { .. }
             | Command::GetTopTracks { .. }
             | Command::GetTopArtists { .. }
             | Command::GetSavedAlbums { .. }
@@ -324,7 +329,7 @@ where
             | Command::RemoveFromLibrary { .. }
             | Command::CheckLibraryContains { .. }
             | Command::UpdatePlaylistDetails { .. } => Err(IpcError::BackendUnavailable {
-                detail: "extras feature is disabled in this smoothied build".to_owned(),
+                detail: "extras-history feature is disabled in this smoothied build".to_owned(),
             }),
             Command::SetPlaybackSettings { mut settings } => {
                 settings.initial_volume = settings.initial_volume.min(100);
@@ -677,7 +682,6 @@ where
                     message: "Spotify OAuth authentication succeeded".to_owned(),
                     retry_after_secs: None,
                 });
-                #[cfg(feature = "extras")]
                 self.extras.on_authenticated();
                 let _ = self.trigger_library_sync(false);
                 if self.sync.sync_state() == smoothie_protocol::SyncState::Detached {
@@ -699,7 +703,6 @@ where
         }
     }
 
-    #[cfg(feature = "extras")]
     pub(crate) fn handle_extras_msg(&mut self, msg: crate::extras::ExtrasMsg) {
         match msg {
             crate::extras::ExtrasMsg::UserProfileFetched(profile) => {
@@ -744,7 +747,6 @@ where
         if let Some(handle) = self.reconcile_task.take() {
             handle.abort();
         }
-        #[cfg(feature = "extras")]
         self.extras.shutdown();
         self.sync.backend().shutdown().await;
     }
@@ -759,10 +761,7 @@ where
                 liked_tracks: 0,
                 session_snapshots: 0,
             });
-        #[cfg(feature = "extras")]
         let user_profile = self.extras.cached_user_profile();
-        #[cfg(not(feature = "extras"))]
-        let user_profile = None;
         DaemonSnapshot {
             sync_state: self.sync.sync_state(),
             playback: self.sync.playback_state().clone(),

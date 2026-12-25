@@ -322,7 +322,6 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         None
     };
 
-    #[cfg(feature = "extras")]
     let extras_cfg = {
         let mut cfg = smoothie_daemon::extras::ExtrasConfig::from_cache_dir(&cli.cache_dir);
         if let Ok(lyrics_base) = env::var("SMOOTHIE_LYRICS_API_BASE")
@@ -337,7 +336,6 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         oauth_client_id,
         oauth_redirect_uri: cli.oauth_redirect_uri,
         auto_sync_on_start: cli.auto_sync_on_start,
-        #[cfg(feature = "extras")]
         extras: extras_cfg,
         ..DaemonConfig::default()
     };

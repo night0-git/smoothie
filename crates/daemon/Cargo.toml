@@ -16,8 +16,20 @@ path = "src/main.rs"
 
 [features]
 default = ["extras"]
-# Optional non-core extras (profile, catalog, history, browse, cover art cache, lyrics).
-extras = []
+extras = [
+    "extras-profile",
+    "extras-art",
+    "extras-lyrics",
+    "extras-browse",
+    "extras-catalog",
+    "extras-history",
+]
+extras-profile = []
+extras-art = []
+extras-lyrics = []
+extras-browse = []
+extras-catalog = []
+extras-history = []
 
 [dependencies]
 base64 = "0.22"

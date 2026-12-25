@@ -58,10 +58,7 @@ pub async fn run_daemon_server<B, N>(
     let seq = Arc::new(AtomicU64::new(0));
     let (broadcast_tx, _) = broadcast::channel::<(u64, Event)>(cfg.broadcast_capacity.max(1));
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalMsg>();
-    #[cfg(feature = "extras")]
     let (extras_tx, mut extras_rx) = mpsc::unbounded_channel::<crate::extras::ExtrasMsg>();
-    #[cfg(not(feature = "extras"))]
-    let mut extras_rx = ();
     let (actor_tx, mut actor_rx) = mpsc::unbounded_channel::<ActorReq>();
 
     let mut backend_rx = backend.subscribe();
@@ -73,7 +70,6 @@ pub async fn run_daemon_server<B, N>(
         Arc::clone(&seq),
         broadcast_tx.clone(),
         internal_tx,
-        #[cfg(feature = "extras")]
         extras_tx,
         shutdown_tx.clone(),
     );
@@ -147,11 +143,8 @@ pub async fn run_daemon_server<B, N>(
             Some(msg) = internal_rx.recv() => {
                 core.handle_internal(msg);
             }
-            Some(msg) = recv_extras(&mut extras_rx) => {
-                #[cfg(feature = "extras")]
+            Some(msg) = extras_rx.recv() => {
                 core.handle_extras_msg(msg);
-                #[cfg(not(feature = "extras"))]
-                match msg {}
             }
             ev = backend_rx.recv(), if backend_open => {
                 match ev {
@@ -175,18 +168,6 @@ pub async fn run_daemon_server<B, N>(
 
     let _ = accept_task.await;
     core.shutdown().await;
-}
-
-#[cfg(feature = "extras")]
-async fn recv_extras(
-    rx: &mut mpsc::UnboundedReceiver<crate::extras::ExtrasMsg>,
-) -> Option<crate::extras::ExtrasMsg> {
-    rx.recv().await
-}
-
-#[cfg(not(feature = "extras"))]
-async fn recv_extras(_rx: &mut ()) -> Option<std::convert::Infallible> {
-    std::future::pending().await
 }
 
 async fn handle_client_connection(

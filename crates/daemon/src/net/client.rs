@@ -34,6 +34,7 @@ const LIBRARY_URIS_BATCH_LIMIT: usize = 40;
 const RECENTLY_PLAYED_MAX_LIMIT: usize = 50;
 /// Maximum results per type accepted by Spotify's 2026 Personal tier `GET /search` (`limit > 10`
 /// returns HTTP 400 `Invalid limit`).
+#[cfg_attr(not(feature = "extras-catalog"), allow(dead_code))]
 pub(crate) const SEARCH_MAX_LIMIT: usize = 10;
 const BACKGROUND_429_MAX_RETRIES: usize = 3;
 
