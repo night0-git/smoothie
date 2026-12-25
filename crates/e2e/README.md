@@ -1,7 +1,7 @@
 smoothie-e2e
 ===
 
-Black-box process integration and live E2E suites for `smoothied` and `smoothie-ctl`.
+Black-box process integration and live E2E suites for `smoothied`.
 
 - **Offline daemon lifecycle (`daemon_lifecycle.rs`):** Zero-mock tests running with `--no-soloist` on plain `cargo test -p smoothie-e2e`.
 - **Live Spotify + Soloist suites (`live_*.rs`):** Marked `#[ignore]` and verified against independent Spotify Web API ground truth and daemon rotating logs. Run serially after building the daemon and CLI binaries:
