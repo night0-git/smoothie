@@ -1,4 +1,4 @@
-//! Process-level E2E harness for spawning real `smoothied` and `smoothie-ctl` binaries.
+//! Process-level harness for spawning real `smoothied` and `smoothie-ctl` binaries.
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
 use smoothie_protocol::{ConnectOptions, DaemonClient, Endpoint, Event, EventStream};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -17,6 +16,7 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Isolated temporary filesystem workspace for one E2E test.
 pub struct TestEnv {
+    pub label: String,
     pub root: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
@@ -51,36 +51,13 @@ impl TestEnv {
 
         let lockfile = root.join("smoothied.lock");
         Self {
+            label: label.to_owned(),
             root,
             data_dir,
             cache_dir,
             endpoint,
             lockfile,
         }
-    }
-
-    /// Seeds `data_dir/webapi-token.json` with a synthetic OAuth token.
-    ///
-    /// Pass `expired = true` to test single-flight token refresh.
-    pub fn seed_oauth_token(&self, expired: bool) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let expires_at = if expired {
-            now.saturating_sub(60)
-        } else {
-            now + 3600
-        };
-        let payload = json!({
-            "client_id": "synthetic-client-id",
-            "access_token": "synthetic-access-token",
-            "refresh_token": "synthetic-refresh-token",
-            "expires_at_epoch": expires_at,
-            "scope": "user-read-playback-state user-modify-playback-state user-top-read"
-        });
-        fs::write(self.data_dir.join("webapi-token.json"), payload.to_string())
-            .expect("write webapi-token.json");
     }
 
     /// Returns `ConnectOptions` targeting this test's isolated IPC endpoint.
@@ -97,27 +74,64 @@ impl TestEnv {
             .await
             .expect("connect DaemonClient to smoothied")
     }
+
+    /// Reads all rotating daemon log files written under `<data_dir>/logs/`.
+    pub fn read_daemon_logs(&self) -> String {
+        read_logs_in_dir(&self.data_dir.join("logs"))
+    }
+
+    /// Saves daemon logs for this test under `<workspace>/target/e2e-logs/` for post-mortem
+    /// inspection and returns the saved file path when non-empty.
+    pub fn save_failure_logs(&self) -> Option<PathBuf> {
+        let content = self.read_daemon_logs();
+        if content.trim().is_empty() {
+            return None;
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(manifest_dir);
+        let out_dir = workspace_root.join("target").join("e2e-logs");
+        fs::create_dir_all(&out_dir).ok()?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let file_path = out_dir.join(format!("{}-{ts}.log", self.label));
+        fs::write(&file_path, content).ok()?;
+        Some(file_path)
+    }
 }
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(saved) = self.save_failure_logs()
+        {
+            eprintln!(
+                "[e2e] saved daemon log for `{}` -> {}",
+                self.label,
+                saved.display()
+            );
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
 
-/// Configuration for launching a real `smoothied` child process in E2E tests.
+/// Configuration for launching a real `smoothied` child process.
 #[derive(Debug, Clone, Default)]
 pub struct DaemonSpawnConfig {
-    pub spotify_api_base: Option<String>,
-    pub token_url: Option<String>,
-    pub lyrics_api_base: Option<String>,
     pub soloist_bin: Option<PathBuf>,
+    pub soloist_key: Option<String>,
+    pub device_name: Option<String>,
     pub enable_soloist: bool,
     pub auto_sync_on_start: bool,
+    pub verbose: bool,
     pub extra_env: HashMap<String, String>,
 }
 
-/// Managed real `smoothied` OS child process that is killed automatically on drop.
+/// Managed real `smoothied` OS child process killed automatically on drop.
 pub struct DaemonProcess {
     child: Child,
     stderr_log: Arc<Mutex<String>>,
@@ -146,22 +160,22 @@ impl DaemonProcess {
             if let Some(bin) = &cfg.soloist_bin {
                 cmd.arg("--soloist-bin").arg(bin);
             }
+            if let Some(key) = &cfg.soloist_key {
+                cmd.arg("--soloist-key").arg(key);
+            }
+            if let Some(name) = &cfg.device_name {
+                cmd.arg("--device-name").arg(name);
+            }
         } else {
             cmd.arg("--no-soloist");
         }
         if !cfg.auto_sync_on_start {
             cmd.arg("--no-auto-sync");
         }
+        if cfg.verbose {
+            cmd.arg("--verbose");
+        }
 
-        if let Some(base) = &cfg.spotify_api_base {
-            cmd.env("SMOOTHIE_SPOTIFY_API_BASE", base);
-        }
-        if let Some(url) = &cfg.token_url {
-            cmd.env("SMOOTHIE_TOKEN_URL", url);
-        }
-        if let Some(base) = &cfg.lyrics_api_base {
-            cmd.env("SMOOTHIE_LYRICS_API_BASE", base);
-        }
         for (k, v) in &cfg.extra_env {
             cmd.env(k, v);
         }
@@ -235,6 +249,34 @@ impl DaemonProcess {
     }
 }
 
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // Send SIGTERM first on Unix so `smoothied` runs its clean shutdown handler, terminates
+        // any child Soloist process, flushes rotating logs, and removes its IPC socket.
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
 /// Output captured from one `smoothie-ctl` CLI invocation.
 #[derive(Debug, Clone)]
 pub struct CtlOutput {
@@ -293,9 +335,28 @@ pub async fn wait_for_event<T>(
     .expect("timed out waiting for expected IPC event")
 }
 
+/// Reads and concatenates all `.log` files in `log_dir` sorted chronologically by filename.
+pub fn read_logs_in_dir(log_dir: &Path) -> String {
+    let Ok(entries) = fs::read_dir(log_dir) else {
+        return String::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("log"))
+        .collect();
+    files.sort();
+    let mut combined = String::new();
+    for path in files {
+        if let Ok(text) = fs::read_to_string(&path) {
+            combined.push_str(&text);
+        }
+    }
+    combined
+}
+
 /// Resolves the workspace `target/{debug,release}` directory containing compiled binaries.
 fn target_bin_dir() -> PathBuf {
-    // Integration test binaries live under `<target>/<profile>/deps/<test-bin>`.
     let exe = std::env::current_exe().expect("current_exe");
     let parent = exe.parent().expect("exe parent");
     if parent.file_name().and_then(|n| n.to_str()) == Some("deps") {
@@ -314,7 +375,7 @@ fn bin_path(name: &str) -> PathBuf {
     let path = target_bin_dir().join(file_name);
     assert!(
         path.is_file(),
-        "expected compiled binary at {} (run `cargo build -p smoothie-daemon -p smoothie-ctl -p smoothie-e2e`)",
+        "expected compiled binary at {} (run `cargo build -p smoothie-daemon -p smoothie-ctl`)",
         path.display()
     );
     path
@@ -328,14 +389,4 @@ pub fn smoothied_bin() -> PathBuf {
 /// Path to the compiled `smoothie-ctl` binary.
 pub fn smoothie_ctl_bin() -> PathBuf {
     bin_path("smoothie-ctl")
-}
-
-/// Path to the compiled `mock-soloist` test binary.
-pub fn mock_soloist_bin() -> PathBuf {
-    bin_path("mock-soloist")
-}
-
-/// Reads `<data_dir>/soloist-data/settings/prefs` if present.
-pub fn read_soloist_prefs(data_dir: &Path) -> Option<String> {
-    fs::read_to_string(data_dir.join("soloist-data/settings/prefs")).ok()
 }
