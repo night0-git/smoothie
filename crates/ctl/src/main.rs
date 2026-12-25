@@ -11,12 +11,14 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use smoothie_protocol::{
-    ClientError, Command, ConnectOptions, ContextPlaybackPrefs, ContextUri, DaemonClient, DeviceId,
-    Event, NoticeCode, PlaylistId, ResponseData, SnapshotId, StageId, TrackUri,
+    AlbumId, ArtistId, ClientError, Command, ConnectOptions, ContextPlaybackPrefs, ContextUri,
+    DaemonClient, DeviceId, Event, NoticeCode, Offset, PlaylistId, ResponseData, SnapshotId,
+    StageId, TrackUri,
 };
 
 use crate::cli::{
-    Cli, CliCommand, LibrarySubcommand, QueueSubcommand, SnapshotSubcommand, StageSubcommand,
+    CatalogSubcommand, Cli, CliCommand, HistorySubcommand, LibrarySubcommand, QueueSubcommand,
+    SnapshotSubcommand, StageSubcommand,
 };
 use crate::doctor::{DoctorOptions, DoctorStage, run_doctor};
 use crate::format::{print_event, print_response, print_welcome_snapshot};
@@ -220,6 +222,53 @@ async fn run(cli: Cli) -> Result<(), String> {
             )
             .await
         }
+        CliCommand::Lyrics {
+            track_uri,
+            title,
+            artist,
+            album,
+            duration_ms,
+            refresh,
+        } => {
+            let current = client.initial_snapshot().playback.item.as_ref();
+            let resolved_uri = track_uri
+                .map(TrackUri::from)
+                .or_else(|| current.map(|t| t.uri.clone()))
+                .ok_or_else(|| {
+                    "lyrics requires --track-uri (or an active playing track)".to_owned()
+                })?;
+            let resolved_title = title
+                .or_else(|| current.map(|t| t.name.clone()).filter(|s| !s.is_empty()))
+                .ok_or_else(|| "lyrics requires --title (or an active playing track)".to_owned())?;
+            let resolved_artist = artist
+                .or_else(|| {
+                    current
+                        .and_then(|t| t.artists.first())
+                        .map(|a| a.name.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    "lyrics requires --artist (or an active playing track)".to_owned()
+                })?;
+            let resolved_album = album.or_else(|| {
+                current
+                    .map(|t| t.album.name.clone())
+                    .filter(|s| !s.is_empty())
+            });
+            let resolved_duration =
+                duration_ms.or_else(|| current.map(|t| t.duration_ms).filter(|&d| d > 0));
+            let cmd = Command::GetLyrics {
+                track_uri: resolved_uri,
+                title: resolved_title,
+                artist: resolved_artist,
+                album: resolved_album,
+                duration_ms: resolved_duration,
+                force_refresh: refresh,
+            };
+            let (seq, data) = client.request(cmd).await.map_err(|e| e.to_string())?;
+            print_response(seq, &data, cli.json);
+            Ok(())
+        }
         other => {
             let cmd = build_command(other)?;
             let (seq, data) = client.request(cmd).await.map_err(|e| e.to_string())?;
@@ -377,20 +426,31 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
         | CliCommand::Settings { .. }
         | CliCommand::Watch
         | CliCommand::Auth { .. }
-        | CliCommand::Doctor { .. } => unreachable!(),
+        | CliCommand::Doctor { .. }
+        | CliCommand::Lyrics { .. } => unreachable!(),
+        CliCommand::Health => Ok(Command::GetHealthAndTelemetry),
         CliCommand::Shutdown => Ok(Command::ShutdownDaemon),
         CliCommand::Play {
             context,
             uris,
             offset,
+            offset_uri,
             position_ms,
             resume_saved,
             no_saved_prefs,
         } => {
             if let Some(ctx) = context {
+                let parsed_offset = match (offset, offset_uri) {
+                    (Some(pos), None) => Some(Offset::Position(pos)),
+                    (None, Some(uri)) => Some(Offset::Uri(TrackUri::from(uri))),
+                    (None, None) => None,
+                    (Some(_), Some(_)) => {
+                        return Err("cannot specify both --offset and --offset-uri".to_owned());
+                    }
+                };
                 Ok(Command::PlayContext {
                     context_uri: ContextUri::from(ctx),
-                    offset: offset.map(smoothie_protocol::Offset::Position),
+                    offset: parsed_offset,
                     position_ms,
                     resume_saved,
                     apply_saved_prefs: !no_saved_prefs,
@@ -492,6 +552,34 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
                     has_saved_queue: false,
                 },
             }),
+            LibrarySubcommand::SavedAlbums { limit, offset } => {
+                Ok(Command::GetSavedAlbums { limit, offset })
+            }
+            LibrarySubcommand::FollowedArtists { limit, after } => {
+                Ok(Command::GetFollowedArtists { limit, after })
+            }
+            LibrarySubcommand::Save { uris } => Ok(Command::SaveToLibrary { uris }),
+            LibrarySubcommand::Remove { uris } => Ok(Command::RemoveFromLibrary { uris }),
+            LibrarySubcommand::Contains { uris } => Ok(Command::CheckLibraryContains { uris }),
+            LibrarySubcommand::UpdatePlaylist {
+                playlist_id,
+                name,
+                description,
+                public,
+            } => {
+                if name.is_none() && description.is_none() && public.is_none() {
+                    return Err(
+                        "update-playlist requires at least one of --name, --description, or --public"
+                            .to_owned(),
+                    );
+                }
+                Ok(Command::UpdatePlaylistDetails {
+                    playlist_id: PlaylistId::from(playlist_id),
+                    name,
+                    description,
+                    public,
+                })
+            }
         },
         CliCommand::Stage { action } => match action {
             StageSubcommand::Open { playlist_id } => Ok(Command::StageOpen {
@@ -533,6 +621,39 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
             }),
             StageSubcommand::Discard { stage_id } => Ok(Command::StageDiscard {
                 stage_id: StageId(stage_id),
+            }),
+        },
+        CliCommand::Profile { refresh } => Ok(Command::GetUserProfile {
+            force_refresh: refresh,
+        }),
+        CliCommand::Art { url } => Ok(Command::GetCoverArt { url }),
+        CliCommand::Browse { refresh } => Ok(Command::GetBrowseHome {
+            force_refresh: refresh,
+        }),
+        CliCommand::Catalog { action } => match action {
+            CatalogSubcommand::Album { album_id } => Ok(Command::GetAlbum {
+                album_id: AlbumId::from(album_id),
+            }),
+            CatalogSubcommand::Artist { artist_id } => Ok(Command::GetArtist {
+                artist_id: ArtistId::from(artist_id),
+            }),
+            CatalogSubcommand::Playlist { playlist_id } => Ok(Command::GetExternalPlaylist {
+                playlist_id: PlaylistId::from(playlist_id),
+            }),
+            CatalogSubcommand::Track { track_id } => Ok(Command::GetTrack { track_id }),
+            CatalogSubcommand::Search { query, limit } => {
+                Ok(Command::SearchCatalog { query, limit })
+            }
+        },
+        CliCommand::History { action } => match action {
+            HistorySubcommand::Recent { limit } => Ok(Command::GetRecentlyPlayed { limit }),
+            HistorySubcommand::TopTracks { range, limit } => Ok(Command::GetTopTracks {
+                time_range: range.into(),
+                limit,
+            }),
+            HistorySubcommand::TopArtists { range, limit } => Ok(Command::GetTopArtists {
+                time_range: range.into(),
+                limit,
             }),
         },
     }
@@ -648,6 +769,225 @@ mod tests {
         assert!(
             Cli::try_parse_from(["smoothie-ctl", "queue", "transform", "--slice-len", "5"])
                 .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "smoothie-ctl",
+                "play",
+                "--context",
+                "spotify:playlist:1",
+                "--offset",
+                "0",
+                "--offset-uri",
+                "spotify:track:1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_parses_health_extras_and_play_offset_uri_commands() {
+        let cases: &[(&[&str], Command)] = &[
+            (&["smoothie-ctl", "health"], Command::GetHealthAndTelemetry),
+            (
+                &[
+                    "smoothie-ctl",
+                    "play",
+                    "--context",
+                    "spotify:playlist:p1",
+                    "--offset-uri",
+                    "spotify:track:t1",
+                ],
+                Command::PlayContext {
+                    context_uri: ContextUri::from("spotify:playlist:p1"),
+                    offset: Some(Offset::Uri(TrackUri::from("spotify:track:t1"))),
+                    position_ms: 0,
+                    resume_saved: false,
+                    apply_saved_prefs: true,
+                },
+            ),
+            (
+                &["smoothie-ctl", "profile", "--refresh"],
+                Command::GetUserProfile {
+                    force_refresh: true,
+                },
+            ),
+            (
+                &["smoothie-ctl", "art", "https://img.example/cover.jpg"],
+                Command::GetCoverArt {
+                    url: "https://img.example/cover.jpg".to_owned(),
+                },
+            ),
+            (
+                &["smoothie-ctl", "browse", "--refresh"],
+                Command::GetBrowseHome {
+                    force_refresh: true,
+                },
+            ),
+            (
+                &["smoothie-ctl", "catalog", "album", "alb_1"],
+                Command::GetAlbum {
+                    album_id: AlbumId::from("alb_1"),
+                },
+            ),
+            (
+                &["smoothie-ctl", "catalog", "artist", "art_1"],
+                Command::GetArtist {
+                    artist_id: ArtistId::from("art_1"),
+                },
+            ),
+            (
+                &["smoothie-ctl", "catalog", "playlist", "pl_1"],
+                Command::GetExternalPlaylist {
+                    playlist_id: PlaylistId::from("pl_1"),
+                },
+            ),
+            (
+                &["smoothie-ctl", "catalog", "track", "trk_1"],
+                Command::GetTrack {
+                    track_id: "trk_1".to_owned(),
+                },
+            ),
+            (
+                &["smoothie-ctl", "catalog", "search", "synth", "--limit", "5"],
+                Command::SearchCatalog {
+                    query: "synth".to_owned(),
+                    limit: 5,
+                },
+            ),
+            (
+                &["smoothie-ctl", "history", "recent", "--limit", "15"],
+                Command::GetRecentlyPlayed { limit: 15 },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "history",
+                    "top-tracks",
+                    "--range",
+                    "short",
+                    "--limit",
+                    "8",
+                ],
+                Command::GetTopTracks {
+                    time_range: smoothie_protocol::TopTimeRange::ShortTerm,
+                    limit: 8,
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "history",
+                    "top-artists",
+                    "--range",
+                    "long",
+                    "--limit",
+                    "12",
+                ],
+                Command::GetTopArtists {
+                    time_range: smoothie_protocol::TopTimeRange::LongTerm,
+                    limit: 12,
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "library",
+                    "saved-albums",
+                    "--limit",
+                    "10",
+                    "--offset",
+                    "5",
+                ],
+                Command::GetSavedAlbums {
+                    limit: 10,
+                    offset: 5,
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "library",
+                    "followed-artists",
+                    "--limit",
+                    "10",
+                    "--after",
+                    "art_9",
+                ],
+                Command::GetFollowedArtists {
+                    limit: 10,
+                    after: Some("art_9".to_owned()),
+                },
+            ),
+            (
+                &["smoothie-ctl", "library", "save", "spotify:track:t1"],
+                Command::SaveToLibrary {
+                    uris: vec!["spotify:track:t1".to_owned()],
+                },
+            ),
+            (
+                &["smoothie-ctl", "library", "remove", "spotify:track:t1"],
+                Command::RemoveFromLibrary {
+                    uris: vec!["spotify:track:t1".to_owned()],
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "library",
+                    "contains",
+                    "spotify:track:t1",
+                    "spotify:track:t2",
+                ],
+                Command::CheckLibraryContains {
+                    uris: vec!["spotify:track:t1".to_owned(), "spotify:track:t2".to_owned()],
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "library",
+                    "update-playlist",
+                    "pl_1",
+                    "--name",
+                    "New Name",
+                    "--public",
+                    "false",
+                ],
+                Command::UpdatePlaylistDetails {
+                    playlist_id: PlaylistId::from("pl_1"),
+                    name: Some("New Name".to_owned()),
+                    description: None,
+                    public: Some(false),
+                },
+            ),
+        ];
+
+        for (args, expected) in cases {
+            let parsed = Cli::try_parse_from(*args).unwrap();
+            assert_eq!(build_command(parsed.command).unwrap(), *expected);
+        }
+
+        // `update-playlist` must reject empty metadata edits.
+        let empty_update =
+            Cli::try_parse_from(["smoothie-ctl", "library", "update-playlist", "pl_1"]).unwrap();
+        assert!(build_command(empty_update.command).is_err());
+
+        // `lyrics` accepts explicit metadata or zero args (resolved from snapshot at runtime).
+        assert!(Cli::try_parse_from(["smoothie-ctl", "lyrics"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "smoothie-ctl",
+                "lyrics",
+                "--track-uri",
+                "spotify:track:t1",
+                "--title",
+                "Track One",
+                "--artist",
+                "Artist One",
+                "--refresh"
+            ])
+            .is_ok()
         );
     }
 }

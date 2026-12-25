@@ -55,6 +55,9 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
                     l.synced.len(),
                     l.source
                 );
+                for line in &l.synced {
+                    println!("  [{}] {}", format_duration(line.start_ms), line.text);
+                }
             } else if let Some(plain) = &l.plain {
                 println!(
                     "lyrics ({}): {} plain lines ({})",
@@ -62,6 +65,9 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
                     plain.lines().count(),
                     l.source
                 );
+                for line in plain.lines() {
+                    println!("  {line}");
+                }
             } else {
                 println!("lyrics ({}): (empty) ({})", l.track_uri, l.source);
             }
@@ -122,6 +128,26 @@ pub fn print_response(seq: u64, data: &ResponseData, as_json: bool) {
                 res.artists.len(),
                 res.playlists.len()
             );
+            if !res.tracks.is_empty() {
+                println!("tracks:");
+                print_tracks(&res.tracks);
+            }
+            if !res.albums.is_empty() {
+                println!("albums:");
+                for alb in &res.albums {
+                    println!("  {} ({})", alb.name, alb.id);
+                }
+            }
+            if !res.artists.is_empty() {
+                println!("artists:");
+                for art in &res.artists {
+                    println!("  {} ({})", art.name, art.id);
+                }
+            }
+            if !res.playlists.is_empty() {
+                println!("playlists:");
+                print_playlists(&res.playlists);
+            }
         }
         ResponseData::Albums(albums) => {
             for alb in albums {

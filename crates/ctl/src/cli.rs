@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use smoothie_protocol::{
     AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, Endpoint, PlaylistSetOp, RepeatMode,
-    SortField, default_endpoint,
+    SortField, TopTimeRange, default_endpoint,
 };
 
 /// Thin CLI client for the `smoothied` daemon.
@@ -85,6 +85,9 @@ pub enum CliCommand {
     /// Show the current daemon playback, sync, queue, library, and health snapshot.
     Status,
 
+    /// Query daemon health and HTTP/backend telemetry directly.
+    Health,
+
     /// Show or update persisted local playback backend settings (audio quality, normalization,
     /// output device, initial volume, cache size).
     Settings {
@@ -111,7 +114,8 @@ pub enum CliCommand {
 
     /// Run live diagnostic and end-to-end verification checks against `smoothied`.
     Doctor {
-        /// Comma-separated stages: `all`, `health`, `remote`, `claim`, `queue`, `transfer`, `sync`.
+        /// Comma-separated stages: `all`, `health`, `remote`, `claim`, `queue`, `transfer`,
+        /// `sync`, `extras`.
         /// Defaults to non-intrusive `health,sync` unless `--live-playback` is set.
         #[arg(long, conflicts_with = "live_playback")]
         stage: Option<String>,
@@ -164,8 +168,17 @@ pub enum CliCommand {
         uris: Vec<String>,
 
         /// Zero-based starting track offset.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "offset_uri")]
         offset: Option<usize>,
+
+        /// Starting track URI offset inside `--context` (`spotify:track:...`).
+        #[arg(
+            long,
+            requires = "context",
+            conflicts_with = "uris",
+            conflicts_with = "offset"
+        )]
+        offset_uri: Option<String>,
 
         /// Starting playback position in milliseconds.
         #[arg(long, default_value_t = 0)]
@@ -251,6 +264,66 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: StageSubcommand,
     },
+
+    /// Fetch the signed-in Spotify account profile.
+    Profile {
+        /// Bypass daemon cache and fetch a fresh `GET /me` profile.
+        #[arg(long)]
+        refresh: bool,
+    },
+
+    /// Fetch or resolve a cover art image URL into the daemon's local disk cache.
+    Art {
+        /// Image URL to cache and resolve to a local path.
+        url: String,
+    },
+
+    /// Fetch synced or plain lyrics (defaults to the currently playing track when metadata flags
+    /// are omitted).
+    Lyrics {
+        /// Track URI (`spotify:track:...`). Defaults to the currently playing track.
+        #[arg(long)]
+        track_uri: Option<String>,
+
+        /// Track title. Defaults to the currently playing track.
+        #[arg(long)]
+        title: Option<String>,
+
+        /// Primary artist name. Defaults to the currently playing track.
+        #[arg(long)]
+        artist: Option<String>,
+
+        /// Optional album name.
+        #[arg(long)]
+        album: Option<String>,
+
+        /// Optional track duration in milliseconds.
+        #[arg(long)]
+        duration_ms: Option<u64>,
+
+        /// Bypass the local lyrics cache and query the provider again.
+        #[arg(long)]
+        refresh: bool,
+    },
+
+    /// Fetch aggregated Home / Browse shelves.
+    Browse {
+        /// Bypass the short-TTL cache and fetch fresh Home shelves.
+        #[arg(long)]
+        refresh: bool,
+    },
+
+    /// Query Spotify's online catalog (albums, artists, external playlists, tracks, search).
+    Catalog {
+        #[command(subcommand)]
+        action: CatalogSubcommand,
+    },
+
+    /// Query listening history and top tracks/artists.
+    History {
+        #[command(subcommand)]
+        action: HistorySubcommand,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -316,6 +389,23 @@ impl From<SetOpArg> for PlaylistSetOp {
             SetOpArg::Merge => Self::Merge,
             SetOpArg::Intersect => Self::Intersect,
             SetOpArg::Subtract => Self::Subtract,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum TimeRangeArg {
+    Short,
+    Medium,
+    Long,
+}
+
+impl From<TimeRangeArg> for TopTimeRange {
+    fn from(value: TimeRangeArg) -> Self {
+        match value {
+            TimeRangeArg::Short => Self::ShortTerm,
+            TimeRangeArg::Medium => Self::MediumTerm,
+            TimeRangeArg::Long => Self::LongTerm,
         }
     }
 }
@@ -404,6 +494,86 @@ pub enum LibrarySubcommand {
         shuffle: ToggleArg,
         #[arg(long)]
         repeat: RepeatArg,
+    },
+    /// List the user's saved Spotify albums (`GET /me/albums`).
+    SavedAlbums {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// List followed Spotify artists (`GET /me/following?type=artist`).
+    FollowedArtists {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Save one or more Spotify URIs to the user's library (`PUT /me/library`).
+    Save {
+        #[arg(required = true)]
+        uris: Vec<String>,
+    },
+    /// Remove one or more Spotify URIs from the user's library (`DELETE /me/library`).
+    Remove {
+        #[arg(required = true)]
+        uris: Vec<String>,
+    },
+    /// Check whether Spotify URIs are saved in the user's library (`GET /me/library/contains`).
+    Contains {
+        #[arg(required = true)]
+        uris: Vec<String>,
+    },
+    /// Update Spotify playlist metadata (`PUT /playlists/{id}`).
+    UpdatePlaylist {
+        playlist_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        public: Option<bool>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CatalogSubcommand {
+    /// Fetch album details and track list (`GET /albums/{id}`).
+    Album { album_id: String },
+    /// Fetch artist details and discography (`GET /artists/{id}`).
+    Artist { artist_id: String },
+    /// Fetch an external playlist and its items (`GET /playlists/{id}`).
+    Playlist { playlist_id: String },
+    /// Fetch a single track by Spotify track ID (`GET /tracks/{id}`).
+    Track { track_id: String },
+    /// Search Spotify's online catalog (`GET /search`, max 10 per type on Personal tier).
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HistorySubcommand {
+    /// Fetch recently played tracks (`GET /me/player/recently-played`).
+    Recent {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Fetch the user's top tracks (`GET /me/top/tracks`).
+    TopTracks {
+        #[arg(long, default_value = "medium")]
+        range: TimeRangeArg,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Fetch the user's top artists (`GET /me/top/artists`).
+    TopArtists {
+        #[arg(long, default_value = "medium")]
+        range: TimeRangeArg,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 }
 
