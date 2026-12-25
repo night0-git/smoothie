@@ -285,22 +285,3 @@ impl<N: NetClient + Clone + Send + Sync + 'static> ExtrasHub<N> {
         ExtrasService::<N>::shutdown(&self.lyrics);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::*;
-
-    #[test]
-    fn extras_config_places_disposable_caches_under_cache_dir() {
-        let cfg = ExtrasConfig::from_cache_dir(Path::new("/var/cache/smoothie"));
-        assert_eq!(cfg.art_cache_dir, Path::new("/var/cache/smoothie/art"));
-        assert_eq!(
-            cfg.lyrics_cache_path,
-            Path::new("/var/cache/smoothie/lyrics.db")
-        );
-        assert_eq!(cfg.art_max_concurrency, DEFAULT_ART_MAX_CONCURRENCY);
-        assert!(cfg.lyrics_enabled);
-    }
-}

@@ -38,6 +38,7 @@ Minimal, reliable desktop Spotify client in **Rust** for Linux and Windows, focu
   - `cargo build -p smoothie-daemon -p smoothie-ctl`
 - **Code and review standards (`crates/`):**
   - Use purely synthetic placeholders in tests and fixtures (never real songs, artists, Spotify URIs, or usernames).
+  - Keep unit tests focused on real logic, invariants, and edge cases; do not add mock unit tests that merely echo a constant or trivial parameter pass-through against itself (verify upstream API contracts in live E2E tests instead).
   - Explain design rationale directly in source comments rather than citing internal benchmarks or informal feature nicknames; use lowercase concepts or exact Rust type names (`QueueBuilder`, `PlaylistStage`).
   - Do not introduce unverified catalog or protocol heuristics; verify external API behavior against official Spotify developer documentation and link reference docs in protocol modules.
   - Prefer deterministic state-gated control over fixed timers or sleep windows, extract named constants instead of magic numbers, and keep conversions and matchers on their owning types.
