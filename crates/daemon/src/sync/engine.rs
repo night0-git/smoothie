@@ -490,18 +490,21 @@ where
         self.ensure_transfer_allowed()?;
 
         let prev_state = self.sync_state;
-        let synthetic = is_synthetic_webapi_context(self.playback.context_uri.as_ref());
+        // Spotify Web API `GET /me/player` returns `context: null` for `spotify:webapi:...`
+        // queues, so a track playing with no context URI must also bypass WS `activate`.
+        let use_direct_uris_claim = is_synthetic_webapi_context(self.playback.context_uri.as_ref())
+            || (self.playback.context_uri.is_none() && self.playback.item.is_some());
         tracing::info!(
             target: "daemon::sync",
             from = ?prev_state,
-            synthetic_webapi = synthetic,
+            direct_uris_claim = use_direct_uris_claim,
             context = ?self.playback.context_uri.as_ref().map(|c| c.as_str()),
             "claiming local playback"
         );
         self.set_sync_state(SyncState::ClaimingLocal);
         self.last_transfer_at = Some(Instant::now());
 
-        let result = if synthetic {
+        let result = if use_direct_uris_claim {
             self.claim_synthetic_webapi_context().await
         } else {
             self.backend.activate().await.map_err(SyncError::from)
@@ -694,7 +697,15 @@ where
                     PlaybackStatus::Paused
                 };
                 self.playback.is_local_active = is_local;
-                self.playback.context_uri = r.context_uri;
+                // `GET /me/player` reports `context: null` for `spotify:webapi:...` sessions;
+                // preserve the synthetic context pushed by Soloist when reconciling the same item.
+                let keep_synthetic_ctx = r.context_uri.is_none()
+                    && is_synthetic_webapi_context(self.playback.context_uri.as_ref())
+                    && self.playback.item.as_ref().map(|t| &t.uri)
+                        == r.item.as_ref().map(|t| &t.uri);
+                if !keep_synthetic_ctx {
+                    self.playback.context_uri = r.context_uri;
+                }
                 self.playback.item = r.item;
                 self.playback.position = Some(PositionAnchor {
                     position_ms: r.progress_ms,

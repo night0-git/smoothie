@@ -192,6 +192,7 @@ mod tests {
         created_playlists: usize,
         write_plans: usize,
         fail_next_play_uris: bool,
+        remote_playback: Option<RemotePlayback>,
     }
 
     #[derive(Clone)]
@@ -231,7 +232,7 @@ mod tests {
             &self,
             _lane: PriorityLane,
         ) -> Result<Option<RemotePlayback>, NetError> {
-            Ok(None)
+            Ok(self.state.lock().unwrap().remote_playback.clone())
         }
 
         async fn get_player_queue(&self, _lane: PriorityLane) -> Result<RemoteQueue, NetError> {
@@ -663,6 +664,97 @@ mod tests {
         );
         assert_eq!(calls[0].2, 0);
         assert_eq!(calls[0].3, 33_000);
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_synthetic_context_and_null_context_claim_uses_direct_play_uris() {
+        let backend = MockBackend::new("local-dev");
+        backend.set_queue_snapshot(BackendQueueSnapshot {
+            previous: Vec::new(),
+            upcoming: vec![BackendQueueItem {
+                uid: "u1".to_owned(),
+                source: BackendQueueSource::Context,
+                track: mk_track("t1"),
+            }],
+        });
+        let net = MockNet::new(None);
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("remote-phone"),
+                name: "Phone".to_owned(),
+                device_type: "Smartphone".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(80),
+                supports_volume: Some(false),
+            }),
+            is_playing: true,
+            progress_ms: 14_000,
+            timestamp_ms: 0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            context_uri: None,
+            item: Some(mk_track("t0")),
+        });
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig {
+                transfer_cooldown: Duration::ZERO,
+                ..Default::default()
+            },
+            None,
+            ev_tx,
+        );
+
+        // 1. Reconcile against `GET /me/player` returning `context: null` on an active remote track
+        //    must still bypass WS `activate` when claiming locally.
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert!(engine.playback_state().context_uri.is_none());
+
+        engine.claim_local().await.unwrap();
+        assert_eq!(backend.state.lock().unwrap().activates, 0);
+        {
+            let state = net.state.lock().unwrap();
+            assert_eq!(state.play_uris_calls.len(), 1);
+            assert_eq!(
+                state.play_uris_calls[0].0,
+                Some(DeviceId::from("local-dev"))
+            );
+            let uris: Vec<&str> = state.play_uris_calls[0]
+                .1
+                .iter()
+                .map(TrackUri::as_str)
+                .collect();
+            assert_eq!(uris, vec!["spotify:track:t0", "spotify:track:t1"]);
+        }
+
+        // 2. When Soloist already pushed `spotify:webapi:...`, a subsequent `reconcile_now` with
+        //    `context: null` on the same track must not erase the synthetic context URI.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:webapi:opaque999")),
+                item: Some(mk_track("t0")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(
+            engine
+                .playback_state()
+                .context_uri
+                .as_ref()
+                .map(ContextUri::as_str),
+            Some("spotify:webapi:opaque999")
+        );
     }
 
     #[tokio::test]
