@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use daemon::ipc::{DEFAULT_OAUTH_REDIRECT_URI, DaemonConfig, run_daemon_server};
+use daemon::log::{LOG_DIR_ENV_VAR, LogConfig};
 use daemon::net::{AuthManager, SpotifyNetClient};
 use daemon::playback::{
     DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig, pair_soloist,
@@ -21,6 +22,9 @@ struct CliArgs {
     endpoint: Endpoint,
     data_dir: PathBuf,
     cache_dir: PathBuf,
+    log_dir: Option<PathBuf>,
+    disable_log_file: bool,
+    custom_data_dir: bool,
     soloist_bin: Option<PathBuf>,
     soloist_api_key: Option<String>,
     device_name: String,
@@ -38,6 +42,11 @@ impl CliArgs {
         let mut endpoint = default_endpoint();
         let mut data_dir = default_data_dir();
         let mut cache_dir = default_cache_dir();
+        let mut log_dir = env::var_os(LOG_DIR_ENV_VAR)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let mut disable_log_file = false;
+        let mut custom_data_dir = false;
         let mut soloist_bin = None;
         let mut soloist_api_key = env::var("SPOTIFY_SOLOIST_KEY").ok();
         let mut device_name = "Smoothie".to_owned();
@@ -66,9 +75,16 @@ impl CliArgs {
                 }
                 "--data-dir" => {
                     data_dir = PathBuf::from(next_value(&mut args, "--data-dir")?);
+                    custom_data_dir = true;
                 }
                 "--cache-dir" => {
                     cache_dir = PathBuf::from(next_value(&mut args, "--cache-dir")?);
+                }
+                "--log-dir" => {
+                    log_dir = Some(PathBuf::from(next_value(&mut args, "--log-dir")?));
+                }
+                "--no-log-file" => {
+                    disable_log_file = true;
                 }
                 "--soloist-bin" => {
                     soloist_bin = Some(PathBuf::from(next_value(&mut args, "--soloist-bin")?));
@@ -107,6 +123,9 @@ impl CliArgs {
             endpoint,
             data_dir,
             cache_dir,
+            log_dir,
+            disable_log_file,
+            custom_data_dir,
             soloist_bin,
             soloist_api_key,
             device_name,
@@ -136,6 +155,8 @@ fn print_usage() {
          \t--pipe <NAME>          Override Windows named pipe name\n\
          \t--data-dir <PATH>      Data directory for SQLite DB, OAuth token, and Soloist state\n\
          \t--cache-dir <PATH>     Cache directory for Soloist audio cache\n\
+         \t--log-dir <PATH>       Directory for rotating daemon log files (fallback: SMOOTHIE_LOG_DIR)\n\
+         \t--no-log-file          Disable rotating file logging (stderr only)\n\
          \t--soloist-bin <PATH>   Explicit path to the Soloist executable\n\
          \t--soloist-key <KEY>    Soloist API key (fallback: SPOTIFY_SOLOIST_KEY)\n\
          \t--pair-soloist         Run one-time Soloist ZeroConf pairing into --data-dir and exit\n\
@@ -174,7 +195,17 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: CliArgs) -> Result<(), String> {
-    daemon::log::init_from_env(cli.verbose);
+    let resolved_log_dir = if cli.disable_log_file || cli.pair_soloist_only {
+        None
+    } else if let Some(dir) = cli.log_dir {
+        Some(dir)
+    } else if cli.custom_data_dir {
+        Some(cli.data_dir.join("logs"))
+    } else {
+        Some(default_log_dir())
+    };
+    let _log_guard = daemon::log::init(LogConfig::new(cli.verbose, resolved_log_dir));
+
     if cli.pair_soloist_only {
         let mut soloist_cfg = SoloistConfig::with_dirs(
             cli.data_dir.join("soloist-data"),
@@ -223,14 +254,17 @@ async fn run(cli: CliArgs) -> Result<(), String> {
     // 2. Bind local IPC immediately so clients can browse/search SQLite and edit queues right away.
     let listener = IpcListener::bind(&cli.endpoint)
         .map_err(|e| format!("failed to bind IPC endpoint {:?}: {e}", cli.endpoint))?;
-    daemon::log::info(
-        "daemon",
-        format!(
-            "listening on {:?} (data_dir={}, verbose={})",
-            cli.endpoint,
-            cli.data_dir.display(),
-            daemon::log::is_verbose()
-        ),
+    tracing::info!(
+        target: "daemon::app",
+        pid = std::process::id(),
+        endpoint = ?cli.endpoint,
+        data_dir = %cli.data_dir.display(),
+        log_dir = %_log_guard
+            .log_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "disabled".to_owned()),
+        verbose = cli.verbose,
+        "smoothied listening"
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -263,20 +297,20 @@ async fn run(cli: CliArgs) -> Result<(), String> {
                             if *boot_shutdown.borrow() {
                                 soloist.shutdown().await;
                             } else {
-                                daemon::log::info(
-                                    "soloist",
-                                    format!(
-                                        "attached (device_id={:?})",
-                                        soloist.device_id()
-                                    ),
+                                tracing::info!(
+                                    target: "daemon::app",
+                                    device_id = ?soloist.device_id(),
+                                    expires_in_days = ?soloist.expires_in_days(),
+                                    "local playback backend attached"
                                 );
                                 backend_c.attach(soloist).await;
                             }
                         }
                         Err(err) => {
-                            daemon::log::info(
-                                "soloist",
-                                format!("local playback backend unavailable: {err}"),
+                            tracing::warn!(
+                                target: "daemon::app",
+                                error = %err,
+                                "local playback backend unavailable"
                             );
                             backend_c.emit_startup_failure(&err);
                         }
@@ -309,6 +343,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
     };
 
     run_daemon_server(listener, store, backend, net, daemon_cfg, shutdown_tx).await;
+    tracing::info!(target: "daemon::app", "smoothied shutting down");
 
     if let Some(boot) = soloist_boot {
         boot.abort();
@@ -345,6 +380,7 @@ fn spawn_signal_watcher(shutdown_tx: watch::Sender<bool>) {
         }
 
         let _ = shutdown_tx.send(true);
+        tracing::info!(target: "daemon::app", "received termination signal");
     });
 }
 
@@ -401,5 +437,30 @@ fn default_cache_dir() -> PathBuf {
             return PathBuf::from(local_app).join("smoothie").join("cache");
         }
         env::temp_dir().join("smoothie-cache")
+    }
+}
+
+fn default_log_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("smoothie").join("logs");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("smoothie")
+                .join("logs");
+        }
+        env::temp_dir().join("smoothie-logs")
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app).join("smoothie").join("logs");
+        }
+        env::temp_dir().join("smoothie-logs")
     }
 }

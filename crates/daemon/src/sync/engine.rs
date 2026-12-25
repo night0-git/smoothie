@@ -241,6 +241,15 @@ where
                 let session_dropped = self.backend_logged_in && !logged_in;
                 let unpaired = !logged_in && !self.backend.has_saved_credentials();
                 self.backend_logged_in = logged_in || is_active;
+                tracing::debug!(
+                    target: "daemon::sync",
+                    logged_in,
+                    is_active,
+                    session_dropped,
+                    unpaired,
+                    registered = self.backend.is_registered(),
+                    "auth_state updated"
+                );
                 if session_dropped || unpaired {
                     self.emit_always(Event::Notice {
                         level: NoticeLevel::Warning,
@@ -254,6 +263,13 @@ where
                 }
             }
             BackendEvent::DeviceChanged { is_active } => {
+                tracing::debug!(
+                    target: "daemon::sync",
+                    is_active,
+                    sync_state = ?self.sync_state,
+                    local_device_id = ?self.backend.device_id().map(|d| d.as_str().to_owned()),
+                    "device_changed received"
+                );
                 if is_active {
                     self.apply_local_active_confirmed();
                 } else {
@@ -261,6 +277,8 @@ where
                 }
             }
             BackendEvent::PlaybackState(snap) => {
+                let prev_shuffle = self.playback.shuffle;
+                let prev_repeat = self.playback.repeat;
                 self.playback.status = snap.status;
                 self.playback.is_local_active = snap.is_active;
                 self.playback.context_uri = snap.context_uri;
@@ -269,6 +287,19 @@ where
                 self.playback.volume_pct = snap.volume_pct;
                 self.playback.shuffle = snap.shuffle;
                 self.playback.repeat = snap.repeat;
+
+                tracing::debug!(
+                    target: "daemon::sync",
+                    status = ?self.playback.status,
+                    is_active = snap.is_active,
+                    shuffle = self.playback.shuffle,
+                    prev_shuffle,
+                    repeat = ?self.playback.repeat,
+                    prev_repeat = ?prev_repeat,
+                    context = ?self.playback.context_uri.as_ref().map(|c| c.as_str()),
+                    track = ?self.playback.item.as_ref().map(|t| t.uri.as_str()),
+                    "playback_state applied"
+                );
 
                 if snap.is_active {
                     self.backend_logged_in = true;
@@ -308,14 +339,13 @@ where
                 let item = self.preserve_track_metadata(item);
                 let uri_changed =
                     self.playback.item.as_ref().map(|t| &t.uri) != item.as_ref().map(|t| &t.uri);
-                crate::log::debug(
-                    "sync",
-                    format!(
-                        "TrackChanged uri={:?} sync={:?} queue_dirty={}",
-                        item.as_ref().map(|t| t.uri.as_str()),
-                        self.sync_state,
-                        self.queue.is_dirty()
-                    ),
+                tracing::debug!(
+                    target: "daemon::sync",
+                    uri = ?item.as_ref().map(|t| t.uri.as_str()),
+                    sync_state = ?self.sync_state,
+                    queue_dirty = self.queue.is_dirty(),
+                    uri_changed,
+                    "track_changed"
                 );
                 self.playback.item = item.clone();
                 if uri_changed {
@@ -327,11 +357,19 @@ where
                     && let Some(track) = &item
                 {
                     if self.queue.is_dirty() {
-                        crate::log::info(
-                            "sync",
-                            format!("flushing dirty local queue at track boundary {}", track.uri),
+                        tracing::info!(
+                            target: "daemon::sync",
+                            uri = %track.uri,
+                            "flushing dirty local queue at track boundary"
                         );
-                        let _ = self.flush_dirty_queue_at_boundary(track).await;
+                        if let Err(err) = self.flush_dirty_queue_at_boundary(track).await {
+                            tracing::warn!(
+                                target: "daemon::sync",
+                                uri = %track.uri,
+                                error = %err,
+                                "failed to flush dirty local queue at track boundary"
+                            );
+                        }
                     } else if self.queue.reconcile_backend_track(track) {
                         self.emit_queue_changed();
                     }
@@ -346,6 +384,14 @@ where
                 self.emit_always(Event::PositionCorrected(anchor));
             }
             BackendEvent::OptionsChanged { shuffle, repeat } => {
+                tracing::debug!(
+                    target: "daemon::sync",
+                    prev_shuffle = self.playback.shuffle,
+                    shuffle,
+                    prev_repeat = ?self.playback.repeat,
+                    repeat = ?repeat,
+                    "options_changed applied"
+                );
                 self.playback.shuffle = shuffle;
                 self.playback.repeat = repeat;
                 self.emit_playback_changed();
@@ -374,6 +420,13 @@ where
                 }
             }
             BackendEvent::CommandFailed { command, message } => {
+                tracing::warn!(
+                    target: "daemon::sync",
+                    command = %command,
+                    message = %message,
+                    sync_state = ?self.sync_state,
+                    "backend command failed"
+                );
                 if self.sync_state == SyncState::ClaimingLocal {
                     self.set_sync_state(SyncState::RemoteActive);
                 }
@@ -385,6 +438,10 @@ where
                 });
             }
             BackendEvent::Expired => {
+                tracing::error!(
+                    target: "daemon::sync",
+                    "Soloist build expired; detaching local backend"
+                );
                 self.backend_logged_in = false;
                 self.playback.is_local_active = false;
                 if self.playback.active_device_id() == self.backend.device_id().as_ref() {
@@ -399,6 +456,11 @@ where
                 });
             }
             BackendEvent::Disconnected { reason } => {
+                tracing::warn!(
+                    target: "daemon::sync",
+                    reason = %reason,
+                    "local playback backend disconnected; detaching"
+                );
                 self.backend_logged_in = false;
                 self.playback.is_local_active = false;
                 if self.playback.active_device_id() == self.backend.device_id().as_ref() {
@@ -428,16 +490,30 @@ where
         self.ensure_transfer_allowed()?;
 
         let prev_state = self.sync_state;
+        let synthetic = is_synthetic_webapi_context(self.playback.context_uri.as_ref());
+        tracing::info!(
+            target: "daemon::sync",
+            from = ?prev_state,
+            synthetic_webapi = synthetic,
+            context = ?self.playback.context_uri.as_ref().map(|c| c.as_str()),
+            "claiming local playback"
+        );
         self.set_sync_state(SyncState::ClaimingLocal);
         self.last_transfer_at = Some(Instant::now());
 
-        let result = if is_synthetic_webapi_context(self.playback.context_uri.as_ref()) {
+        let result = if synthetic {
             self.claim_synthetic_webapi_context().await
         } else {
             self.backend.activate().await.map_err(SyncError::from)
         };
 
         if let Err(err) = result {
+            tracing::warn!(
+                target: "daemon::sync",
+                error = %err,
+                restoring = ?prev_state,
+                "claim_local failed"
+            );
             self.set_sync_state(prev_state);
             return Err(err);
         }
@@ -471,6 +547,16 @@ where
             && (self.queue.is_dirty()
                 || !self.queue.manual_queue().is_empty()
                 || self.queue.loop_manual_only());
+
+        tracing::info!(
+            target: "daemon::sync",
+            target_device = %target_device_id,
+            handoff_queue,
+            has_custom_queue,
+            was_playing,
+            position_ms,
+            "transferring playback out"
+        );
 
         let outcome: Result<(), SyncError> = async {
             if !has_custom_queue {
@@ -550,6 +636,13 @@ where
                 Ok(self.scratch_playlist_id.clone())
             }
             Err(err) => {
+                tracing::warn!(
+                    target: "daemon::sync",
+                    target_device = %target_device_id,
+                    error = %err,
+                    restoring = ?prev_state,
+                    "transfer_to failed"
+                );
                 self.set_sync_state(prev_state);
                 Err(err)
             }
@@ -811,7 +904,15 @@ where
 
     /// Toggles shuffle mode.
     pub async fn set_shuffle(&mut self, enabled: bool) -> Result<(), SyncError> {
-        match self.resolve_transport_route()? {
+        let route = self.resolve_transport_route()?;
+        tracing::debug!(
+            target: "daemon::sync",
+            enabled,
+            prev_shuffle = self.playback.shuffle,
+            route = ?route,
+            "set_shuffle"
+        );
+        match route {
             TransportRoute::Local => self.backend.set_shuffle(enabled).await?,
             TransportRoute::Remote(target) => {
                 self.net.set_shuffle(target.as_ref(), enabled).await?;
@@ -1131,11 +1232,22 @@ where
 
     fn resolve_transport_route(&self) -> Result<TransportRoute, SyncError> {
         self.ensure_not_transferring()?;
-        if self.sync_state == SyncState::LocalActive {
-            Ok(TransportRoute::Local)
+        let route = if self.sync_state == SyncState::LocalActive {
+            TransportRoute::Local
         } else {
-            Ok(TransportRoute::Remote(self.preferred_playback_device_id()))
-        }
+            TransportRoute::Remote(self.preferred_playback_device_id())
+        };
+        tracing::debug!(
+            target: "daemon::sync",
+            sync_state = ?self.sync_state,
+            route = ?route,
+            active_device = ?self.playback.active_device_id().map(DeviceId::as_str),
+            local_device = ?self.backend.device_id().map(|d| d.as_str().to_owned()),
+            backend_logged_in = self.backend_logged_in,
+            backend_registered = self.backend.is_registered(),
+            "resolved transport route"
+        );
+        Ok(route)
     }
 
     fn ensure_transfer_allowed(&self) -> Result<(), SyncError> {
@@ -1200,14 +1312,13 @@ where
 
     fn set_sync_state(&mut self, next: SyncState) {
         if self.sync_state != next {
-            crate::log::info(
-                "sync",
-                format!(
-                    "{:?} -> {:?} (active_device={:?})",
-                    self.sync_state,
-                    next,
-                    self.playback.active_device_id().map(DeviceId::as_str)
-                ),
+            tracing::info!(
+                target: "daemon::sync",
+                from = ?self.sync_state,
+                to = ?next,
+                active_device = ?self.playback.active_device_id().map(DeviceId::as_str),
+                context = ?self.playback.context_uri.as_ref().map(|c| c.as_str()),
+                "sync state transition"
             );
             self.sync_state = next;
             self.emit_always(Event::SyncStateChanged {
@@ -1302,6 +1413,7 @@ where
     }
 }
 
+#[derive(Debug)]
 enum TransportRoute {
     Local,
     Remote(Option<DeviceId>),

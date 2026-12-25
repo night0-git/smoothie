@@ -174,9 +174,7 @@ where
 
     /// Forwards an incoming `BackendEvent` into `SyncEngine` and persists context state changes.
     pub(crate) async fn on_backend_event(&mut self, event: BackendEvent) {
-        if crate::log::is_verbose() {
-            crate::log::debug("backend", format!("{event:?}"));
-        }
+        tracing::debug!(target: "daemon::ipc", event = ?event, "backend event received");
         // These lifecycle events change local backend availability or device metadata in
         // `HealthTelemetry`; push `Event::HealthChanged` so clients update without probing.
         let broadcast_health = matches!(
@@ -248,19 +246,37 @@ where
             Some(unhandled) => unhandled,
         };
 
-        let cmd_label = if crate::log::is_verbose() {
+        let cmd_debug = if tracing::enabled!(target: "daemon::ipc", tracing::Level::DEBUG) {
             Some(format!("{cmd:?}"))
         } else {
             None
         };
         let started = std::time::Instant::now();
         let (reply_seq, res, should_shutdown) = self.handle_command(cmd).await;
-        if let Some(label) = cmd_label {
-            let status = if res.is_ok() { "ok" } else { "err" };
-            crate::log::debug(
-                "ipc",
-                format!("{label} -> {status} ({} ms)", started.elapsed().as_millis()),
-            );
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => {
+                if let Some(label) = cmd_debug {
+                    tracing::debug!(
+                        target: "daemon::ipc",
+                        cmd = %label,
+                        seq = reply_seq,
+                        elapsed_ms,
+                        "ipc command ok"
+                    );
+                }
+            }
+            Err(err) => {
+                let label = cmd_debug.unwrap_or_else(|| "command".to_owned());
+                tracing::warn!(
+                    target: "daemon::ipc",
+                    cmd = %label,
+                    seq = reply_seq,
+                    elapsed_ms,
+                    error = %err,
+                    "ipc command failed"
+                );
+            }
         }
         let _ = reply.send((reply_seq, res));
         should_shutdown

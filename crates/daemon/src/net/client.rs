@@ -1,6 +1,6 @@
 //! Concrete single-egress Spotify Web API HTTP/2 client implementing `NetClient`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use protocol::{
     AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary,
@@ -102,10 +102,13 @@ impl SpotifyNetClient {
         method: Method,
         path_or_url: &str,
         body: Option<&Value>,
+        attempt: usize,
     ) -> Result<(u16, String), NetError> {
         let _permit = self.scheduler.acquire(lane).await?;
         let token = self.auth.valid_access_token(&self.http).await?;
         let url = self.resolve_url(path_or_url);
+        let log_target = crate::log::format_http_target(&url);
+        let started = Instant::now();
 
         let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
         if let Some(payload) = body {
@@ -115,7 +118,22 @@ impl SpotifyNetClient {
             req = req.header(header::CONTENT_LENGTH, "0");
         }
 
-        let resp = req.send().await?;
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::warn!(
+                    target: "daemon::http",
+                    lane = ?lane,
+                    method = %method,
+                    path = %log_target,
+                    attempt,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %err,
+                    "spotify http transport error"
+                );
+                return Err(err.into());
+            }
+        };
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
@@ -123,6 +141,7 @@ impl SpotifyNetClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
         let text = resp.text().await?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         self.scheduler.record_response(status, text.len());
 
         if status == 429 {
@@ -130,19 +149,62 @@ impl SpotifyNetClient {
                 .scheduler
                 .note_rate_limited(retry_after.unwrap_or(2))
                 .await;
+            tracing::warn!(
+                target: "daemon::http",
+                lane = ?lane,
+                method = %method,
+                path = %log_target,
+                status,
+                retry_after_secs = secs,
+                attempt,
+                elapsed_ms,
+                "spotify http rate limited"
+            );
             return Err(NetError::RateLimited {
                 retry_after_secs: secs,
             });
         }
         if status == 401 {
+            tracing::warn!(
+                target: "daemon::http",
+                lane = ?lane,
+                method = %method,
+                path = %log_target,
+                status,
+                elapsed_ms,
+                "spotify http unauthorized"
+            );
             return Err(NetError::NotAuthenticated);
         }
         if !(200..300).contains(&status) {
+            let truncated = truncate_error(&text);
+            tracing::warn!(
+                target: "daemon::http",
+                lane = ?lane,
+                method = %method,
+                path = %log_target,
+                status,
+                elapsed_ms,
+                bytes_rx = text.len(),
+                body = %truncated,
+                "spotify http error"
+            );
             return Err(NetError::Api {
                 status,
-                message: truncate_error(&text),
+                message: truncated,
             });
         }
+
+        tracing::debug!(
+            target: "daemon::http",
+            lane = ?lane,
+            method = %method,
+            path = %log_target,
+            status,
+            elapsed_ms,
+            bytes_rx = text.len(),
+            "spotify http ok"
+        );
 
         Ok((status, text))
     }
@@ -163,14 +225,20 @@ impl SpotifyNetClient {
         let mut attempt = 0usize;
         loop {
             match self
-                .send_once(lane, method.clone(), path_or_url, body)
+                .send_once(lane, method.clone(), path_or_url, body, attempt)
                 .await
             {
                 Ok(res) => return Ok(res),
                 Err(NetError::RateLimited { retry_after_secs }) if attempt < max_retries => {
                     attempt += 1;
-                    // Next acquire() waits for the active Retry-After gate before dispatching.
-                    let _ = retry_after_secs;
+                    tracing::debug!(
+                        target: "daemon::http",
+                        lane = ?lane,
+                        method = %method,
+                        retry_after_secs,
+                        next_attempt = attempt,
+                        "retrying rate-limited background request"
+                    );
                     continue;
                 }
                 Err(err) => return Err(err),

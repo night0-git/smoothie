@@ -10,6 +10,7 @@ use protocol::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tracing::Instrument;
 
 use crate::ipc::handler::{DaemonCore, InternalMsg};
 use crate::ipc::{DaemonConfig, NetRuntime};
@@ -155,10 +156,16 @@ pub async fn run_daemon_server<B, N>(
             ev = backend_rx.recv(), if backend_open => {
                 match ev {
                     Ok(backend_ev) => core.on_backend_event(backend_ev).await,
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            target: "daemon::ipc",
+                            skipped,
+                            "backend event channel lagged; requesting state resync"
+                        );
                         core.request_backend_state().await;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
+                        tracing::warn!(target: "daemon::ipc", "backend event channel closed");
                         backend_open = false;
                     }
                 }
@@ -203,8 +210,20 @@ async fn handle_client_connection(
             protocol_version,
             client_name,
         } => {
-            crate::log::info("ipc", format!("client connected: {client_name}"));
+            tracing::info!(
+                target: "daemon::ipc",
+                client = %client_name,
+                protocol_version,
+                "client connected"
+            );
             if protocol_version != PROTOCOL_VERSION {
+                tracing::warn!(
+                    target: "daemon::ipc",
+                    client = %client_name,
+                    client_version = protocol_version,
+                    daemon_version = PROTOCOL_VERSION,
+                    "rejecting client due to protocol version mismatch"
+                );
                 let err_frame = ServerFrame::Response {
                     id: 0,
                     seq: seq.load(Ordering::SeqCst),
@@ -240,6 +259,8 @@ async fn handle_client_connection(
                 return;
             }
 
+            let client_span =
+                tracing::info_span!(target: "daemon::ipc", "client", name = %client_name);
             run_authenticated_client(
                 &mut reader,
                 &mut writer,
@@ -249,7 +270,9 @@ async fn handle_client_connection(
                 welcome_seq,
                 &mut shutdown_rx,
             )
+            .instrument(client_span)
             .await;
+            tracing::info!(target: "daemon::ipc", client = %client_name, "client disconnected");
         }
         ClientFrame::Request { id, .. } => {
             let err_frame = ServerFrame::Response {
@@ -367,6 +390,11 @@ async fn run_authenticated_client<R, W>(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            target: "daemon::ipc",
+                            skipped,
+                            "client broadcast stream lagged; requesting resync"
+                        );
                         let notice = ServerFrame::Event {
                             seq: seq.load(Ordering::SeqCst),
                             event: Event::Notice {

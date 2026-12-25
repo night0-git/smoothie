@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use protocol::{Command, IpcError, ResponseData};
 use sha2::{Digest, Sha256};
@@ -80,6 +80,11 @@ impl ArtCacheService {
         // Fast path: already cached on disk. Touch mtime to keep LRU recency accurate.
         if target_path.is_file() {
             touch_mtime(&target_path);
+            tracing::debug!(
+                target: "daemon::extras",
+                url = %canonical,
+                "cover art cache hit"
+            );
             return Ok(target_path);
         }
 
@@ -109,17 +114,30 @@ impl ArtCacheService {
             return Ok(target_path.to_path_buf());
         }
 
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|err| IpcError::BackendUnavailable {
+        let started = Instant::now();
+        let resp = self.http.get(url).send().await.map_err(|err| {
+            tracing::warn!(
+                target: "daemon::extras",
+                url = %url,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                "cover art fetch failed"
+            );
+            IpcError::BackendUnavailable {
                 detail: format!("cover art fetch failed: {err}"),
-            })?;
+            }
+        })?;
+        let status = resp.status().as_u16();
         if !resp.status().is_success() {
+            tracing::warn!(
+                target: "daemon::extras",
+                url = %url,
+                status,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "cover art fetch returned non-success status"
+            );
             return Err(IpcError::BackendUnavailable {
-                detail: format!("cover art fetch returned HTTP {}", resp.status().as_u16()),
+                detail: format!("cover art fetch returned HTTP {status}"),
             });
         }
         if let Some(len) = resp.content_length()
@@ -141,6 +159,14 @@ impl ArtCacheService {
                 detail: format!("invalid cover art size: {} bytes", bytes.len()),
             });
         }
+        tracing::debug!(
+            target: "daemon::extras",
+            url = %url,
+            status,
+            bytes = bytes.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "cover art fetched"
+        );
 
         let cache_dir = self.cache_dir.clone();
         let target = target_path.to_path_buf();

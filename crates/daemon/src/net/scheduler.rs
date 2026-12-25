@@ -138,9 +138,14 @@ impl Scheduler {
         match lane {
             PriorityLane::Interactive | PriorityLane::Reconcile => {
                 if let Some(remaining) = self.remaining_rate_limit().await {
-                    return Err(NetError::RateLimited {
-                        retry_after_secs: remaining.as_secs().max(1),
-                    });
+                    let retry_after_secs = remaining.as_secs().max(1);
+                    tracing::debug!(
+                        target: "daemon::http",
+                        lane = ?lane,
+                        retry_after_secs,
+                        "fast-failing urgent request under active Retry-After gate"
+                    );
+                    return Err(NetError::RateLimited { retry_after_secs });
                 }
                 self.inner.urgent_active.fetch_add(1, Ordering::SeqCst);
                 Ok(LanePermit {
@@ -298,6 +303,11 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> InflightCoalescer<T, 
         };
 
         if let Some(mut rx) = existing_rx {
+            tracing::debug!(
+                target: "daemon::http",
+                path = %crate::log::format_http_target(&key),
+                "joined in-flight coalesced GET"
+            );
             return match rx.recv().await {
                 Ok(res) => res,
                 Err(_) => Err(closed_err()),
@@ -343,6 +353,11 @@ impl InflightCoalescer<String, String> {
         };
 
         if let Some(mut rx) = existing_rx {
+            tracing::debug!(
+                target: "daemon::http",
+                path = %crate::log::format_http_target(&key),
+                "joined in-flight coalesced GET"
+            );
             return match rx.recv().await {
                 Ok(Ok(body)) => Ok(body),
                 Ok(Err(msg)) => Err(NetError::CoalescedFailure(msg)),

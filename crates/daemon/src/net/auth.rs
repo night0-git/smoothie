@@ -84,6 +84,12 @@ impl AuthManager {
         } else {
             None
         };
+        tracing::debug!(
+            target: "daemon::auth",
+            path = %path.display(),
+            has_token = loaded.is_some(),
+            "loaded OAuth token state"
+        );
         Ok(Self {
             token_path: Some(path),
             token_url: SPOTIFY_TOKEN_URL.to_owned(),
@@ -132,6 +138,10 @@ impl AuthManager {
             return Ok(stored.access_token.clone());
         }
 
+        tracing::info!(
+            target: "daemon::auth",
+            "access token near expiry; starting single-flight refresh"
+        );
         let resp = http
             .post(&self.token_url)
             .form(&[
@@ -145,6 +155,11 @@ impl AuthManager {
         let status = resp.status();
         let body = resp.text().await?;
         if !status.is_success() {
+            tracing::warn!(
+                target: "daemon::auth",
+                status = status.as_u16(),
+                "OAuth token refresh failed"
+            );
             return Err(NetError::AuthFailed(format!(
                 "token refresh failed ({status}): {body}"
             )));
@@ -163,6 +178,11 @@ impl AuthManager {
         if let Some(path) = &self.token_path {
             save_token_atomic(path, stored)?;
         }
+        tracing::info!(
+            target: "daemon::auth",
+            expires_in_secs = parsed.expires_in,
+            "OAuth access token refreshed"
+        );
         Ok(stored.access_token.clone())
     }
 
@@ -202,6 +222,12 @@ impl AuthManager {
             .append_pair("state", &state);
 
         let manager = self.clone();
+        tracing::info!(
+            target: "daemon::auth",
+            callback_host = %host,
+            callback_port = port,
+            "started PKCE OAuth login listener"
+        );
         let task = tokio::spawn(async move {
             let code = accept_oauth_callback(listener, &host, port, &state).await?;
             let resp = http
@@ -219,6 +245,11 @@ impl AuthManager {
             let status = resp.status();
             let body = resp.text().await?;
             if !status.is_success() {
+                tracing::warn!(
+                    target: "daemon::auth",
+                    status = status.as_u16(),
+                    "PKCE token exchange failed"
+                );
                 return Err(NetError::AuthFailed(format!(
                     "token exchange failed ({status}): {body}"
                 )));
@@ -240,6 +271,11 @@ impl AuthManager {
                 save_token_atomic(path, &stored)?;
             }
             *manager.token.lock().await = Some(stored);
+            tracing::info!(
+                target: "daemon::auth",
+                expires_in_secs = parsed.expires_in,
+                "PKCE OAuth login completed"
+            );
             Ok(())
         });
 

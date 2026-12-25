@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{Command, IpcError, LyricsResult, ResponseData, SyncedLyricLine, TrackUri};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -215,25 +215,52 @@ impl LyricsService {
             }
         }
 
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|err| IpcError::BackendUnavailable {
+        let started = Instant::now();
+        let resp = self.http.get(url).send().await.map_err(|err| {
+            tracing::warn!(
+                target: "daemon::extras",
+                track_uri = %track_uri,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                "lyrics fetch failed"
+            );
+            IpcError::BackendUnavailable {
                 detail: format!("lyrics fetch failed: {err}"),
-            })?;
+            }
+        })?;
 
         let status = resp.status();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         if status.as_u16() == 404 {
+            tracing::debug!(
+                target: "daemon::extras",
+                track_uri = %track_uri,
+                status = 404,
+                elapsed_ms,
+                "lyrics not found; caching negative hit"
+            );
             write_cache_entry(self.cache_path.clone(), track_uri, None, now_epoch_ms()).await?;
             return Ok(None);
         }
         if !status.is_success() {
+            tracing::warn!(
+                target: "daemon::extras",
+                track_uri = %track_uri,
+                status = status.as_u16(),
+                elapsed_ms,
+                "lyrics provider returned error"
+            );
             return Err(IpcError::BackendUnavailable {
                 detail: format!("lyrics provider returned HTTP {}", status.as_u16()),
             });
         }
+        tracing::debug!(
+            target: "daemon::extras",
+            track_uri = %track_uri,
+            status = status.as_u16(),
+            elapsed_ms,
+            "lyrics fetched"
+        );
 
         let body: LrcLibResponse = resp.json().await.map_err(|err| IpcError::Internal {
             detail: format!("invalid lyrics provider response: {err}"),

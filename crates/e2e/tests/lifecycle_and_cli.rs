@@ -22,20 +22,24 @@ async fn concurrent_ctl_auto_spawn_serializes_onto_single_daemon_and_reattaches_
 
     let xdg_data = env.root.join("xdg-data");
     let xdg_cache = env.root.join("xdg-cache");
+    let xdg_state = env.root.join("xdg-state");
     let xdg_run = env.root.join("xdg-run");
     std::fs::create_dir_all(&xdg_data).unwrap();
     std::fs::create_dir_all(&xdg_cache).unwrap();
+    std::fs::create_dir_all(&xdg_state).unwrap();
     std::fs::create_dir_all(&xdg_run).unwrap();
 
     let api_base = spotify.api_base();
     let soloist_str = mock_soloist_bin().to_string_lossy().into_owned();
     let xdg_data_s = xdg_data.to_string_lossy().into_owned();
     let xdg_cache_s = xdg_cache.to_string_lossy().into_owned();
+    let xdg_state_s = xdg_state.to_string_lossy().into_owned();
     let xdg_run_s = xdg_run.to_string_lossy().into_owned();
 
     let shared_env = [
         ("XDG_DATA_HOME", xdg_data_s.as_str()),
         ("XDG_CACHE_HOME", xdg_cache_s.as_str()),
+        ("XDG_STATE_HOME", xdg_state_s.as_str()),
         ("XDG_RUNTIME_DIR", xdg_run_s.as_str()),
         ("SMOOTHIE_SPOTIFY_API_BASE", api_base.as_str()),
         ("SOLOIST_BIN", soloist_str.as_str()),
@@ -67,6 +71,20 @@ async fn concurrent_ctl_auto_spawn_serializes_onto_single_daemon_and_reattaches_
     // Cleanly shut down the auto-spawned daemon so no background process leaks.
     let shut = run_ctl(&env, &["--no-spawn", "shutdown"], &shared_env).await;
     assert!(shut.success, "shutdown failed: {}", shut.stderr);
+
+    // Even when auto-spawned with Stdio::null(), smoothied writes rotating logs under XDG_STATE_HOME.
+    let log_dir = xdg_state.join("smoothie").join("logs");
+    let has_log = std::fs::read_dir(&log_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("log"));
+    assert!(
+        has_log,
+        "expected auto-spawned smoothied to create a log file in {}",
+        log_dir.display()
+    );
 }
 
 #[tokio::test]
@@ -266,4 +284,74 @@ async fn clean_shutdown_removes_socket_and_sigkill_stale_socket_recovers() {
     let shut2 = run_ctl(&env, &["--no-spawn", "shutdown"], &[]).await;
     assert!(shut2.success);
     assert!(d3.wait_exit(Duration::from_secs(5)).await.success());
+}
+
+#[tokio::test]
+async fn rotating_log_file_captures_daemon_ipc_ws_and_http_events() {
+    let spotify = MockSpotifyServer::start().await;
+    let env = TestEnv::new("rotating-logs");
+    env.seed_oauth_token(false);
+
+    let mut daemon = DaemonProcess::spawn(
+        &env,
+        DaemonSpawnConfig {
+            spotify_api_base: Some(spotify.api_base()),
+            token_url: Some(spotify.token_url()),
+            soloist_bin: Some(mock_soloist_bin()),
+            enable_soloist: true,
+            auto_sync_on_start: false,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (handle, mut events) = env.connect_client("log-check").await.split();
+    if !handle.initial_snapshot().health.soloist_connected {
+        wait_for_event(&mut events, Duration::from_secs(5), |ev| match ev {
+            Event::HealthChanged(h) if h.soloist_connected => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    let (_, resp) = handle.request(Command::ListDevices).await.unwrap();
+    assert!(matches!(resp, ResponseData::Devices(_)));
+
+    let (_, _) = handle.request(Command::ShutdownDaemon).await.unwrap();
+    assert!(daemon.wait_exit(Duration::from_secs(5)).await.success());
+
+    let log_dir = env.data_dir.join("logs");
+    let log_files: Vec<_> = std::fs::read_dir(&log_dir)
+        .expect("log dir must be created under custom data_dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("log"))
+        .collect();
+    assert_eq!(log_files.len(), 1, "expected one rotating log file");
+
+    let contents = std::fs::read_to_string(&log_files[0]).unwrap();
+    assert!(
+        contents.contains("daemon::app"),
+        "missing daemon::app logs:\n{contents}"
+    );
+    assert!(
+        contents.contains("daemon::ipc"),
+        "missing daemon::ipc logs:\n{contents}"
+    );
+    assert!(
+        contents.contains("daemon::ws"),
+        "missing daemon::ws logs:\n{contents}"
+    );
+    assert!(
+        contents.contains("daemon::http"),
+        "missing daemon::http logs:\n{contents}"
+    );
+    assert!(
+        contents.contains("/me/player/devices"),
+        "expected HTTP path in log file:\n{contents}"
+    );
+    assert!(
+        contents.contains("smoothied shutting down"),
+        "expected clean shutdown flush in log file:\n{contents}"
+    );
 }

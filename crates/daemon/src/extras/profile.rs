@@ -53,7 +53,11 @@ impl ProfileService {
                     let _ = notify_tx.send(ExtrasMsg::UserProfileFetched(profile));
                 }
                 Err(err) => {
-                    crate::log::debug("extras", format!("background GET /me failed: {err}"));
+                    tracing::debug!(
+                        target: "daemon::extras",
+                        error = %err,
+                        "background GET /me failed"
+                    );
                 }
             }
         });

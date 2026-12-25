@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use protocol::PlaylistId;
 use tokio::sync::{Semaphore, mpsc};
@@ -52,9 +53,21 @@ where
     N: NetClient + Clone + Send + Sync + 'static,
 {
     tokio::spawn(async move {
+        let started = Instant::now();
+        tracing::info!(
+            target: "daemon::library",
+            force_full,
+            cached_playlists = existing_snapshots.len(),
+            "starting background library sync"
+        );
         let remote = match net.list_user_playlists(PriorityLane::Background).await {
             Ok(list) => list,
             Err(err) => {
+                tracing::warn!(
+                    target: "daemon::library",
+                    error = %err,
+                    "failed to list user playlists during library sync"
+                );
                 let _ = tx.send(LibrarySyncMsg::Failed {
                     error: err.to_string(),
                 });
@@ -77,6 +90,13 @@ where
                 to_fetch.push(pl);
             }
         }
+        tracing::info!(
+            target: "daemon::library",
+            total_playlists,
+            unchanged = unchanged.len(),
+            to_fetch = to_fetch.len(),
+            "library sync delta computed"
+        );
 
         if tx
             .send(LibrarySyncMsg::Discovered {
@@ -111,6 +131,12 @@ where
                         });
                     }
                     Err(err) => {
+                        tracing::warn!(
+                            target: "daemon::library",
+                            playlist_id = %pl.meta.id,
+                            error = %err,
+                            "failed to fetch playlist items"
+                        );
                         let _ = tx_c.send(LibrarySyncMsg::PlaylistFailed {
                             playlist_id: pl.meta.id,
                             error: err.to_string(),
@@ -124,9 +150,19 @@ where
 
         match net.fetch_liked_tracks(PriorityLane::Background).await {
             Ok(items) => {
+                tracing::debug!(
+                    target: "daemon::library",
+                    liked_tracks = items.len(),
+                    "fetched liked tracks"
+                );
                 let _ = tx.send(LibrarySyncMsg::LikedTracksFetched { items });
             }
             Err(err) => {
+                tracing::warn!(
+                    target: "daemon::library",
+                    error = %err,
+                    "failed to sync liked tracks"
+                );
                 let _ = tx.send(LibrarySyncMsg::Failed {
                     error: format!("failed to sync liked tracks: {err}"),
                 });
@@ -134,6 +170,11 @@ where
             }
         }
 
+        tracing::info!(
+            target: "daemon::library",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "background library sync finished"
+        );
         let _ = tx.send(LibrarySyncMsg::Finished {
             completed_ms: now_epoch_ms(),
         });

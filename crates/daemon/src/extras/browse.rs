@@ -185,6 +185,12 @@ impl BrowseService {
                 }
             }
             Err(err) => {
+                tracing::debug!(
+                    target: "daemon::extras",
+                    shelf = "recently_played",
+                    error = %err,
+                    "browse home shelf degraded"
+                );
                 if first_soft_err.is_none() {
                     first_soft_err = Some(map_net_err(&err));
                 }
@@ -208,6 +214,12 @@ impl BrowseService {
                 }
             }
             Err(err) => {
+                tracing::debug!(
+                    target: "daemon::extras",
+                    shelf = "top_tracks",
+                    error = %err,
+                    "browse home shelf degraded"
+                );
                 if first_soft_err.is_none() {
                     first_soft_err = Some(map_net_err(&err));
                 }
@@ -231,6 +243,12 @@ impl BrowseService {
                 }
             }
             Err(err) => {
+                tracing::debug!(
+                    target: "daemon::extras",
+                    shelf = "top_artists",
+                    error = %err,
+                    "browse home shelf degraded"
+                );
                 if first_soft_err.is_none() {
                     first_soft_err = Some(map_net_err(&err));
                 }
@@ -254,6 +272,12 @@ impl BrowseService {
                 }
             }
             Err(err) => {
+                tracing::debug!(
+                    target: "daemon::extras",
+                    shelf = "saved_albums",
+                    error = %err,
+                    "browse home shelf degraded"
+                );
                 if first_soft_err.is_none() {
                     first_soft_err = Some(map_net_err(&err));
                 }
@@ -290,6 +314,12 @@ impl BrowseService {
                 }
             }
             Err(err) => {
+                tracing::debug!(
+                    target: "daemon::extras",
+                    shelf = "your_playlists",
+                    error = %err,
+                    "browse home shelf degraded"
+                );
                 if first_soft_err.is_none() {
                     first_soft_err = Some(map_net_err(&err));
                 }

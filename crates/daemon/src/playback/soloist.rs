@@ -254,6 +254,17 @@ impl SoloistBackend {
             cmd.args(["--api-key", key]);
         }
 
+        tracing::info!(
+            target: "daemon::soloist",
+            bin = %bin.display(),
+            device_name = %cfg.device_name,
+            audio_device = ?cfg.audio_device,
+            quality = ?cfg.quality,
+            normalize = cfg.normalize,
+            has_api_key = cfg.api_key.is_some(),
+            "spawning Soloist process"
+        );
+
         let mut child = cmd
             .spawn()
             .map_err(|e| PlaybackError::SpawnFailed(format!("{}: {e}", bin.display())))?;
@@ -715,21 +726,30 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
     while let Ok(Some(line)) = lines.next_line().await {
         let cleaned = strip_ansi(&line).trim().to_owned();
         if !cleaned.is_empty() {
-            crate::log::debug("soloist", &cleaned);
+            tracing::trace!(target: "daemon::soloist", line = %cleaned, "soloist stdio");
             if let Ok(mut buf) = recent_output.lock() {
                 if buf.len() == RECENT_STDIO_LINES {
                     buf.pop_front();
                 }
-                buf.push_back(cleaned);
+                buf.push_back(cleaned.clone());
             }
         }
         if line.contains(LISTENING_LINE) {
+            tracing::debug!(target: "daemon::soloist", "soloist websocket listener ready");
             listening.notify_waiters();
         }
-        if is_connect_registered_line(&line) {
-            rt.registered.store(true, Ordering::Release);
+        if is_connect_registered_line(&line) && !rt.registered.swap(true, Ordering::AcqRel) {
+            tracing::info!(
+                target: "daemon::soloist",
+                device_id = ?rt.device_id.read().ok().and_then(|g| g.clone()),
+                "soloist registered with Spotify Connect cluster"
+            );
         }
         if is_invalid_api_key_line(&line) {
+            tracing::error!(
+                target: "daemon::soloist",
+                "Soloist API key rejected by Spotify"
+            );
             rt.registered.store(false, Ordering::Release);
             let _ = rt.event_tx.send(BackendEvent::CommandFailed {
                 command: "auth".to_owned(),
@@ -740,12 +760,22 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
         if let Some(days) = parse_expires_in_days(&line)
             && let Ok(mut g) = rt.expires_in_days.write()
         {
+            tracing::info!(
+                target: "daemon::soloist",
+                expires_in_days = days,
+                "parsed Soloist build expiry"
+            );
             *g = Some(days);
             ready_updated = true;
         }
         if let Some(id) = parse_ready_device_id(&line)
             && let Ok(mut g) = rt.device_id.write()
         {
+            tracing::info!(
+                target: "daemon::soloist",
+                device_id = %id,
+                "parsed Soloist device_id"
+            );
             *g = Some(id);
             ready_updated = true;
         }
@@ -769,6 +799,7 @@ async fn spawn_ws_loop(
         .await
         .map_err(|e| PlaybackError::WebSocket(e.to_string()))?;
     rt.connected.store(true, Ordering::Release);
+    tracing::info!(target: "daemon::ws", ws_url = %ws_url, "connected to Soloist websocket");
 
     let (mut write, mut read) = ws.split();
     let task = tokio::spawn(async move {
@@ -776,18 +807,50 @@ async fn spawn_ws_loop(
             tokio::select! {
                 Some(mut cmd) = cmd_rx.recv() => {
                     cmd["type"] = json!("command");
-                    if let Err(err) = write.send(Message::Text(cmd.to_string().into())).await {
+                    let cmd_name = cmd
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let serialized = cmd.to_string();
+                    tracing::debug!(target: "daemon::ws", command = %cmd_name, "ws tx");
+                    tracing::trace!(target: "daemon::ws", payload = %serialized, "ws tx frame");
+                    if let Err(err) = write.send(Message::Text(serialized.into())).await {
                         break format!("websocket send error: {err}");
                     }
                 }
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(Message::Text(text))) => {
-                            if let Ok(payload) = serde_json::from_str::<Value>(&text)
-                                && let Some(event) = parse_ws_event(&payload)
-                            {
-                                rt.observe_ws_event(&event);
-                                let _ = rt.event_tx.send(event);
+                            tracing::trace!(target: "daemon::ws", payload = %text, "ws rx frame");
+                            match serde_json::from_str::<Value>(&text) {
+                                Ok(payload) => {
+                                    let frame_type = payload
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown");
+                                    if let Some(event) = parse_ws_event(&payload) {
+                                        tracing::debug!(
+                                            target: "daemon::ws",
+                                            frame_type = %frame_type,
+                                            "ws rx"
+                                        );
+                                        rt.observe_ws_event(&event);
+                                        let _ = rt.event_tx.send(event);
+                                    } else {
+                                        tracing::trace!(
+                                            target: "daemon::ws",
+                                            frame_type = %frame_type,
+                                            "ignored ws frame"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "daemon::ws",
+                                        error = %err,
+                                        "failed to parse Soloist websocket JSON frame"
+                                    );
+                                }
                             }
                         }
                         Some(Ok(Message::Close(_))) | None => {
@@ -815,8 +878,18 @@ async fn spawn_ws_loop(
             false
         };
         if expired {
+            tracing::error!(
+                target: "daemon::ws",
+                reason = %disconnect_reason,
+                "Soloist websocket closed due to expired build"
+            );
             let _ = rt.event_tx.send(BackendEvent::Expired);
         } else {
+            tracing::warn!(
+                target: "daemon::ws",
+                reason = %disconnect_reason,
+                "Soloist websocket disconnected"
+            );
             let _ = rt.event_tx.send(BackendEvent::Disconnected {
                 reason: disconnect_reason,
             });
