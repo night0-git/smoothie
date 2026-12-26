@@ -55,6 +55,9 @@ pub(crate) struct DaemonCore<B, N> {
     library_sync_running: bool,
     sync_changed_playlists: Vec<PlaylistId>,
     sync_pruned_any: bool,
+    liked_mutation_gen: u64,
+    sync_liked_mutation_gen: u64,
+    pending_force_full: bool,
     seq: Arc<AtomicU64>,
     broadcast_tx: broadcast::Sender<(u64, Event)>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
@@ -111,6 +114,9 @@ where
             library_sync_running: false,
             sync_changed_playlists: Vec::new(),
             sync_pruned_any: false,
+            liked_mutation_gen: 0,
+            sync_liked_mutation_gen: 0,
+            pending_force_full: false,
             seq,
             broadcast_tx,
             internal_tx,
@@ -853,6 +859,7 @@ where
                 reply,
             } => {
                 if result.is_ok() {
+                    self.liked_mutation_gen = self.liked_mutation_gen.wrapping_add(1);
                     let _ = self.store.clear_liked_tracks_synced_at_ms();
                 }
                 let _ = reply.send((reply_seq, result));
@@ -1368,6 +1375,9 @@ where
 
     fn trigger_library_sync(&mut self, force_full: bool) -> Result<(), IpcError> {
         if self.library_sync_running {
+            if force_full {
+                self.pending_force_full = true;
+            }
             return Ok(());
         }
         let existing = self
@@ -1384,6 +1394,7 @@ where
                 .is_some_and(|ts| now >= ts && now.saturating_sub(ts) < LIKED_TRACKS_DELTA_TTL_MS);
 
         self.library_sync_running = true;
+        self.sync_liked_mutation_gen = self.liked_mutation_gen;
         self.sync_changed_playlists.clear();
         self.sync_pruned_any = false;
         self.library_sync.phase = LibrarySyncPhase::Running;
@@ -1458,7 +1469,9 @@ where
                 });
             }
             LibrarySyncMsg::LikedTracksFetched { items } => {
-                if self.store.replace_liked_tracks(&items).is_ok() {
+                if self.liked_mutation_gen == self.sync_liked_mutation_gen
+                    && self.store.replace_liked_tracks(&items).is_ok()
+                {
                     let _ = self.store.set_liked_tracks_synced_at_ms(now);
                 }
             }
@@ -1475,17 +1488,29 @@ where
                     self.sync_pruned_any = false;
                     self.emit_event(Event::PlaylistsUpdated { changed_ids });
                 }
+                if std::mem::take(&mut self.pending_force_full) {
+                    let _ = self.trigger_library_sync(true);
+                }
             }
             LibrarySyncMsg::Failed { error } => {
                 self.library_sync.phase = LibrarySyncPhase::Failed;
                 self.library_sync_running = false;
                 self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
+                if !self.sync_changed_playlists.is_empty() || self.sync_pruned_any {
+                    let _ = self.store.rebuild_fts();
+                    let changed_ids = std::mem::take(&mut self.sync_changed_playlists);
+                    self.sync_pruned_any = false;
+                    self.emit_event(Event::PlaylistsUpdated { changed_ids });
+                }
                 self.emit_event(Event::Notice {
                     level: NoticeLevel::Warning,
                     code: NoticeCode::LibrarySyncFailed,
                     message: error,
                     retry_after_secs: None,
                 });
+                if std::mem::take(&mut self.pending_force_full) {
+                    let _ = self.trigger_library_sync(true);
+                }
             }
         }
     }

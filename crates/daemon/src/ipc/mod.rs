@@ -333,6 +333,8 @@ mod tests {
         liked: Vec<StoredPlaylistTrack>,
         fetch_items_calls: usize,
         fetch_liked_calls: usize,
+        fail_next_fetch_liked: bool,
+        fetch_liked_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         write_plan_calls: usize,
         write_plans: Vec<WritePlan>,
         fail_next_write_plan_after: Option<usize>,
@@ -586,9 +588,24 @@ mod tests {
             _lane: PriorityLane,
         ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
             self.req_count.fetch_add(1, Ordering::Relaxed);
-            let mut st = self.state.lock().unwrap();
-            st.fetch_liked_calls += 1;
-            Ok(st.liked.clone())
+            let (gate, snapshot, should_fail) = {
+                let mut st = self.state.lock().unwrap();
+                st.fetch_liked_calls += 1;
+                let fail = st.fail_next_fetch_liked;
+                st.fail_next_fetch_liked = false;
+                (st.fetch_liked_gate.take(), st.liked.clone(), fail)
+            };
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if should_fail {
+                return Err(NetError::Api {
+                    status: 503,
+                    message: "simulated liked tracks error".to_owned(),
+                });
+            }
+            Ok(snapshot)
         }
 
         async fn create_playlist(
@@ -3149,4 +3166,394 @@ mod tests {
         cleanup_endpoint(&endpoint);
     }
 
+    #[tokio::test]
+    async fn library_sync_partial_failure_rebuilds_fts_and_emits_playlists_updated() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let pid = PlaylistId::from("pl_partial_sync");
+        {
+            let mut st = net.state.lock().unwrap();
+            st.playlists.push(RemotePlaylistMeta {
+                meta: PlaylistWriteMeta {
+                    id: pid.clone(),
+                    name: "Partial Sync List".to_owned(),
+                    owner_name: "synthetic_user".to_owned(),
+                    snapshot_id: "snap-p1".to_owned(),
+                    public: Some(false),
+                    collaborative: false,
+                    cover_url: None,
+                },
+                track_count: 1,
+            });
+            st.playlist_tracks.insert(
+                pid.clone(),
+                vec![StoredPlaylistTrack {
+                    track: mk_track("p1", "Nebula Drift", "art_p", "Artist Partial"),
+                    added_at: None,
+                }],
+            );
+            st.fail_next_fetch_liked = true;
+        }
+
+        let endpoint = temp_endpoint("sync-partial-fail");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts = smoothie_protocol::ConnectOptions::new(
+            endpoint.clone(),
+            true,
+            false,
+            "sync-partial-fail",
+        );
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: false })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+
+        let mut saw_failed = false;
+        let mut saw_playlists_updated = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(saw_failed && saw_playlists_updated) {
+                let Some((_seq, ev)) = events.next().await else {
+                    panic!("event stream closed prematurely");
+                };
+                match ev {
+                    Event::LibrarySyncProgress(st) if st.phase == LibrarySyncPhase::Failed => {
+                        saw_failed = true;
+                    }
+                    Event::PlaylistsUpdated { changed_ids } if changed_ids == vec![pid.clone()] => {
+                        saw_playlists_updated = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("partial sync failure should emit Failed and PlaylistsUpdated");
+
+        // FTS5 index must be rebuilt so tracks from succeeded playlists are searchable immediately.
+        match client
+            .request(Command::SearchLibrary {
+                query: "Nebula".to_owned(),
+                limit: 10,
+            })
+            .await
+            .unwrap()
+            .1
+        {
+            ResponseData::Tracks(tracks) => {
+                assert_eq!(tracks.len(), 1);
+                assert_eq!(tracks[0].uri.as_str(), "spotify:track:p1");
+            }
+            other => panic!("expected Tracks, got {other:?}"),
+        }
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn library_sync_queues_force_full_while_running() {
+        let mut store = Store::open_in_memory().unwrap();
+        let pid = PlaylistId::from("pl_queued");
+        let meta = PlaylistWriteMeta {
+            id: pid.clone(),
+            name: "Queued List".to_owned(),
+            owner_name: "synthetic_user".to_owned(),
+            snapshot_id: "snap-same".to_owned(),
+            public: Some(false),
+            collaborative: false,
+            cover_url: None,
+        };
+        let track = mk_track("q1", "Queued Song", "art_q", "Artist Q");
+        store
+            .upsert_playlist_with_items(
+                &meta,
+                &[StoredPlaylistTrack {
+                    track: track.clone(),
+                    added_at: None,
+                }],
+                1_000,
+            )
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = net.state.lock().unwrap();
+            st.playlists.push(RemotePlaylistMeta {
+                meta,
+                track_count: 1,
+            });
+            st.playlist_tracks.insert(
+                pid,
+                vec![StoredPlaylistTrack {
+                    track,
+                    added_at: None,
+                }],
+            );
+            st.fetch_liked_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+        }
+
+        let endpoint = temp_endpoint("sync-queue-force");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts = smoothie_protocol::ConnectOptions::new(
+            endpoint.clone(),
+            true,
+            false,
+            "sync-queue-force",
+        );
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        // Start a non-forced delta sync (skips fetch_playlist_items because snapshot matches) and
+        // pause it inside fetch_liked_tracks.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: false })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("first sync should enter fetch_liked_tracks");
+        assert_eq!(net.state.lock().unwrap().fetch_items_calls, 0);
+
+        // Request force_full while the first sync is still active.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: true })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+
+        // Release sync 1 and wait for both sync 1 and the queued follow-up full sync to complete.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut idle_count = 0usize;
+            let mut in_run = false;
+            while idle_count < 2 {
+                let Some((_seq, ev)) = events.next().await else {
+                    panic!("event stream closed before follow-up force_full sync finished");
+                };
+                if let Event::LibrarySyncProgress(st) = ev {
+                    if st.phase == LibrarySyncPhase::Running {
+                        in_run = true;
+                    } else if in_run && st.phase == LibrarySyncPhase::Idle {
+                        in_run = false;
+                        idle_count += 1;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("follow-up force_full sync should execute after initial sync finishes");
+
+        assert_eq!(
+            net.state.lock().unwrap().fetch_items_calls,
+            1,
+            "queued force_full sync must refetch unchanged playlists"
+        );
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[cfg(feature = "extras-history")]
+    #[tokio::test]
+    async fn library_sync_mid_flight_mutation_ignores_stale_liked_and_keeps_ttl_clear() {
+        let mut store = Store::open_in_memory().unwrap();
+        let kept = mk_track("liked_keep", "Kept Liked", "art_k", "Artist Keep");
+        let stale = mk_track("liked_stale", "Stale Liked", "art_s", "Artist Stale");
+        let fresh = mk_track("liked_fresh", "Fresh Liked", "art_f", "Artist Fresh");
+        store
+            .replace_liked_tracks(&[StoredPlaylistTrack {
+                track: kept.clone(),
+                added_at: None,
+            }])
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = net.state.lock().unwrap();
+            st.liked = vec![StoredPlaylistTrack {
+                track: stale,
+                added_at: None,
+            }];
+            st.fetch_liked_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+        }
+
+        let endpoint = temp_endpoint("sync-liked-gen");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "sync-liked-gen");
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        async fn wait_for_sync_idle(events: &mut smoothie_protocol::EventStream) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut saw_running = false;
+                while let Some((_seq, ev)) = events.next().await {
+                    if let Event::LibrarySyncProgress(st) = ev {
+                        if st.phase == LibrarySyncPhase::Running {
+                            saw_running = true;
+                        } else if saw_running && st.phase == LibrarySyncPhase::Idle {
+                            return;
+                        }
+                    }
+                }
+                panic!("event stream closed before library sync reached Idle");
+            })
+            .await
+            .expect("library sync should reach Idle");
+        }
+
+        // Start sync 1 and pause it after fetch_liked_tracks has captured the stale snapshot.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: false })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("sync 1 should enter fetch_liked_tracks");
+
+        // Complete a SaveToLibrary mutation mid-sync and update remote liked tracks for sync 2.
+        assert_eq!(
+            client
+                .request(Command::SaveToLibrary {
+                    uris: vec![fresh.uri.as_str().to_owned()],
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        net.state.lock().unwrap().liked = vec![StoredPlaylistTrack {
+            track: fresh.clone(),
+            added_at: None,
+        }];
+
+        // Release sync 1 -> stale LikedTracksFetched must NOT overwrite SQLite or re-arm TTL.
+        release.notify_one();
+        wait_for_sync_idle(&mut events).await;
+
+        match client.request(Command::GetLikedTracks).await.unwrap().1 {
+            ResponseData::Tracks(tracks) => {
+                assert_eq!(tracks.len(), 1);
+                assert_eq!(tracks[0].uri, kept.uri);
+            }
+            other => panic!("expected Tracks, got {other:?}"),
+        }
+
+        // Next non-forced delta sync must refetch liked tracks (TTL stayed clear) and store fresh.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: false })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        wait_for_sync_idle(&mut events).await;
+        assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 2);
+
+        match client.request(Command::GetLikedTracks).await.unwrap().1 {
+            ResponseData::Tracks(tracks) => {
+                assert_eq!(tracks.len(), 1);
+                assert_eq!(tracks[0].uri, fresh.uri);
+            }
+            other => panic!("expected Tracks, got {other:?}"),
+        }
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
 }
