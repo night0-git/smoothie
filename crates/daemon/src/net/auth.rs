@@ -130,11 +130,11 @@ impl AuthManager {
     /// Returns a valid bearer access token, refreshing under a single-flight lock when expired.
     pub async fn valid_access_token(&self, http: &Client) -> Result<String, NetError> {
         let mut guard = self.token.lock().await;
-        let Some(stored) = guard.as_mut() else {
+        let Some(stored) = guard.as_ref() else {
             return Err(NetError::NotAuthenticated);
         };
 
-        if stored.expires_at_epoch > now_epoch_secs().saturating_add(TOKEN_REFRESH_MARGIN_SECS) {
+        if !token_needs_refresh(stored) {
             return Ok(stored.access_token.clone());
         }
 
@@ -142,6 +142,48 @@ impl AuthManager {
             target: "daemon::auth",
             "access token near expiry; starting single-flight refresh"
         );
+        self.refresh_locked(http, &mut guard).await
+    }
+
+    /// Refreshes the bearer access token under a single-flight lock after an HTTP 401 response.
+    ///
+    /// If another concurrent caller already rotated past `rejected_token` and the replacement
+    /// token is not nearing expiry, returns the replacement token without calling `/api/token`
+    /// again.
+    pub async fn refresh_if_stale(
+        &self,
+        http: &Client,
+        rejected_token: &str,
+    ) -> Result<String, NetError> {
+        let mut guard = self.token.lock().await;
+        let Some(stored) = guard.as_ref() else {
+            return Err(NetError::NotAuthenticated);
+        };
+
+        if stored.access_token != rejected_token && !token_needs_refresh(stored) {
+            return Ok(stored.access_token.clone());
+        }
+
+        tracing::info!(
+            target: "daemon::auth",
+            "access token rejected with HTTP 401; starting single-flight refresh"
+        );
+        self.refresh_locked(http, &mut guard).await
+    }
+
+    async fn refresh_locked(
+        &self,
+        http: &Client,
+        guard: &mut Option<StoredToken>,
+    ) -> Result<String, NetError> {
+        let Some(stored) = guard.as_mut() else {
+            return Err(NetError::NotAuthenticated);
+        };
+        if stored.refresh_token.trim().is_empty() {
+            self.clear_token_locked(guard);
+            return Err(NetError::NotAuthenticated);
+        }
+
         let resp = http
             .post(&self.token_url)
             .form(&[
@@ -154,6 +196,15 @@ impl AuthManager {
 
         let status = resp.status();
         let body = resp.text().await?;
+        if matches!(status.as_u16(), 400 | 401) {
+            tracing::warn!(
+                target: "daemon::auth",
+                status = status.as_u16(),
+                "OAuth token refresh permanently rejected; clearing stored credentials"
+            );
+            self.clear_token_locked(guard);
+            return Err(NetError::NotAuthenticated);
+        }
         if !status.is_success() {
             tracing::warn!(
                 target: "daemon::auth",
@@ -184,6 +235,21 @@ impl AuthManager {
             "OAuth access token refreshed"
         );
         Ok(stored.access_token.clone())
+    }
+
+    fn clear_token_locked(&self, guard: &mut Option<StoredToken>) {
+        *guard = None;
+        if let Some(path) = &self.token_path
+            && let Err(err) = fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                target: "daemon::auth",
+                path = %path.display(),
+                error = %err,
+                "failed to remove revoked OAuth token file"
+            );
+        }
     }
 
     /// Starts an interactive OAuth 2.0 PKCE login flow.
@@ -364,4 +430,8 @@ pub(crate) fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn token_needs_refresh(stored: &StoredToken) -> bool {
+    stored.expires_at_epoch <= now_epoch_secs().saturating_add(TOKEN_REFRESH_MARGIN_SECS)
 }

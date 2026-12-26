@@ -112,7 +112,7 @@ impl SpotifyNetClient {
         attempt: usize,
     ) -> Result<(u16, String), NetError> {
         let _permit = self.scheduler.acquire(lane).await?;
-        let token = self.auth.valid_access_token(&self.http).await?;
+        let mut token = self.auth.valid_access_token(&self.http).await?;
         let url = self.resolve_url(path_or_url);
         let log_target = crate::log::format_http_target(&url);
         let started = Instant::now();
@@ -133,6 +133,8 @@ impl SpotifyNetClient {
                     lane = ?lane,
                     method = %method,
                     path = %log_target,
+                    status,
+                    retry_after_secs = secs,
                     attempt,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     error = %err,
@@ -140,52 +142,52 @@ impl SpotifyNetClient {
                 );
                 return Err(err.into());
             }
-        };
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let text = resp.text().await?;
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        self.scheduler.record_response(status, text.len());
+            if status == 401 {
+                if !auth_retried {
+                    tracing::info!(
+                        target: "daemon::http",
+                        lane = ?lane,
+                        method = %method,
+                        path = %log_target,
+                        status,
+                        elapsed_ms,
+                        "spotify http unauthorized; refreshing token and retrying once"
+                    );
+                    token = self.auth.refresh_if_stale(&self.http, &token).await?;
+                    auth_retried = true;
+                    continue;
+                }
+                tracing::warn!(
+                    target: "daemon::http",
+                    lane = ?lane,
+                    method = %method,
+                    path = %log_target,
+                    status,
+                    elapsed_ms,
+                    "spotify http unauthorized"
+                );
+                return Err(NetError::NotAuthenticated);
+            }
+            if !(200..300).contains(&status) {
+                let truncated = truncate_error(&text);
+                tracing::warn!(
+                    target: "daemon::http",
+                    lane = ?lane,
+                    method = %method,
+                    path = %log_target,
+                    status,
+                    elapsed_ms,
+                    bytes_rx = text.len(),
+                    body = %truncated,
+                    "spotify http error"
+                );
+                return Err(NetError::Api {
+                    status,
+                    message: truncated,
+                });
+            }
 
-        if status == 429 {
-            let secs = self
-                .scheduler
-                .note_rate_limited(retry_after.unwrap_or(2))
-                .await;
-            tracing::warn!(
-                target: "daemon::http",
-                lane = ?lane,
-                method = %method,
-                path = %log_target,
-                status,
-                retry_after_secs = secs,
-                attempt,
-                elapsed_ms,
-                "spotify http rate limited"
-            );
-            return Err(NetError::RateLimited {
-                retry_after_secs: secs,
-            });
-        }
-        if status == 401 {
-            tracing::warn!(
-                target: "daemon::http",
-                lane = ?lane,
-                method = %method,
-                path = %log_target,
-                status,
-                elapsed_ms,
-                "spotify http unauthorized"
-            );
-            return Err(NetError::NotAuthenticated);
-        }
-        if !(200..300).contains(&status) {
-            let truncated = truncate_error(&text);
-            tracing::warn!(
+            tracing::debug!(
                 target: "daemon::http",
                 lane = ?lane,
                 method = %method,
@@ -193,8 +195,7 @@ impl SpotifyNetClient {
                 status,
                 elapsed_ms,
                 bytes_rx = text.len(),
-                body = %truncated,
-                "spotify http error"
+                "spotify http ok"
             );
             return Err(NetError::Api {
                 status,

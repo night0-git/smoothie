@@ -900,4 +900,109 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn http_401_triggers_single_flight_refresh_and_retries_once() {
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_c = Arc::clone(&token_hits);
+        let (base, recorded, server) = spawn_mock_server(move |req| {
+            if req.target == "/api/token" {
+                token_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut resp = MockResponse::ok_json(json!({
+                    "access_token": "access-refreshed-401",
+                    "expires_in": 3600
+                }));
+                resp.delay = Duration::from_millis(40);
+                resp
+            } else if req.headers.get("authorization").map(String::as_str)
+                == Some("Bearer access-refreshed-401")
+            {
+                MockResponse::ok_json(json!({ "items": [], "next": null }))
+            } else {
+                MockResponse {
+                    status: 401,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: r#"{"error":{"status":401,"message":"token expired"}}"#.to_owned(),
+                    delay: Duration::ZERO,
+                }
+            }
+        })
+        .await;
+
+        let stale_but_unexpired = StoredToken {
+            access_token: "access-stale".to_owned(),
+            ..valid_token()
+        };
+        let auth =
+            AuthManager::in_memory(Some(stale_but_unexpired), Some(format!("{base}/api/token")));
+        let client = SpotifyNetClient::with_base_and_concurrency(auth, base, 4).unwrap();
+
+        let p1 = PlaylistId::from("pl_401_1");
+        let p2 = PlaylistId::from("pl_401_2");
+        let p3 = PlaylistId::from("pl_401_3");
+        let (a, b, c) = tokio::join!(
+            client.fetch_playlist_items(&p1, PriorityLane::Background),
+            client.fetch_playlist_items(&p2, PriorityLane::Background),
+            client.fetch_playlist_items(&p3, PriorityLane::Background),
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+        let retried_ok = recorded
+            .lock()
+            .await
+            .iter()
+            .filter(|r| {
+                r.target.starts_with("/playlists/")
+                    && r.headers.get("authorization").map(String::as_str)
+                        == Some("Bearer access-refreshed-401")
+            })
+            .count();
+        assert_eq!(retried_ok, 3);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_invalid_grant_clears_authentication_state() {
+        let (base, _recorded, server) = spawn_mock_server(|req| {
+            assert_eq!(req.target, "/api/token");
+            MockResponse {
+                status: 400,
+                headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body: r#"{"error":"invalid_grant","error_description":"revoked"}"#.to_owned(),
+                delay: Duration::ZERO,
+            }
+        })
+        .await;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let token_path = std::env::temp_dir().join(format!(
+            "smoothie-oauth-revoked-{}-{unique}.json",
+            std::process::id()
+        ));
+        let expired = StoredToken {
+            expires_at_epoch: 1,
+            ..valid_token()
+        };
+        std::fs::write(&token_path, serde_json::to_string(&expired).unwrap()).unwrap();
+
+        let auth = AuthManager::open(&token_path)
+            .unwrap()
+            .with_token_url(format!("{base}/api/token"));
+        assert!(auth.is_authenticated().await);
+
+        let http = reqwest::Client::new();
+        let err = auth.valid_access_token(&http).await.unwrap_err();
+        assert!(matches!(err, NetError::NotAuthenticated));
+        assert!(!auth.is_authenticated().await);
+        assert!(!token_path.exists());
+
+        server.abort();
+    }
+
 }
