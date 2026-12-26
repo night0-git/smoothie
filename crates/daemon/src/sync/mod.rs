@@ -1288,6 +1288,7 @@ mod tests {
             vec![RepeatMode::Context]
         );
     }
+
     #[tokio::test]
     async fn delayed_track_changed_after_clean_skip_does_not_flush_mid_edit_queue() {
         let backend = MockBackend::new("local-dev");
@@ -1607,4 +1608,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn local_disconnect_and_expiry_preserve_remote_active_state() {
+        let make_remote_engine = || async {
+            let backend = MockBackend::new("local-dev");
+            let net = MockNet::new(None);
+            net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+                device: Some(DeviceInfo {
+                    id: DeviceId::from("remote-phone"),
+                    name: "Phone".to_owned(),
+                    device_type: "Smartphone".to_owned(),
+                    is_active: true,
+                    is_local: false,
+                    is_restricted: false,
+                    volume_pct: Some(55),
+                    supports_volume: Some(false),
+                }),
+                is_playing: true,
+                progress_ms: 8_000,
+                timestamp_ms: 0,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+                item: Some(mk_track("t1")),
+            });
+            let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+            let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+            engine.reconcile_now().await.unwrap();
+            assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+            engine
+        };
+
+        let mut disconnected_engine = make_remote_engine().await;
+        disconnected_engine
+            .on_backend_event(BackendEvent::Disconnected {
+                reason: "local socket closed".to_owned(),
+            })
+            .await;
+        let state_after_disconnect = disconnected_engine.sync_state();
+        let dev_after_disconnect = disconnected_engine
+            .playback_state()
+            .active_device_id()
+            .cloned();
+
+        let mut expired_engine = make_remote_engine().await;
+        expired_engine.on_backend_event(BackendEvent::Expired).await;
+        let state_after_expired = expired_engine.sync_state();
+        let dev_after_expired = expired_engine.playback_state().active_device_id().cloned();
+
+        let expected_dev = Some(DeviceId::from("remote-phone"));
+        assert!(
+            state_after_disconnect == SyncState::RemoteActive
+                && dev_after_disconnect == expected_dev
+                && state_after_expired == SyncState::RemoteActive
+                && dev_after_expired == expected_dev,
+            "local disconnect/expiry must preserve RemoteActive: after_disconnect=({state_after_disconnect:?}, {dev_after_disconnect:?}), after_expired=({state_after_expired:?}, {dev_after_expired:?})"
+        );
+    }
 }

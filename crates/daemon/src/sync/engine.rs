@@ -502,12 +502,7 @@ where
                     target: "daemon::sync",
                     "Soloist build expired; detaching local backend"
                 );
-                self.backend_logged_in = false;
-                self.playback.is_local_active = false;
-                if self.playback.active_device_id() == self.backend.device_id().as_ref() {
-                    self.playback.active_device = None;
-                }
-                self.set_sync_state(SyncState::Detached);
+                self.detach_local_backend();
                 self.emit_always(Event::Notice {
                     level: NoticeLevel::Error,
                     code: NoticeCode::SoloistExpired,
@@ -521,12 +516,7 @@ where
                     reason = %reason,
                     "local playback backend disconnected; detaching"
                 );
-                self.backend_logged_in = false;
-                self.playback.is_local_active = false;
-                if self.playback.active_device_id() == self.backend.device_id().as_ref() {
-                    self.playback.active_device = None;
-                }
-                self.set_sync_state(SyncState::Detached);
+                self.detach_local_backend();
                 self.emit_always(Event::Notice {
                     level: NoticeLevel::Warning,
                     code: NoticeCode::TransferRejected,
@@ -1463,6 +1453,32 @@ where
         };
         self.set_sync_state(next);
         self.emit_playback_changed();
+    }
+
+    fn detach_local_backend(&mut self) {
+        self.backend_logged_in = false;
+        self.playback.is_local_active = false;
+        self.pending_context_prefs = None;
+        self.pending_clean_skip_until = None;
+        if self
+            .playback
+            .active_device
+            .as_ref()
+            .is_some_and(|d| !d.is_local)
+        {
+            self.set_sync_state(SyncState::RemoteActive);
+        } else {
+            if self
+                .playback
+                .active_device
+                .as_ref()
+                .is_some_and(|d| d.is_local)
+                || self.playback.active_device_id() == self.backend.device_id().as_ref()
+            {
+                self.playback.active_device = None;
+            }
+            self.set_sync_state(SyncState::Detached);
+        }
     }
 
     fn set_sync_state(&mut self, next: SyncState) {
