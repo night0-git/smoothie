@@ -288,11 +288,16 @@ impl SpotifyNetClient {
         path_or_url: &str,
     ) -> Result<(u16, Value), NetError> {
         let url = self.resolve_url(path_or_url);
+        let tier = match lane {
+            PriorityLane::Background => "bg",
+            PriorityLane::Interactive | PriorityLane::Reconcile => "urgent",
+        };
+        let coalesce_key = format!("{tier}:{url}");
         let client = self.clone();
         let req_url = url.clone();
         let raw = self
             .coalescer
-            .run_or_join(url, move || async move {
+            .run_or_join(coalesce_key, &url, move || async move {
                 let (status, text) = client
                     .send_with_policy(lane, Method::GET, &req_url, None)
                     .await?;

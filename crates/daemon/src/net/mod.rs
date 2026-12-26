@@ -755,4 +755,96 @@ mod tests {
         assert_eq!(rq.queue[0].media_type, MediaType::Local);
         assert_eq!(rq.queue[1].media_type, MediaType::Unknown);
     }
+    #[tokio::test]
+    async fn coalescer_partitions_interactive_and_background_lanes() {
+        let (base, recorded, server) = spawn_mock_server(|_| {
+            let mut resp = MockResponse::ok_json(json!({
+                "id": "user-synth-1",
+                "display_name": "Synthetic User"
+            }));
+            resp.delay = Duration::from_millis(60);
+            resp
+        })
+        .await;
+
+        let auth = AuthManager::in_memory(Some(valid_token()), None);
+        let client = SpotifyNetClient::with_base_and_concurrency(auth, base, 4).unwrap();
+
+        let (interactive, background) = tokio::join!(
+            client.get_current_user_profile(PriorityLane::Interactive),
+            client.get_current_user_profile(PriorityLane::Background),
+        );
+        assert_eq!(interactive.unwrap().id, "user-synth-1");
+        assert_eq!(background.unwrap().id, "user-synth-1");
+        assert_eq!(recorded.lock().await.len(), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn coalesced_joiners_receive_structured_net_errors() {
+        let (rl_base, rl_recorded, rl_server) = spawn_mock_server(|_| MockResponse {
+            status: 429,
+            headers: vec![("Retry-After".to_owned(), "7".to_owned())],
+            body: r#"{"error":{"status":429,"message":"rate limited"}}"#.to_owned(),
+            delay: Duration::from_millis(50),
+        })
+        .await;
+
+        let auth_rl = AuthManager::in_memory(Some(valid_token()), None);
+        let client_rl = SpotifyNetClient::with_base_and_concurrency(auth_rl, rl_base, 4).unwrap();
+        let (r1, r2) = tokio::join!(client_rl.list_devices(), client_rl.list_devices());
+        assert!(matches!(
+            r1.unwrap_err(),
+            NetError::RateLimited {
+                retry_after_secs: 7
+            }
+        ));
+        assert!(matches!(
+            r2.unwrap_err(),
+            NetError::RateLimited {
+                retry_after_secs: 7
+            }
+        ));
+        assert_eq!(rl_recorded.lock().await.len(), 1);
+        rl_server.abort();
+
+        let (unauth_base, unauth_recorded, unauth_server) = spawn_mock_server(|req| {
+            if req.target == "/api/token" {
+                MockResponse {
+                    status: 400,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: r#"{"error":"invalid_grant"}"#.to_owned(),
+                    delay: Duration::ZERO,
+                }
+            } else {
+                MockResponse {
+                    status: 401,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: r#"{"error":{"status":401,"message":"unauthorized"}}"#.to_owned(),
+                    delay: Duration::from_millis(50),
+                }
+            }
+        })
+        .await;
+
+        let auth_unauth = AuthManager::in_memory(
+            Some(valid_token()),
+            Some(format!("{unauth_base}/api/token")),
+        );
+        let client_unauth =
+            SpotifyNetClient::with_base_and_concurrency(auth_unauth, unauth_base, 4).unwrap();
+        let (u1, u2) = tokio::join!(client_unauth.list_devices(), client_unauth.list_devices());
+        assert!(matches!(u1.unwrap_err(), NetError::NotAuthenticated));
+        assert!(matches!(u2.unwrap_err(), NetError::NotAuthenticated));
+        let device_hits = unauth_recorded
+            .lock()
+            .await
+            .iter()
+            .filter(|r| r.target == "/me/player/devices")
+            .count();
+        assert_eq!(device_hits, 1);
+        unauth_server.abort();
+    }
+
 }

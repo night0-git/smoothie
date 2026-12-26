@@ -238,10 +238,61 @@ impl Scheduler {
     }
 }
 
+/// Cloneable structured error fanned out to joiners of a coalesced `NetClient` request.
+#[derive(Debug, Clone)]
+pub(crate) enum CoalescedNetError {
+    NotAuthenticated,
+    AuthFailed(String),
+    RateLimited { retry_after_secs: u64 },
+    Api { status: u16, message: String },
+    InvalidConfig(String),
+    Closed,
+    Other(String),
+}
+
+impl From<&NetError> for CoalescedNetError {
+    fn from(err: &NetError) -> Self {
+        match err {
+            NetError::NotAuthenticated => Self::NotAuthenticated,
+            NetError::AuthFailed(msg) => Self::AuthFailed(msg.clone()),
+            NetError::RateLimited { retry_after_secs } => Self::RateLimited {
+                retry_after_secs: *retry_after_secs,
+            },
+            NetError::Api { status, message } => Self::Api {
+                status: *status,
+                message: message.clone(),
+            },
+            NetError::InvalidConfig(msg) => Self::InvalidConfig(msg.clone()),
+            NetError::Closed => Self::Closed,
+            NetError::CoalescedFailure(msg) => Self::Other(msg.clone()),
+            NetError::PartialWritePlan { .. }
+            | NetError::Http(_)
+            | NetError::Json(_)
+            | NetError::Io(_) => Self::Other(err.to_string()),
+        }
+    }
+}
+
+impl From<CoalescedNetError> for NetError {
+    fn from(err: CoalescedNetError) -> Self {
+        match err {
+            CoalescedNetError::NotAuthenticated => Self::NotAuthenticated,
+            CoalescedNetError::AuthFailed(msg) => Self::AuthFailed(msg),
+            CoalescedNetError::RateLimited { retry_after_secs } => {
+                Self::RateLimited { retry_after_secs }
+            }
+            CoalescedNetError::Api { status, message } => Self::Api { status, message },
+            CoalescedNetError::InvalidConfig(msg) => Self::InvalidConfig(msg),
+            CoalescedNetError::Closed => Self::Closed,
+            CoalescedNetError::Other(msg) => Self::CoalescedFailure(msg),
+        }
+    }
+}
+
 type InflightMap<T, E> = Arc<Mutex<HashMap<String, broadcast::Sender<Result<T, E>>>>>;
 
 /// Deduplicates identical concurrent in-flight requests by key.
-pub(crate) struct InflightCoalescer<T = String, E = String> {
+pub(crate) struct InflightCoalescer<T = String, E = CoalescedNetError> {
     inflight: InflightMap<T, E>,
 }
 
@@ -336,11 +387,12 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> InflightCoalescer<T, 
     }
 }
 
-impl InflightCoalescer<String, String> {
+impl InflightCoalescer<String, CoalescedNetError> {
     /// Joins an already in-flight `GET` for `key`, or runs `fetch` once and fans out the body.
     pub(crate) async fn run_or_join<F, Fut>(
         &self,
         key: String,
+        log_url: &str,
         fetch: F,
     ) -> Result<String, NetError>
     where
@@ -361,7 +413,7 @@ impl InflightCoalescer<String, String> {
         if let Some(mut rx) = existing_rx {
             tracing::debug!(
                 target: "daemon::http",
-                path = %crate::log::format_http_target(&key),
+                path = %crate::log::format_http_target(log_url),
                 "joined in-flight coalesced GET"
             );
             return match rx.recv().await {
@@ -387,10 +439,231 @@ impl InflightCoalescer<String, String> {
                 let _ = tx.send(Ok(body.clone()));
             }
             Err(err) => {
-                let _ = tx.send(Err(err.to_string()));
+                let _ = tx.send(Err(CoalescedNetError::from(err)));
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_acquire_wakes_promptly_when_urgent_permit_drops() {
+        let scheduler = Scheduler::new(2);
+        let urgent = scheduler.acquire(PriorityLane::Interactive).await.unwrap();
+
+        let sched_bg = scheduler.clone();
+        let bg_task =
+            tokio::spawn(async move { sched_bg.acquire(PriorityLane::Background).await.unwrap() });
+
+        tokio::task::yield_now().await;
+        assert!(!bg_task.is_finished());
+
+        drop(urgent);
+        let _bg_permit = tokio::time::timeout(Duration::from_millis(250), bg_task)
+            .await
+            .expect("background acquire must wake promptly after urgent permit drop")
+            .unwrap();
+
+        // Exercise repeated concurrent urgent drops to catch any lost-wakeup window.
+        for _ in 0..100 {
+            let urgent_permit = scheduler.acquire(PriorityLane::Interactive).await.unwrap();
+            let sched_waiter = scheduler.clone();
+            let waiter = tokio::spawn(async move {
+                sched_waiter
+                    .acquire(PriorityLane::Background)
+                    .await
+                    .unwrap()
+            });
+            let dropper = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                drop(urgent_permit);
+            });
+            dropper.await.unwrap();
+            let _permit = tokio::time::timeout(Duration::from_millis(250), waiter)
+                .await
+                .expect("background acquire must not stall on urgent release race")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn coalesce_cleanup_disarm_preserves_subsequent_leader() {
+        let coalescer: InflightCoalescer<String, CoalescedNetError> = InflightCoalescer::default();
+        let key = "urgent:https://example.invalid/resource".to_owned();
+
+        // Verify directly that dropping a disarmed cleanup guard does not evict a new leader.
+        let mut leader1_cleanup = CoalesceCleanup {
+            key: key.clone(),
+            inflight: Arc::clone(&coalescer.inflight),
+            armed: true,
+        };
+        leader1_cleanup.disarm();
+
+        let (started2_tx, started2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release2_tx, release2_rx) = tokio::sync::oneshot::channel::<()>();
+        let leader2_calls = Arc::new(AtomicUsize::new(0));
+
+        let c2 = coalescer.clone();
+        let k2 = key.clone();
+        let calls2 = Arc::clone(&leader2_calls);
+        let leader2 = tokio::spawn(async move {
+            c2.run_or_join(k2, "https://example.invalid/resource", || async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                let _ = started2_tx.send(());
+                let _ = release2_rx.await;
+                Ok("leader-2".to_owned())
+            })
+            .await
+        });
+
+        started2_rx.await.unwrap();
+        // Dropping leader 1's disarmed cleanup must leave leader 2 registered in the inflight map.
+        drop(leader1_cleanup);
+
+        let c_join = coalescer.clone();
+        let k_join = key.clone();
+        let joiner_calls = Arc::clone(&leader2_calls);
+        let joiner = tokio::spawn(async move {
+            c_join
+                .run_or_join(k_join, "https://example.invalid/resource", || async move {
+                    joiner_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok("unexpected-leader-3".to_owned())
+                })
+                .await
+        });
+
+        // Wait deterministically until the joiner has subscribed to leader 2's channel.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let subs = coalescer
+                    .inflight
+                    .lock()
+                    .await
+                    .get(&key)
+                    .map(|tx| tx.receiver_count())
+                    .unwrap_or(0);
+                if subs >= 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("joiner should subscribe to leader 2");
+        let _ = release2_tx.send(());
+
+        assert_eq!(leader2.await.unwrap().unwrap(), "leader-2");
+        assert_eq!(joiner.await.unwrap().unwrap(), "leader-2");
+        assert_eq!(leader2_calls.load(Ordering::SeqCst), 1);
+
+        // Verify end-to-end handover: leader 2 starts immediately upon leader 1 completion
+        // and a subsequent joiner still coalesces onto leader 2.
+        for round in 0..20 {
+            let round_key = format!("urgent:https://example.invalid/round-{round}");
+            let (l1_started_tx, l1_started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (l1_release_tx, l1_release_rx) = tokio::sync::oneshot::channel::<()>();
+            let (l2_started_tx, l2_started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (l2_release_tx, l2_release_rx) = tokio::sync::oneshot::channel::<()>();
+            let l2_execs = Arc::new(AtomicUsize::new(0));
+
+            let c1 = coalescer.clone();
+            let k1 = round_key.clone();
+            let t_l1 = tokio::spawn(async move {
+                c1.run_or_join(k1, "https://example.invalid/round", || async move {
+                    let _ = l1_started_tx.send(());
+                    let _ = l1_release_rx.await;
+                    Ok("r1".to_owned())
+                })
+                .await
+            });
+
+            l1_started_rx.await.unwrap();
+
+            // Joiner wakes as soon as leader 1 sends its result and immediately spawns leader 2.
+            let c_handover = coalescer.clone();
+            let k_handover = round_key.clone();
+            let l2_e = Arc::clone(&l2_execs);
+            let t_l2 = tokio::spawn(async move {
+                let first = c_handover
+                    .run_or_join(
+                        k_handover.clone(),
+                        "https://example.invalid/round",
+                        || async move { Ok("unexpected".to_owned()) },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(first, "r1");
+                c_handover
+                    .run_or_join(k_handover, "https://example.invalid/round", || async move {
+                        l2_e.fetch_add(1, Ordering::SeqCst);
+                        let _ = l2_started_tx.send(());
+                        let _ = l2_release_rx.await;
+                        Ok("r2".to_owned())
+                    })
+                    .await
+            });
+
+            // Wait deterministically until t_l2 has joined leader 1 before releasing leader 1.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let subs = coalescer
+                        .inflight
+                        .lock()
+                        .await
+                        .get(&round_key)
+                        .map(|tx| tx.receiver_count())
+                        .unwrap_or(0);
+                    if subs >= 1 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("handover task should join leader 1");
+
+            let _ = l1_release_tx.send(());
+            assert_eq!(t_l1.await.unwrap().unwrap(), "r1");
+
+            l2_started_rx.await.unwrap();
+            let c_j2 = coalescer.clone();
+            let k_j2 = round_key.clone();
+            let l2_e2 = Arc::clone(&l2_execs);
+            let t_j2 = tokio::spawn(async move {
+                c_j2.run_or_join(k_j2, "https://example.invalid/round", || async move {
+                    l2_e2.fetch_add(1, Ordering::SeqCst);
+                    Ok("unexpected-r3".to_owned())
+                })
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let subs = coalescer
+                        .inflight
+                        .lock()
+                        .await
+                        .get(&round_key)
+                        .map(|tx| tx.receiver_count())
+                        .unwrap_or(0);
+                    if subs >= 1 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("joiner 2 should subscribe to leader 2");
+
+            let _ = l2_release_tx.send(());
+            assert_eq!(t_l2.await.unwrap().unwrap(), "r2");
+            assert_eq!(t_j2.await.unwrap().unwrap(), "r2");
+            assert_eq!(l2_execs.load(Ordering::SeqCst), 1);
+        }
     }
 }
 
