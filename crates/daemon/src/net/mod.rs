@@ -620,4 +620,57 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn background_get_retries_transient_502_while_interactive_surfaces_immediately() {
+        let bg_hits = Arc::new(AtomicUsize::new(0));
+        let bg_hits_c = Arc::clone(&bg_hits);
+        let interactive_hits = Arc::new(AtomicUsize::new(0));
+        let interactive_hits_c = Arc::clone(&interactive_hits);
+
+        let (base, _recorded, server) = spawn_mock_server(move |req| {
+            if req.target.starts_with("/me/playlists") {
+                if bg_hits_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    MockResponse {
+                        status: 502,
+                        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        body: r#"{"error":{"status":502,"message":"Bad Gateway"}}"#.to_owned(),
+                        delay: Duration::ZERO,
+                    }
+                } else {
+                    MockResponse::ok_json(json!({ "items": [], "next": null }))
+                }
+            } else if req.target == "/me/player/devices" {
+                interactive_hits_c.fetch_add(1, Ordering::SeqCst);
+                MockResponse {
+                    status: 502,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: r#"{"error":{"status":502,"message":"Bad Gateway"}}"#.to_owned(),
+                    delay: Duration::ZERO,
+                }
+            } else {
+                MockResponse::no_content()
+            }
+        })
+        .await;
+
+        let auth = AuthManager::in_memory(Some(valid_token()), None);
+        let client = SpotifyNetClient::with_base_and_concurrency(auth, base, 4).unwrap();
+
+        let playlists = client
+            .list_user_playlists(PriorityLane::Background)
+            .await
+            .expect("background GET must retry transient 502 once and succeed");
+        assert!(playlists.is_empty());
+        assert_eq!(bg_hits.load(Ordering::SeqCst), 2);
+
+        let err = client
+            .list_devices()
+            .await
+            .expect_err("interactive GET must surface 502 immediately without retrying");
+        assert!(matches!(err, NetError::Api { status: 502, .. }));
+        assert_eq!(interactive_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
 }

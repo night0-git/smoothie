@@ -41,6 +41,8 @@ const RECENTLY_PLAYED_MAX_LIMIT: usize = 50;
 #[cfg_attr(not(feature = "extras-catalog"), allow(dead_code))]
 pub(crate) const SEARCH_MAX_LIMIT: usize = 10;
 const BACKGROUND_429_MAX_RETRIES: usize = 3;
+const BACKGROUND_5XX_MAX_RETRIES: usize = 1;
+const BACKGROUND_5XX_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Single HTTP/2 egress pool for all Spotify Web API traffic.
 #[derive(Clone)]
@@ -214,8 +216,9 @@ impl SpotifyNetClient {
         Ok((status, text))
     }
 
-    /// Executes a request, retrying automatically on HTTP 429 for `Background` work while surfacing
-    /// rate limits immediately on `Interactive` and `Reconcile` lanes.
+    /// Executes a request, retrying automatically on HTTP 429 (and once on transient 502/503/504
+    /// for idempotent `GET`s) on `Background` work while surfacing errors immediately on
+    /// `Interactive` and `Reconcile` lanes.
     async fn send_with_policy(
         &self,
         lane: PriorityLane,
@@ -223,18 +226,28 @@ impl SpotifyNetClient {
         path_or_url: &str,
         body: Option<&Value>,
     ) -> Result<(u16, String), NetError> {
-        let max_retries = match lane {
+        let max_429_retries = match lane {
             PriorityLane::Background => BACKGROUND_429_MAX_RETRIES,
             PriorityLane::Interactive | PriorityLane::Reconcile => 0,
         };
+        let max_5xx_retries = if lane == PriorityLane::Background && method == Method::GET {
+            BACKGROUND_5XX_MAX_RETRIES
+        } else {
+            0
+        };
         let mut attempt = 0usize;
+        let mut retries_429 = 0usize;
+        let mut retries_5xx = 0usize;
         loop {
             match self
                 .send_once(lane, method.clone(), path_or_url, body, attempt)
                 .await
             {
                 Ok(res) => return Ok(res),
-                Err(NetError::RateLimited { retry_after_secs }) if attempt < max_retries => {
+                Err(NetError::RateLimited { retry_after_secs })
+                    if retries_429 < max_429_retries =>
+                {
+                    retries_429 += 1;
                     attempt += 1;
                     tracing::debug!(
                         target: "daemon::http",
@@ -244,6 +257,23 @@ impl SpotifyNetClient {
                         next_attempt = attempt,
                         "retrying rate-limited background request"
                     );
+                    continue;
+                }
+                Err(NetError::Api { status, .. })
+                    if matches!(status, 502..=504) && retries_5xx < max_5xx_retries =>
+                {
+                    retries_5xx += 1;
+                    attempt += 1;
+                    tracing::debug!(
+                        target: "daemon::http",
+                        lane = ?lane,
+                        method = %method,
+                        status,
+                        next_attempt = attempt,
+                        delay_ms = BACKGROUND_5XX_RETRY_DELAY.as_millis() as u64,
+                        "retrying transient 5xx background GET"
+                    );
+                    tokio::time::sleep(BACKGROUND_5XX_RETRY_DELAY).await;
                     continue;
                 }
                 Err(err) => return Err(err),
