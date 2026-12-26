@@ -15,6 +15,7 @@ pub use state::{
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -67,6 +68,7 @@ mod tests {
         fail_next_activate: bool,
         pauses: usize,
         skip_nexts: usize,
+        request_states: usize,
         volumes: Vec<u8>,
         shuffles: Vec<bool>,
         repeats: Vec<RepeatMode>,
@@ -189,6 +191,7 @@ mod tests {
         }
 
         async fn request_state(&self) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().request_states += 1;
             Ok(())
         }
 
@@ -203,14 +206,18 @@ mod tests {
     struct MockNetState {
         transfers: Vec<(DeviceId, bool)>,
         fail_next_transfer: bool,
+        transfer_err_queue: VecDeque<(u16, String)>,
         play_uris_calls: Vec<(Option<DeviceId>, Vec<TrackUri>, usize, u64)>,
+        play_uris_err_queue: VecDeque<(u16, String)>,
         play_context_calls: Vec<(
             Option<DeviceId>,
             ContextUri,
             Option<smoothie_protocol::Offset>,
             u64,
         )>,
+        play_context_err_queue: VecDeque<(u16, String)>,
         pauses: Vec<Option<DeviceId>>,
+        pause_err_queue: VecDeque<(u16, String)>,
         resumes: Vec<Option<DeviceId>>,
         volumes: Vec<(Option<DeviceId>, u8)>,
         shuffles: Vec<(Option<DeviceId>, bool)>,
@@ -281,6 +288,9 @@ mod tests {
                     message: "simulated transfer error".to_owned(),
                 });
             }
+            if let Some((status, message)) = st.transfer_err_queue.pop_front() {
+                return Err(NetError::Api { status, message });
+            }
             st.transfers.push((device_id.clone(), play));
             Ok(())
         }
@@ -300,6 +310,15 @@ mod tests {
                         status: 502,
                         message: "simulated error".to_owned(),
                     });
+                }
+                if let Some((status, message)) = st.play_uris_err_queue.pop_front() {
+                    st.play_uris_calls.push((
+                        device_id.cloned(),
+                        uris.to_vec(),
+                        offset,
+                        position_ms,
+                    ));
+                    return Err(NetError::Api { status, message });
                 }
                 st.play_uris_calls
                     .push((device_id.cloned(), uris.to_vec(), offset, position_ms));
@@ -321,17 +340,25 @@ mod tests {
             offset: Option<&smoothie_protocol::Offset>,
             position_ms: u64,
         ) -> Result<(), NetError> {
-            self.state.lock().unwrap().play_context_calls.push((
+            let mut st = self.state.lock().unwrap();
+            st.play_context_calls.push((
                 device_id.cloned(),
                 context_uri.clone(),
                 offset.cloned(),
                 position_ms,
             ));
+            if let Some((status, message)) = st.play_context_err_queue.pop_front() {
+                return Err(NetError::Api { status, message });
+            }
             Ok(())
         }
 
         async fn pause(&self, device_id: Option<&DeviceId>) -> Result<(), NetError> {
-            self.state.lock().unwrap().pauses.push(device_id.cloned());
+            let mut st = self.state.lock().unwrap();
+            st.pauses.push(device_id.cloned());
+            if let Some((status, message)) = st.pause_err_queue.pop_front() {
+                return Err(NetError::Api { status, message });
+            }
             Ok(())
         }
 
@@ -2188,6 +2215,164 @@ mod tests {
             })
             .await;
         assert_eq!(engine2.sync_state(), SyncState::Detached);
+    }
+
+    #[tokio::test]
+    async fn device_not_found_404_recovers_remote_and_falls_back_to_local_on_play() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("stale-phone"),
+                name: "Phone".to_owned(),
+                device_type: "Smartphone".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(50),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 5_000,
+            timestamp_ms: 0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+            item: Some(mk_track("t1")),
+        });
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        let _ = drain_events(&mut ev_rx);
+
+        // 1. Remote transport 404 clears stale remote device -> Detached and emits PlaybackChanged.
+        net.state
+            .lock()
+            .unwrap()
+            .pause_err_queue
+            .push_back((404, "NO_ACTIVE_DEVICE".to_owned()));
+        assert!(engine.pause().await.is_err());
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+        assert!(engine.playback_state().active_device.is_none());
+        assert!(!engine.playback_state().is_local_active);
+        assert!(
+            drain_events(&mut ev_rx)
+                .iter()
+                .any(|e| matches!(e, Event::PlaybackChanged(pb) if pb.active_device.is_none()))
+        );
+
+        // 2. play_tracks targeting stale remote device falls back ONCE to local-dev on 404.
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        net.state
+            .lock()
+            .unwrap()
+            .play_uris_err_queue
+            .push_back((404, "DEVICE_NOT_FOUND".to_owned()));
+        engine
+            .play_tracks(vec![mk_track("t2")], 0, 0)
+            .await
+            .unwrap();
+        {
+            let calls = &net.state.lock().unwrap().play_uris_calls;
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, Some(DeviceId::from("stale-phone")));
+            assert_eq!(calls[1].0, Some(DeviceId::from("local-dev")));
+        }
+
+        // 3. play_context targeting stale remote device also falls back ONCE to local-dev and
+        //    defers saved_prefs for the local backend.
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        net.state
+            .lock()
+            .unwrap()
+            .play_context_err_queue
+            .push_back((404, "DEVICE_NOT_FOUND".to_owned()));
+        let ctx = ContextUri::from("spotify:playlist:pl_fallback");
+        engine
+            .play_context(
+                ctx.clone(),
+                None,
+                0,
+                Some(ContextPlaybackPrefs {
+                    shuffle: true,
+                    repeat: RepeatMode::Context,
+                    last_track_uri: None,
+                    last_position_ms: 0,
+                    has_saved_queue: false,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        {
+            let st = net.state.lock().unwrap();
+            assert_eq!(st.play_context_calls.len(), 2);
+            assert_eq!(
+                st.play_context_calls[0].0,
+                Some(DeviceId::from("stale-phone"))
+            );
+            assert_eq!(
+                st.play_context_calls[1].0,
+                Some(DeviceId::from("local-dev"))
+            );
+            assert!(st.shuffles.is_empty());
+            assert!(st.repeats.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn device_not_found_404_demotes_stale_local_active_and_requests_state() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::LocalActive);
+        let _ = drain_events(&mut ev_rx);
+
+        net.state
+            .lock()
+            .unwrap()
+            .play_uris_err_queue
+            .push_back((404, "DEVICE_NOT_FOUND".to_owned()));
+        let err = engine.play_tracks(vec![mk_track("t1")], 0, 0).await;
+        assert!(err.is_err());
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+        assert!(!engine.playback_state().is_local_active);
+        assert!(engine.playback_state().active_device.is_none());
+        assert_eq!(backend.state.lock().unwrap().request_states, 1);
+        // Must NOT retry against the same local-dev that just returned 404.
+        assert_eq!(net.state.lock().unwrap().play_uris_calls.len(), 1);
+        assert!(
+            drain_events(&mut ev_rx)
+                .iter()
+                .any(|e| matches!(e, Event::PlaybackChanged(pb) if !pb.is_local_active))
+        );
     }
 
 }

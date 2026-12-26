@@ -212,6 +212,9 @@ impl SoloistRuntime {
         } = event
         {
             let now_logged_in = *logged_in || *is_active;
+            if !now_logged_in {
+                self.registered.store(false, Ordering::Release);
+            }
             let just_logged_in =
                 !self.logged_in.swap(now_logged_in, Ordering::AcqRel) && now_logged_in;
             if just_logged_in {
@@ -1962,4 +1965,35 @@ fn parse_soloist_item(item: &Value) -> Option<TrackSummary> {
         release_year: None,
         cover_url,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_state_logged_out_clears_registered_flag() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _) = broadcast::channel(8);
+        let rt = SoloistRuntime {
+            data_dir: None,
+            device_id: RwLock::new(Some(DeviceId::from("local-dev"))),
+            expires_in_days: RwLock::new(None),
+            connected: AtomicBool::new(true),
+            registered: AtomicBool::new(true),
+            logged_in: AtomicBool::new(true),
+            cmd_tx,
+            event_tx,
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        };
+
+        rt.observe_ws_event(&BackendEvent::AuthState {
+            logged_in: false,
+            is_active: false,
+        });
+
+        assert!(!rt.logged_in.load(Ordering::Acquire));
+        assert!(!rt.registered.load(Ordering::Acquire));
+    }
 }

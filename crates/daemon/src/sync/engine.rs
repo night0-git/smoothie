@@ -13,7 +13,7 @@ use crate::builder::{
     DIRECT_URI_PLAY_LIMIT, QueueBuilder, plan_naive_replace, track_matches_uri_or_relink,
     tracks_match_isrc, tracks_match_relink,
 };
-use crate::net::{NetClient, PriorityLane};
+use crate::net::{NetClient, NetError, PriorityLane};
 use crate::playback::{BackendEvent, BackendQueueSource, PlaybackBackend};
 use crate::store::{ContextResumeWrite, NewSessionSnapshot, PersistedQueueItem};
 use crate::sync::state::{
@@ -615,11 +615,16 @@ where
             "transferring playback out"
         );
 
+        let mut player_device_not_found = false;
         let outcome: Result<(), SyncError> = async {
             if !has_custom_queue {
                 self.net
                     .transfer_playback(target_device_id, was_playing)
-                    .await?;
+                    .await
+                {
+                    player_device_not_found = is_device_not_found(&err);
+                    return Err(err.into());
+                }
                 return Ok(());
             }
 
@@ -627,7 +632,11 @@ where
             if tracks.is_empty() {
                 self.net
                     .transfer_playback(target_device_id, was_playing)
-                    .await?;
+                    .await
+                {
+                    player_device_not_found = is_device_not_found(&err);
+                    return Err(err.into());
+                }
                 return Ok(());
             }
 
@@ -635,7 +644,11 @@ where
             if uris.len() <= DIRECT_URI_PLAY_LIMIT {
                 self.net
                     .play_uris(Some(target_device_id), &uris, 0, position_ms)
-                    .await?;
+                    .await
+                {
+                    player_device_not_found = is_device_not_found(&err);
+                    return Err(err.into());
+                }
             } else {
                 let scratch_id = self.ensure_scratch_playlist().await?;
                 let plan = plan_naive_replace(&uris);
@@ -662,11 +675,16 @@ where
                         Some(&anchor_off),
                         position_ms,
                     )
-                    .await?;
+                    .await
+                {
+                    player_device_not_found = is_device_not_found(&err);
+                    return Err(err.into());
+                }
             }
 
-            if !was_playing {
-                self.net.pause(Some(target_device_id)).await?;
+            if !was_playing && let Err(err) = self.net.pause(Some(target_device_id)).await {
+                player_device_not_found = is_device_not_found(&err);
+                return Err(err.into());
             }
             self.queue.mark_clean();
             Ok(())
@@ -701,7 +719,17 @@ where
                     restoring = ?prev_state,
                     "transfer_to failed"
                 );
-                self.set_sync_state(prev_state);
+                if player_device_not_found {
+                    if prev_state == SyncState::LocalActive
+                        && self.playback.active_device_id() == self.backend.device_id().as_ref()
+                    {
+                        self.set_sync_state(prev_state);
+                    } else {
+                        self.handle_device_not_found(Some(target_device_id)).await;
+                    }
+                } else {
+                    self.set_sync_state(prev_state);
+                }
                 Err(err)
             }
         }
@@ -825,9 +853,32 @@ where
         let win_end = (win_start + DIRECT_URI_PLAY_LIMIT).min(uris.len());
         let send_offset = clamped_offset - win_start;
         let send_uris = &uris[win_start..win_end];
-        self.net
+
+        if let Err(err) = self
+            .net
             .play_uris(target_dev.as_ref(), send_uris, send_offset, position_ms)
-            .await?;
+            .await
+        {
+            if is_device_not_found(&err) {
+                self.handle_device_not_found(target_dev.as_ref()).await;
+                if let Some(local_id) = self.fallback_local_device_id(target_dev.as_ref()) {
+                    if let Err(retry_err) = self
+                        .net
+                        .play_uris(Some(&local_id), send_uris, send_offset, position_ms)
+                        .await
+                    {
+                        if is_device_not_found(&retry_err) {
+                            self.handle_device_not_found(Some(&local_id)).await;
+                        }
+                        return Err(retry_err.into());
+                    }
+                } else {
+                    return Err(err.into());
+                }
+            } else {
+                return Err(err.into());
+            }
+        }
 
         let current = tracks[clamped_offset].clone();
         let upcoming = tracks[clamped_offset + 1..].to_vec();
@@ -855,19 +906,47 @@ where
         let target_dev = self.preferred_playback_device_id();
         self.pending_context_prefs = None;
         self.pending_clean_skip_until = None;
-        self.net
+        let mut effective_target = target_dev.clone();
+        if let Err(err) = self
+            .net
             .play_context(
                 target_dev.as_ref(),
                 &context_uri,
                 offset.as_ref(),
                 position_ms,
             )
-            .await?;
+            .await
+        {
+            if is_device_not_found(&err) {
+                self.handle_device_not_found(target_dev.as_ref()).await;
+                if let Some(local_id) = self.fallback_local_device_id(target_dev.as_ref()) {
+                    match self
+                        .net
+                        .play_context(Some(&local_id), &context_uri, offset.as_ref(), position_ms)
+                        .await
+                    {
+                        Ok(()) => {
+                            effective_target = Some(local_id);
+                        }
+                        Err(retry_err) => {
+                            if is_device_not_found(&retry_err) {
+                                self.handle_device_not_found(Some(&local_id)).await;
+                            }
+                            return Err(retry_err.into());
+                        }
+                    }
+                } else {
+                    return Err(err.into());
+                }
+            } else {
+                return Err(err.into());
+            }
+        }
 
         if let Some(prefs) = saved_prefs {
             let targets_local = self.backend.is_connected()
-                && target_dev.is_some()
-                && target_dev == self.backend.device_id();
+                && effective_target.is_some()
+                && effective_target == self.backend.device_id();
             if targets_local {
                 // Defer shuffle/repeat until Soloist reports the new context as Playing/Paused so
                 // context initialization never overwrites an early Web API shuffle toggle.
@@ -909,7 +988,12 @@ where
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.pause().await?,
             TransportRoute::Remote(target) => {
-                self.net.pause(target.as_ref()).await?;
+                if let Err(err) = self.net.pause(target.as_ref()).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
                 let projected = self.projected_position_ms();
                 self.playback.status = PlaybackStatus::Paused;
                 self.playback.position = Some(self.anchor_now(projected));
@@ -924,7 +1008,12 @@ where
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.resume().await?,
             TransportRoute::Remote(target) => {
-                self.net.resume(target.as_ref()).await?;
+                if let Err(err) = self.net.resume(target.as_ref()).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
                 let projected = self.projected_position_ms();
                 self.playback.status = PlaybackStatus::Playing;
                 self.playback.position = Some(self.anchor_now(projected));
@@ -967,7 +1056,14 @@ where
                     self.pending_clean_skip_until = Some(Instant::now() + CLEAN_SKIP_GRACE);
                 }
             }
-            TransportRoute::Remote(target) => self.net.next_track(target.as_ref()).await?,
+            TransportRoute::Remote(target) => {
+                if let Err(err) = self.net.next_track(target.as_ref()).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
+            }
         }
         Ok(())
     }
@@ -994,7 +1090,14 @@ where
                     self.pending_clean_skip_until = Some(Instant::now() + CLEAN_SKIP_GRACE);
                 }
             }
-            TransportRoute::Remote(target) => self.net.prev_track(target.as_ref()).await?,
+            TransportRoute::Remote(target) => {
+                if let Err(err) = self.net.prev_track(target.as_ref()).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
+            }
         }
         Ok(())
     }
@@ -1004,7 +1107,12 @@ where
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.seek(position_ms).await?,
             TransportRoute::Remote(target) => {
-                self.net.seek(target.as_ref(), position_ms).await?;
+                if let Err(err) = self.net.seek(target.as_ref(), position_ms).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
             }
         }
         let anchor = self.anchor_now(position_ms);
@@ -1019,7 +1127,12 @@ where
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.set_volume(clamped).await?,
             TransportRoute::Remote(target) => {
-                self.net.set_volume(target.as_ref(), clamped).await?;
+                if let Err(err) = self.net.set_volume(target.as_ref(), clamped).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
                 self.playback.volume_pct = clamped;
                 if let Some(dev) = &mut self.playback.active_device {
                     dev.volume_pct = Some(clamped);
@@ -1048,7 +1161,12 @@ where
         match route {
             TransportRoute::Local => self.backend.set_shuffle(enabled).await?,
             TransportRoute::Remote(target) => {
-                self.net.set_shuffle(target.as_ref(), enabled).await?;
+                if let Err(err) = self.net.set_shuffle(target.as_ref(), enabled).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
             }
         }
         self.playback.shuffle = enabled;
@@ -1066,7 +1184,12 @@ where
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.set_repeat(mode).await?,
             TransportRoute::Remote(target) => {
-                self.net.set_repeat(target.as_ref(), mode).await?;
+                if let Err(err) = self.net.set_repeat(target.as_ref(), mode).await {
+                    if is_device_not_found(&err) {
+                        self.handle_device_not_found(target.as_ref()).await;
+                    }
+                    return Err(err.into());
+                }
             }
         }
         self.playback.repeat = mode;
@@ -1206,7 +1329,25 @@ where
                 Ok(ext_count)
             }
             Err(err) => {
-                self.emit_playback_changed();
+                // Pause before unmuting when the session started paused so failed drains never
+                // leak audible playback.
+                if !was_playing {
+                    let _ = self.backend.pause().await;
+                }
+                let _ = self.backend.set_volume(saved_volume).await;
+                self.playback.volume_pct = saved_volume;
+                if let Some(dev) = self.playback.active_device.as_mut()
+                    && dev.is_local
+                {
+                    dev.volume_pct = Some(saved_volume);
+                }
+                if let SyncError::Net(ref net_err) = err
+                    && is_device_not_found(net_err)
+                {
+                    self.handle_device_not_found(Some(&local_id)).await;
+                } else {
+                    self.emit_playback_changed();
+                }
                 self.emit_queue_changed();
                 Err(err)
             }
@@ -1304,7 +1445,13 @@ where
         }
         self.net
             .play_uris(Some(&local_id), &uris, 0, position_ms)
-            .await?;
+            .await
+        {
+            if is_device_not_found(&err) {
+                self.handle_device_not_found(Some(&local_id)).await;
+            }
+            return Err(err.into());
+        }
         self.queue.mark_clean();
         Ok(())
     }
@@ -1687,6 +1834,12 @@ where
 enum TransportRoute {
     Local,
     Remote(Option<DeviceId>),
+}
+
+/// Returns true when a Spotify player transport endpoint returned HTTP 404 (such as
+/// `DEVICE_NOT_FOUND` or `NO_ACTIVE_DEVICE`), indicating the targeted device is gone or inactive.
+fn is_device_not_found(err: &NetError) -> bool {
+    matches!(err, NetError::Api { status: 404, .. })
 }
 
 fn split_backend_queue(
