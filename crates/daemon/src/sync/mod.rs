@@ -1742,4 +1742,90 @@ mod tests {
         assert!(engine.playback_state().active_device.is_none());
     }
 
+    #[tokio::test]
+    async fn hydrate_if_detached_applies_authoritative_remote_over_unattributed_push() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+
+        // Cold-start inactive Soloist push arrives first without active_device attribution.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_1")),
+                item: Some(mk_track("t1")),
+                position: None,
+                volume_pct: 30,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert!(engine.playback_state().active_device.is_none());
+
+        // Startup GET /me/player arrives with authoritative device, shuffle, and volume.
+        engine.hydrate_if_detached(Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("remote-phone"),
+                name: "Phone".to_owned(),
+                device_type: "Smartphone".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(80),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 12_000,
+            timestamp_ms: 0,
+            shuffle: true,
+            repeat: RepeatMode::Context,
+            context_uri: Some(ContextUri::from("spotify:playlist:pl_1")),
+            item: Some(mk_track("t1")),
+        }));
+
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert_eq!(
+            engine
+                .playback_state()
+                .active_device_id()
+                .map(DeviceId::as_str),
+            Some("remote-phone")
+        );
+        assert_eq!(engine.playback_state().volume_pct, 80);
+        assert!(engine.playback_state().shuffle);
+        assert_eq!(engine.playback_state().repeat, RepeatMode::Context);
+
+        // Once attributed, a late stale hydration must NOT overwrite it.
+        engine.hydrate_if_detached(Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("other-dev"),
+                name: "Other".to_owned(),
+                device_type: "Speaker".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(10),
+                supports_volume: Some(true),
+            }),
+            is_playing: false,
+            progress_ms: 0,
+            timestamp_ms: 0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            context_uri: None,
+            item: None,
+        }));
+        assert_eq!(
+            engine
+                .playback_state()
+                .active_device_id()
+                .map(DeviceId::as_str),
+            Some("remote-phone")
+        );
+        assert_eq!(engine.playback_state().volume_pct, 80);
+    }
+
 }

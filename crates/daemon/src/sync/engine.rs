@@ -708,10 +708,14 @@ where
         Ok(())
     }
 
-    /// Applies an asynchronous startup `GET /me/player` snapshot only if the engine is still
-    /// `Detached`, preventing late HTTP replies from overwriting live Soloist or client updates.
+    /// Applies an asynchronous startup `GET /me/player` snapshot when the engine is `Detached`
+    /// or holding an unattributed `RemoteActive` snapshot (no `active_device` yet), preventing
+    /// late HTTP replies from overwriting live local playback or already-attributed remote state.
     pub fn hydrate_if_detached(&mut self, remote: Option<crate::net::RemotePlayback>) {
-        if self.sync_state == SyncState::Detached && remote.is_some() {
+        let can_hydrate = self.sync_state == SyncState::Detached
+            || (self.sync_state == SyncState::RemoteActive
+                && self.playback.active_device.is_none());
+        if can_hydrate && remote.is_some() {
             self.apply_reconciled_playback(remote);
         }
     }
