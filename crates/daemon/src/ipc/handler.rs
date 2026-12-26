@@ -1144,14 +1144,14 @@ where
         }
 
         if plan.total_calls() > 0 {
-            let current_snap = self
-                .store
-                .stored_playlist_snapshots()
-                .map_err(map_store_err)?
-                .remove(&playlist_id);
+            // Omit the SQLite snapshot_id on the first write op: `GET /me/playlists` edge caching
+            // can lag behind `GET /playlists/{id}/items`, and Spotify treats `DELETE` with an
+            // older `snapshot_id` as a silent HTTP 200 no-op if the item did not exist at that
+            // older snapshot. Subsequent ops in the plan still chain the authoritative
+            // `snapshot_id` returned by each write response.
             let new_snap = self
                 .net
-                .apply_playlist_write_plan(&playlist_id, current_snap.as_deref(), &plan)
+                .apply_playlist_write_plan(&playlist_id, None, &plan)
                 .await
                 .map_err(map_net_err)?;
 
