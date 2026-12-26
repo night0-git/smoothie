@@ -2113,4 +2113,81 @@ mod tests {
             .unwrap();
         cleanup_endpoint(&endpoint);
     }
+    #[tokio::test]
+    async fn queue_save_with_loop_manual_saves_each_track_once() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("save-loop");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        let (mut client, _) = connect_and_hello(&endpoint, "loop-save-client").await;
+
+        send_cmd(
+            &mut client,
+            1,
+            Command::QueueAppend {
+                uris: vec![
+                    TrackUri::from("spotify:track:s1"),
+                    TrackUri::from("spotify:track:s2"),
+                    TrackUri::from("spotify:track:s3"),
+                ],
+            },
+        )
+        .await
+        .1
+        .unwrap();
+        send_cmd(
+            &mut client,
+            2,
+            Command::QueueSetLoopManual { enabled: true },
+        )
+        .await
+        .1
+        .unwrap();
+
+        let created = match send_cmd(
+            &mut client,
+            3,
+            Command::QueueSaveAsPlaylist {
+                name: "Loop Snapshot".to_owned(),
+                public: false,
+            },
+        )
+        .await
+        .1
+        .unwrap()
+        {
+            ResponseData::PlaylistCreated(summary) => summary,
+            other => panic!("expected PlaylistCreated, got {other:?}"),
+        };
+
+        let (_, shut_res) = send_cmd(&mut client, 4, Command::ShutdownDaemon).await;
+        assert_eq!(shut_res, Ok(ResponseData::Ack));
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+
+        assert_eq!(
+            created.track_count, 3,
+            "saving a manual-looped 3-track queue must save each track once, not repeat up to 80"
+        );
+    }
+
 }

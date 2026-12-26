@@ -563,14 +563,20 @@ impl QueueBuilder {
             .collect()
     }
 
-    /// Returns the ordered list of tracks (`current` followed by all upcoming layers) used by
-    /// `Command::QueueSaveAsPlaylist`.
+    /// Returns the ordered list of local tracks (`current`, `manual_queue`, then `context_queue`)
+    /// used by `Command::QueueSaveAsPlaylist`.
+    ///
+    /// Excludes `external_queue` and emits `manual_queue` once without `loop_manual_only`
+    /// unrolling.
     pub fn save_as_playlist_tracks(&self) -> Vec<TrackSummary> {
-        let mut out = Vec::with_capacity(self.upcoming_len() + usize::from(self.current.is_some()));
+        let mut out = Vec::with_capacity(
+            usize::from(self.current.is_some())
+                + self.manual_queue.len()
+                + self.context_queue.len(),
+        );
         if let Some(cur) = &self.current {
             out.push(cur.clone());
         }
-        out.extend(self.external_queue.iter().cloned());
         out.extend(self.manual_queue.iter().cloned());
         out.extend(self.context_queue.iter().cloned());
         out

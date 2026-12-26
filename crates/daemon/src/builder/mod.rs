@@ -529,6 +529,32 @@ mod tests {
     }
 
     #[test]
+    fn queue_builder_save_as_playlist_excludes_external_and_does_not_unroll_loop() {
+        let mut qb = QueueBuilder::new();
+        qb.sync_from_remote(
+            Some(ContextUri::from("spotify:playlist:p1")),
+            Some(simple("cur", "Artist A")),
+            vec![simple("ext1", "Artist E")],
+            vec![simple("ctx1", "Artist C"), simple("ctx2", "Artist C")],
+        );
+        qb.append(vec![simple("man1", "Artist M"), simple("man2", "Artist M")]);
+        qb.set_loop_manual_only(true);
+
+        let saved_tracks = qb.save_as_playlist_tracks();
+        let saved: Vec<&str> = saved_tracks.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(
+            saved,
+            vec![
+                "spotify:track:cur",
+                "spotify:track:man1",
+                "spotify:track:man2",
+                "spotify:track:ctx1",
+                "spotify:track:ctx2",
+            ]
+        );
+    }
+
+    #[test]
     fn queue_builder_reconciles_natural_backend_advance_and_steps_prev() {
         let mut qb = QueueBuilder::new();
         let c0 = simple("c0", "Artist A");

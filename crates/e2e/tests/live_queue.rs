@@ -368,8 +368,8 @@ async fn save_queue_as_playlist_creates_real_playlist() {
                 .await;
             assert!(matches!(resp, ResponseData::QueueSummary(_)));
 
-            // Capture the exact materialized local queue (current + manual + context) so
-            // repeat=Context wrapping pushed by Soloist does not cause a false length mismatch.
+            // Capture expected_uris before enabling loop_manual_only so saving is checked against
+            // a single pass of [current, manual, context] rather than an unrolled manual loop.
             let snap = session.snapshot().await;
             let ResponseData::QueueSlice(slice) = session
                 .req(Command::GetQueueSlice {
@@ -397,6 +397,13 @@ async fn save_queue_as_playlist_creates_real_playlist() {
                 "expected materialized queue prefix [t0, t2, t1], got {expected_uris:?}"
             );
 
+            // Enable loop_manual_only before saving to ensure QueueSaveAsPlaylist does not unroll
+            // the manual loop into repeated copies.
+            let resp = session
+                .req(Command::QueueSetLoopManual { enabled: true })
+                .await;
+            assert!(matches!(resp, ResponseData::QueueSummary(s) if s.loop_manual_only));
+
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -414,7 +421,11 @@ async fn save_queue_as_playlist_creates_real_playlist() {
             let guard =
                 TempPlaylistGuard::from_existing(session.truth.clone(), created.id.as_str());
             assert_eq!(created.name, name);
-            assert_eq!(created.track_count as usize, expected_uris.len());
+            assert_eq!(
+                created.track_count as usize,
+                expected_uris.len(),
+                "QueueSaveAsPlaylist must save expected_uris once without unrolling loop_manual_only"
+            );
 
             // Verify created playlist contents directly against Spotify Web API with progressive
             // backoff to handle write-readback eventual consistency (allowing regional relink back

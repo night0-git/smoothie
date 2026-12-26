@@ -1058,7 +1058,7 @@ where
             });
         }
 
-        let tracks = self.sync.queue().materialized_tracks(usize::MAX, false);
+        let tracks = self.sync.queue().save_as_playlist_tracks();
         let mut meta = self
             .net
             .create_playlist(trimmed, "Saved from Smoothie queue", public)
