@@ -43,6 +43,9 @@ pub enum PlaybackError {
     #[error("playback backend websocket error: {0}")]
     WebSocket(String),
 
+    #[error("playback backend protocol error: {0}")]
+    Protocol(String),
+
     #[error("playback backend is disconnected")]
     Disconnected,
 
@@ -857,6 +860,62 @@ mod tests {
             }],
             "startup should emit a single Ready event carrying both device_id and expires_in_days"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_fails_fast_on_command_failed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let cmd: Value = serde_json::from_str(&text).unwrap();
+                    if cmd["command"].as_str() == Some("get_queue") {
+                        let unrelated = json!({
+                            "type": "command_result",
+                            "command": "seek",
+                            "error": "ignored"
+                        });
+                        ws.send(Message::Text(unrelated.to_string().into()))
+                            .await
+                            .unwrap();
+
+                        let failed = json!({
+                            "type": "command_result",
+                            "command": "get_queue",
+                            "error": "not logged in"
+                        });
+                        ws.send(Message::Text(failed.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let backend = SoloistBackend::connect_existing_ws(
+            &format!("ws://{addr}"),
+            Some(DeviceId::from("syn-dev-1")),
+            Some(30),
+        )
+        .await
+        .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_millis(600), backend.fetch_queue(0))
+            .await
+            .expect("fetch_queue should fail fast on command_result error");
+        let err = res.expect_err("fetch_queue must return Err when get_queue fails");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not logged in"),
+            "expected error mentioning \"not logged in\", got: {msg}"
+        );
+
+        backend.shutdown().await;
+        server.abort();
     }
 
 }

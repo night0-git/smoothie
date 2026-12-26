@@ -573,6 +573,13 @@ impl PlaybackBackend for SoloistBackend {
             loop {
                 match rx.recv().await {
                     Ok(BackendEvent::QueueChanged(snap)) => return Ok(snap),
+                    Ok(BackendEvent::CommandFailed { command, message })
+                        if command == "get_queue" =>
+                    {
+                        return Err(PlaybackError::Protocol(format!(
+                            "get_queue failed: {message}"
+                        )));
+                    }
                     Ok(BackendEvent::Expired) => return Err(PlaybackError::Expired),
                     Ok(BackendEvent::Disconnected { .. }) => {
                         return Err(PlaybackError::Disconnected);
