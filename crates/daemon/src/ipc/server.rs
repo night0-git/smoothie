@@ -284,6 +284,7 @@ async fn run_authenticated_client<R, W>(
 {
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<ServerFrame>();
     let mut in_flight = 0usize;
+    let mut min_seq = welcome_seq;
 
     loop {
         tokio::select! {
@@ -364,7 +365,7 @@ async fn run_authenticated_client<R, W>(
             ev = broadcast_rx.recv() => {
                 match ev {
                     Ok((ev_seq, event)) => {
-                        if ev_seq <= welcome_seq {
+                        if ev_seq <= min_seq {
                             continue;
                         }
                         let frame = ServerFrame::Event { seq: ev_seq, event };
@@ -373,13 +374,16 @@ async fn run_authenticated_client<R, W>(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let lag_seq = seq.load(Ordering::SeqCst);
+                        min_seq = min_seq.max(lag_seq);
                         tracing::warn!(
                             target: "daemon::ipc",
                             skipped,
+                            lag_seq,
                             "client broadcast stream lagged; requesting resync"
                         );
                         let notice = ServerFrame::Event {
-                            seq: seq.load(Ordering::SeqCst),
+                            seq: lag_seq,
                             event: Event::Notice {
                                 level: NoticeLevel::Warning,
                                 code: NoticeCode::ClientResyncRequired,
@@ -465,15 +469,35 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(matches!(
-            first,
+        let lag_seq = match first {
             ServerFrame::Event {
-                event: Event::Notice {
-                    code: NoticeCode::ClientResyncRequired,
-                    ..
-                },
-                ..
-            }
+                seq,
+                event:
+                    Event::Notice {
+                        code: NoticeCode::ClientResyncRequired,
+                        ..
+                    },
+            } => seq,
+            other => panic!("expected ClientResyncRequired notice, got {other:?}"),
+        };
+        assert_eq!(lag_seq, 6);
+
+        // Emit a post-lag event and verify pre-lag buffered events (5, 6) are suppressed while
+        // only strictly newer events (seq > lag_seq) are forwarded.
+        seq.store(7, Ordering::SeqCst);
+        let _ = broadcast_tx.send((
+            7,
+            Event::QueueChanged(QueueSummary {
+                revision: 7,
+                current: None,
+                external_len: 0,
+                manual_len: 7,
+                context_len: 0,
+                loop_manual_only: false,
+                dirty: true,
+                can_undo: false,
+                can_redo: false,
+            }),
         ));
 
         // Verify the client can immediately send a recovery command on the same stream.
@@ -504,9 +528,9 @@ mod tests {
                     }
                 );
                 let _ = reply.send((
-                    6,
+                    7,
                     Ok(ResponseData::QueueSlice(smoothie_protocol::QueueSlice {
-                        revision: 6,
+                        revision: 7,
                         offset: 0,
                         total_len: 0,
                         entries: Vec::new(),
@@ -516,24 +540,41 @@ mod tests {
             ActorReq::Snapshot { .. } => panic!("unexpected Snapshot request"),
         }
 
-        let resp = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
+        let mut saw_post_lag_event = false;
+        let mut saw_recovery_resp = false;
+        let mut prev_ev_seq = lag_seq;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !saw_post_lag_event || !saw_recovery_resp {
                 let frame: ServerFrame = read_frame(&mut c_read).await.unwrap().unwrap();
-                if let ServerFrame::Response { id: 77, seq: 6, .. } = frame {
-                    return frame;
+                match frame {
+                    ServerFrame::Event { seq: ev_seq, event } => {
+                        assert!(
+                            ev_seq > lag_seq,
+                            "post-lag event seq must be strictly greater than lag_seq ({lag_seq}), got {ev_seq}: {event:?}"
+                        );
+                        assert!(
+                            ev_seq > prev_ev_seq,
+                            "event seq moved backwards: {ev_seq} <= {prev_ev_seq}"
+                        );
+                        prev_ev_seq = ev_seq;
+                        if matches!(event, Event::QueueChanged(q) if q.revision == 7) {
+                            saw_post_lag_event = true;
+                        }
+                    }
+                    ServerFrame::Response {
+                        id: 77,
+                        seq: 7,
+                        result: Ok(ResponseData::QueueSlice(_)),
+                    } => {
+                        saw_recovery_resp = true;
+                    }
+                    other => panic!("unexpected frame during lag recovery: {other:?}"),
                 }
             }
         })
         .await
         .unwrap();
-        assert!(matches!(
-            resp,
-            ServerFrame::Response {
-                id: 77,
-                seq: 6,
-                result: Ok(ResponseData::QueueSlice(_))
-            }
-        ));
+        assert!(saw_post_lag_event && saw_recovery_resp);
 
         let _ = shutdown_tx.send(true);
         client_loop.await.unwrap();
