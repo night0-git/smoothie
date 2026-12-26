@@ -588,13 +588,15 @@ fn join_artist_names(artists: &[ArtistRef]) -> String {
 
 /// Converts user search text into an FTS5 multi-token prefix expression (`"tok1"* AND "tok2"*`).
 fn build_fts_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
+    let sanitized: String = raw
+        .chars()
+        .map(|c| if c == '\0' || c.is_control() { ' ' } else { c })
+        .collect();
+    let tokens: Vec<String> = sanitized
         .split_whitespace()
         .filter_map(|tok| {
             let cleaned: String = tok.chars().filter(|c| *c != '"').collect();
-            if cleaned.is_empty() {
-                None
-            } else {
+            if cleaned.chars().any(char::is_alphanumeric) {
                 Some(format!("\"{cleaned}\"*"))
             }
         })

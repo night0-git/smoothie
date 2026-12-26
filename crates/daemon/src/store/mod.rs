@@ -531,4 +531,37 @@ mod tests {
         assert_eq!(remaining[0].label, "snap-300");
         assert_eq!(remaining[1].label, "snap-200");
     }
+    #[test]
+    fn fts5_ignores_standalone_punctuation_and_control_chars() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .upsert_tracks(&[
+                track("spotify:track:rock", "Rock & Roll", &["Group Q"], "Disk R"),
+                track("spotify:track:dash", "A - B", &["Duo Z"], "Disk D"),
+                track("spotify:track:slash", "XY/ZW", &["Trio W"], "Disk S"),
+            ])
+            .unwrap();
+
+        let rock_hits = store.search_tracks("Rock & Roll", 10).unwrap();
+        assert_eq!(rock_hits.len(), 1);
+        assert_eq!(rock_hits[0].uri.as_str(), "spotify:track:rock");
+
+        let dash_hits = store.search_tracks("A - B", 10).unwrap();
+        assert_eq!(dash_hits.len(), 1);
+        assert_eq!(dash_hits[0].uri.as_str(), "spotify:track:dash");
+
+        let slash_hits = store.search_tracks("XY/ZW", 10).unwrap();
+        assert_eq!(slash_hits.len(), 1);
+        assert_eq!(slash_hits[0].uri.as_str(), "spotify:track:slash");
+
+        // Embedded NUL and control characters are split cleanly without SQLITE_ERROR.
+        let nul_hits = store.search_tracks("Rock\0Roll\t", 10).unwrap();
+        assert_eq!(nul_hits.len(), 1);
+        assert_eq!(nul_hits[0].uri.as_str(), "spotify:track:rock");
+
+        // Punctuation-only and control-only inputs return empty without FTS5 errors.
+        assert!(store.search_tracks("& - /", 10).unwrap().is_empty());
+        assert!(store.search_tracks("\0\r\n", 10).unwrap().is_empty());
+    }
+
 }
