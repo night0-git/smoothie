@@ -32,6 +32,14 @@ pub(crate) enum InternalMsg {
         result: Result<ResponseData, IpcError>,
         reply: oneshot::Sender<(u64, Result<ResponseData, IpcError>)>,
     },
+    PlaylistDetailsUpdated {
+        playlist_id: PlaylistId,
+        name: Option<String>,
+        public: Option<bool>,
+        reply_seq: u64,
+        result: Result<ResponseData, IpcError>,
+        reply: oneshot::Sender<(u64, Result<ResponseData, IpcError>)>,
+    },
 }
 
 /// Single-owner actor holding SQLite storage, playlist stages, sync engine, and event fan-out.
@@ -298,7 +306,53 @@ where
         backend_rx: &mut broadcast::Receiver<BackendEvent>,
         backend_open: &mut bool,
     ) -> bool {
-        let is_library_mutation = matches!(
+        let (cmd, reply) = if let Command::UpdatePlaylistDetails {
+            playlist_id,
+            name,
+            public,
+            ..
+        } = &cmd
+        {
+            match self.store.is_playlist_locked(playlist_id) {
+                Ok(true) => {
+                    let _ = reply.send((
+                        self.current_seq(),
+                        Err(IpcError::PlaylistLocked {
+                            playlist_id: playlist_id.clone(),
+                        }),
+                    ));
+                    return false;
+                }
+                Ok(false) | Err(crate::store::StoreError::NotFound(_)) => {}
+                Err(err) => {
+                    let _ = reply.send((self.current_seq(), Err(map_store_err(err))));
+                    return false;
+                }
+            }
+            let playlist_id = playlist_id.clone();
+            let name = name.clone();
+            let public = *public;
+            let (inner_tx, inner_rx) = oneshot::channel();
+            match self.extras.try_dispatch(cmd, self.current_seq(), inner_tx) {
+                None => {
+                    let internal_tx = self.internal_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok((reply_seq, result)) = inner_rx.await {
+                            let _ = internal_tx.send(InternalMsg::PlaylistDetailsUpdated {
+                                playlist_id,
+                                name,
+                                public,
+                                reply_seq,
+                                result,
+                                reply,
+                            });
+                        }
+                    });
+                    return false;
+                }
+                Some((unhandled_cmd, _)) => (unhandled_cmd, reply),
+            }
+        } else if matches!(
             cmd,
             Command::SaveToLibrary { .. } | Command::RemoveFromLibrary { .. }
         );
@@ -802,6 +856,30 @@ where
                     let _ = self.store.clear_liked_tracks_synced_at_ms();
                 }
                 let _ = reply.send((reply_seq, result));
+            }
+            InternalMsg::PlaylistDetailsUpdated {
+                playlist_id,
+                name,
+                public,
+                reply_seq,
+                result,
+                reply,
+            } => {
+                let final_seq = if result.is_ok()
+                    && self
+                        .store
+                        .update_playlist_details(&playlist_id, name.as_deref(), public)
+                        .unwrap_or(false)
+                {
+                    let _ = self.store.rebuild_fts();
+                    self.emit_event(Event::PlaylistsUpdated {
+                        changed_ids: vec![playlist_id],
+                    });
+                    self.current_seq()
+                } else {
+                    reply_seq
+                };
+                let _ = reply.send((final_seq, result));
             }
         }
     }

@@ -324,6 +324,8 @@ mod tests {
         async fn shutdown(&self) {}
     }
 
+    type PlaylistDetailsCall = (PlaylistId, Option<String>, Option<String>, Option<bool>);
+
     #[derive(Default)]
     struct MockNetState {
         playlists: Vec<RemotePlaylistMeta>,
@@ -341,6 +343,7 @@ mod tests {
         repeats: Vec<(Option<DeviceId>, RepeatMode)>,
         remote_playback: Option<RemotePlayback>,
         volume_disallowed: bool,
+        playlist_details_calls: Vec<PlaylistDetailsCall>,
     }
 
     #[derive(Clone, Default)]
@@ -632,11 +635,21 @@ mod tests {
 
         async fn update_playlist_details(
             &self,
-            _playlist_id: &PlaylistId,
-            _name: Option<&str>,
-            _description: Option<&str>,
-            _public: Option<bool>,
+            playlist_id: &PlaylistId,
+            name: Option<&str>,
+            description: Option<&str>,
+            public: Option<bool>,
         ) -> Result<(), NetError> {
+            self.state
+                .lock()
+                .unwrap()
+                .update_playlist_details_calls
+                .push((
+                    playlist_id.clone(),
+                    name.map(str::to_owned),
+                    description.map(str::to_owned),
+                    public,
+                ));
             Ok(())
         }
 
@@ -2970,6 +2983,164 @@ mod tests {
         assert_eq!(
             send_cmd(&mut client, 8, Command::ShutdownDaemon).await.1,
             Ok(ResponseData::Ack)
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn update_playlist_details_enforces_lock_and_updates_store_with_event() {
+        let mut store = Store::open_in_memory().unwrap();
+        let pid = PlaylistId::from("pl_meta");
+        store
+            .upsert_playlist_with_items(
+                &PlaylistWriteMeta {
+                    id: pid.clone(),
+                    name: "Original Mix".to_owned(),
+                    owner_name: "synthetic_user".to_owned(),
+                    snapshot_id: "snap-1".to_owned(),
+                    public: Some(false),
+                    collaborative: false,
+                    cover_url: None,
+                },
+                &[StoredPlaylistTrack {
+                    track: mk_track("t1", "Track One", "art_1", "Artist One"),
+                    added_at: None,
+                }],
+                1_000,
+            )
+            .unwrap();
+        store.set_playlist_locked(&pid, true).unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("playlist-details");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts = smoothie_protocol::ConnectOptions::new(
+            endpoint.clone(),
+            true,
+            false,
+            "playlist-details",
+        );
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        // (a) Locked playlist is rejected with IpcError::PlaylistLocked without touching Spotify.
+        let locked_err = client
+            .request(Command::UpdatePlaylistDetails {
+                playlist_id: pid.clone(),
+                name: Some("Blocked Rename".to_owned()),
+                description: None,
+                public: Some(true),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            locked_err,
+            smoothie_protocol::ClientError::Daemon(IpcError::PlaylistLocked { ref playlist_id })
+                if playlist_id == &pid
+        ));
+        assert!(
+            net.state
+                .lock()
+                .unwrap()
+                .update_playlist_details_calls
+                .is_empty()
+        );
+
+        // (b) Unlock and update details -> Spotify is called, SQLite updates, PlaylistsUpdated emitted.
+        assert_eq!(
+            client
+                .request(Command::SetPlaylistLocked {
+                    playlist_id: pid.clone(),
+                    locked: false,
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        // Drain the lock-change PlaylistsUpdated event before issuing UpdatePlaylistDetails.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                if matches!(ev, Event::PlaylistsUpdated { ref changed_ids } if changed_ids.as_slice() == std::slice::from_ref(&pid))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("lock-change PlaylistsUpdated should arrive");
+
+        assert_eq!(
+            client
+                .request(Command::UpdatePlaylistDetails {
+                    playlist_id: pid.clone(),
+                    name: Some("Renamed Mix".to_owned()),
+                    description: Some("Fresh description".to_owned()),
+                    public: Some(true),
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+
+        assert_eq!(
+            net.state.lock().unwrap().update_playlist_details_calls,
+            vec![(
+                pid.clone(),
+                Some("Renamed Mix".to_owned()),
+                Some("Fresh description".to_owned()),
+                Some(true),
+            )]
+        );
+
+        let saw_updated = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                if matches!(ev, Event::PlaylistsUpdated { ref changed_ids } if changed_ids.as_slice() == std::slice::from_ref(&pid))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(saw_updated);
+
+        match client.request(Command::ListPlaylists).await.unwrap().1 {
+            ResponseData::Playlists(pls) => {
+                assert_eq!(pls.len(), 1);
+                assert_eq!(pls[0].name, "Renamed Mix");
+                assert_eq!(pls[0].public, Some(true));
+            }
+            other => panic!("expected Playlists, got {other:?}"),
+        }
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
         );
         tokio::time::timeout(Duration::from_secs(2), server)
             .await

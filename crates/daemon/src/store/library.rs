@@ -262,6 +262,26 @@ impl Store {
         Ok(())
     }
 
+    /// Updates cached playlist `name` and/or `public` fields, returning whether a row matched.
+    pub fn update_playlist_details(
+        &self,
+        playlist_id: &PlaylistId,
+        name: Option<&str>,
+        public: Option<bool>,
+    ) -> Result<bool, StoreError> {
+        if name.is_none() && public.is_none() {
+            return Ok(false);
+        }
+        let rows_changed = self.conn.execute(
+            "UPDATE playlists
+             SET name = COALESCE(?2, name),
+                 public = COALESCE(?3, public)
+             WHERE id = ?1",
+            params![playlist_id.as_str(), name, public.map(i64::from)],
+        )?;
+        Ok(rows_changed > 0)
+    }
+
     /// Returns whether a playlist currently has the local safety lock enabled.
     pub fn is_playlist_locked(&self, playlist_id: &PlaylistId) -> Result<bool, StoreError> {
         let locked: Option<i64> = self
@@ -607,6 +627,8 @@ fn build_fts_query(raw: &str) -> Option<String> {
             let cleaned: String = tok.chars().filter(|c| *c != '"').collect();
             if cleaned.chars().any(char::is_alphanumeric) {
                 Some(format!("\"{cleaned}\"*"))
+            } else {
+                None
             }
         })
         .collect();

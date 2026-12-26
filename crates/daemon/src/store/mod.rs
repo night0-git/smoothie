@@ -531,6 +531,7 @@ mod tests {
         assert_eq!(remaining[0].label, "snap-300");
         assert_eq!(remaining[1].label, "snap-200");
     }
+
     #[test]
     fn fts5_ignores_standalone_punctuation_and_control_chars() {
         let mut store = Store::open_in_memory().unwrap();
@@ -564,4 +565,48 @@ mod tests {
         assert!(store.search_tracks("\0\r\n", 10).unwrap().is_empty());
     }
 
+    #[test]
+    fn clear_snapshot_id_and_update_playlist_details() {
+        let mut store = Store::open_in_memory().unwrap();
+        let pid = PlaylistId::from("pl_edit");
+        let meta = PlaylistWriteMeta {
+            id: pid.clone(),
+            name: "Initial".to_owned(),
+            owner_name: "owner-1".to_owned(),
+            snapshot_id: "snap-42".to_owned(),
+            public: Some(false),
+            collaborative: false,
+            cover_url: None,
+        };
+        store.touch_playlist_meta(&meta, 0, 1000).unwrap();
+
+        assert!(
+            store
+                .update_playlist_details(&pid, Some("Renamed"), None)
+                .unwrap()
+        );
+        let after_name = &store.list_playlists().unwrap()[0];
+        assert_eq!(after_name.name, "Renamed");
+        assert_eq!(after_name.public, Some(false));
+
+        assert!(
+            store
+                .update_playlist_details(&pid, None, Some(true))
+                .unwrap()
+        );
+        let after_public = &store.list_playlists().unwrap()[0];
+        assert_eq!(after_public.name, "Renamed");
+        assert_eq!(after_public.public, Some(true));
+
+        assert!(
+            !store
+                .update_playlist_details(&PlaylistId::from("pl_missing"), Some("Nope"), Some(false))
+                .unwrap()
+        );
+        assert!(!store.update_playlist_details(&pid, None, None).unwrap());
+
+        store.clear_playlist_snapshot_id(&pid).unwrap();
+        let snaps = store.stored_playlist_snapshots().unwrap();
+        assert_eq!(snaps.get(&pid).map(String::as_str), Some(""));
+    }
 }
