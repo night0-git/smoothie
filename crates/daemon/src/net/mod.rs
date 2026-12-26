@@ -847,4 +847,57 @@ mod tests {
         unauth_server.abort();
     }
 
+    #[tokio::test]
+    async fn get_playback_state_requests_episodes_and_parses_episode_item() {
+        let (base, recorded, server) = spawn_mock_server(|_| {
+            MockResponse::ok_json(json!({
+                "is_playing": true,
+                "progress_ms": 15000,
+                "timestamp": 1700000000100i64,
+                "shuffle_state": false,
+                "repeat_state": "off",
+                "item": {
+                    "uri": "spotify:episode:synth_ep_42",
+                    "type": "episode",
+                    "name": "Synthetic Episode",
+                    "duration_ms": 600000,
+                    "explicit": false,
+                    "release_date": "2026-05-01",
+                    "show": {
+                        "name": "Synthetic Show",
+                        "publisher": "Synthetic Publisher",
+                        "images": [{ "url": "https://example.invalid/show.jpg" }]
+                    }
+                }
+            }))
+        })
+        .await;
+
+        let auth = AuthManager::in_memory(Some(valid_token()), None);
+        let client = SpotifyNetClient::with_base_and_concurrency(auth, base, 4).unwrap();
+
+        let playback = client
+            .get_playback_state(PriorityLane::Interactive)
+            .await
+            .unwrap()
+            .expect("playback state must be present");
+        let ep = playback.item.expect("episode item must be parsed");
+        assert_eq!(ep.uri.as_str(), "spotify:episode:synth_ep_42");
+        assert_eq!(ep.media_type, MediaType::Episode);
+        assert_eq!(ep.name, "Synthetic Episode");
+        assert_eq!(ep.album.name, "Synthetic Show");
+        assert_eq!(ep.artists[0].name, "Synthetic Publisher");
+
+        let reqs = recorded.lock().await;
+        let parsed = url::Url::parse(&format!("http://localhost{}", reqs[0].target)).unwrap();
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(params.get("market").map(String::as_str), Some("from_token"));
+        assert_eq!(
+            params.get("additional_types").map(String::as_str),
+            Some("track,episode")
+        );
+
+        server.abort();
+    }
+
 }

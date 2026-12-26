@@ -363,7 +363,13 @@ impl NetClient for SpotifyNetClient {
         &self,
         lane: PriorityLane,
     ) -> Result<Option<RemotePlayback>, NetError> {
-        let url = self.build_url_with_query("/me/player", &[("market", "from_token")])?;
+        let url = self.build_url_with_query(
+            "/me/player",
+            &[
+                ("market", "from_token"),
+                ("additional_types", "track,episode"),
+            ],
+        )?;
         let (status, val) = self.get_json_coalesced(lane, &url).await?;
         if status == 204 || val.is_null() {
             return Ok(None);
