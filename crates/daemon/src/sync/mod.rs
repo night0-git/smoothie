@@ -1828,4 +1828,38 @@ mod tests {
         assert_eq!(engine.playback_state().volume_pct, 80);
     }
 
+    #[tokio::test]
+    async fn reconcile_anchors_progress_to_now_not_stale_remote_timestamp() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("remote-phone"),
+                name: "Phone".to_owned(),
+                device_type: "Smartphone".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(50),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 15_000,
+            timestamp_ms: now_epoch_ms().saturating_sub(60_000),
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            context_uri: None,
+            item: Some(mk_track("t1")),
+        });
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+
+        engine.reconcile_now().await.unwrap();
+        let projected = engine.projected_position_ms();
+        assert!(
+            (15_000..17_000).contains(&projected),
+            "projected position should stay near progress_ms (15000), got {projected}"
+        );
+    }
+
 }

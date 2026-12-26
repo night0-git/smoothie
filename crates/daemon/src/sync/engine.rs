@@ -750,6 +750,8 @@ where
                     self.playback.context_uri = r.context_uri;
                 }
                 self.playback.item = r.item;
+                // Spotify Web API `timestamp` reflects when playback state last changed, while
+                // `progress_ms` is already current at fetch time; anchor to `now_epoch_ms()`.
                 self.playback.position = Some(PositionAnchor {
                     position_ms: r.progress_ms,
                     timestamp_ms: if r.timestamp_ms > 0 {
