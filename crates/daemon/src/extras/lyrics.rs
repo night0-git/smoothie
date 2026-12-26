@@ -448,6 +448,10 @@ fn open_lyrics_db(path: &Path) -> Result<Connection, IpcError> {
     let conn = Connection::open(path).map_err(|err| IpcError::Internal {
         detail: format!("failed to open lyrics cache db: {err}"),
     })?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|err| IpcError::Internal {
+            detail: format!("failed to set lyrics cache busy_timeout: {err}"),
+        })?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
         .map_err(|err| IpcError::Internal {
             detail: format!("failed to configure lyrics cache db: {err}"),
@@ -735,5 +739,43 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn open_lyrics_db_sets_busy_timeout_and_allows_concurrent_opens() {
+        let dir = std::env::temp_dir().join(format!(
+            "smoothie-lyrics-busy-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let db_path = dir.join("lyrics.db");
+        let _ = fs::remove_dir_all(&dir);
+
+        let conn = open_lyrics_db(&db_path).unwrap();
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+        drop(conn);
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = db_path.clone();
+                    s.spawn(move || {
+                        let c = open_lyrics_db(&path).unwrap();
+                        let t: i64 = c
+                            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                            .unwrap();
+                        assert_eq!(t, 5000);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
