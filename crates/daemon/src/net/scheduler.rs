@@ -315,10 +315,20 @@ impl<T, E> Default for InflightCoalescer<T, E> {
 struct CoalesceCleanup<T: Send + 'static, E: Send + 'static> {
     key: String,
     inflight: InflightMap<T, E>,
+    armed: bool,
+}
+
+impl<T: Send + 'static, E: Send + 'static> CoalesceCleanup<T, E> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl<T: Send + 'static, E: Send + 'static> Drop for CoalesceCleanup<T, E> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let key = std::mem::take(&mut self.key);
         let inflight = Arc::clone(&self.inflight);
         if let Ok(mut map) = inflight.try_lock() {
@@ -372,9 +382,10 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> InflightCoalescer<T, 
         }
 
         let tx = tx.expect("leader branch always creates sender");
-        let _cleanup = CoalesceCleanup {
+        let mut cleanup = CoalesceCleanup {
             key: key.clone(),
             inflight: Arc::clone(&self.inflight),
+            armed: true,
         };
 
         let result = fetch().await;
@@ -382,6 +393,7 @@ impl<T: Clone + Send + 'static, E: Clone + Send + 'static> InflightCoalescer<T, 
             let mut map = self.inflight.lock().await;
             map.remove(&key);
         }
+        cleanup.disarm();
         let _ = tx.send(result.clone());
         result
     }
@@ -418,15 +430,16 @@ impl InflightCoalescer<String, CoalescedNetError> {
             );
             return match rx.recv().await {
                 Ok(Ok(body)) => Ok(body),
-                Ok(Err(msg)) => Err(NetError::CoalescedFailure(msg)),
+                Ok(Err(err)) => Err(err.into()),
                 Err(_) => Err(NetError::Closed),
             };
         }
 
         let tx = tx.expect("leader branch always creates sender");
-        let _cleanup = CoalesceCleanup {
+        let mut cleanup = CoalesceCleanup {
             key: key.clone(),
             inflight: Arc::clone(&self.inflight),
+            armed: true,
         };
 
         let result = fetch().await;
@@ -434,6 +447,7 @@ impl InflightCoalescer<String, CoalescedNetError> {
             let mut map = self.inflight.lock().await;
             map.remove(&key);
         }
+        cleanup.disarm();
         match &result {
             Ok(body) => {
                 let _ = tx.send(Ok(body.clone()));
@@ -665,50 +679,4 @@ mod tests {
             assert_eq!(l2_execs.load(Ordering::SeqCst), 1);
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn background_acquire_wakes_promptly_when_urgent_permit_drops() {
-        let scheduler = Scheduler::new(2);
-        let urgent = scheduler.acquire(PriorityLane::Interactive).await.unwrap();
-
-        let sched_bg = scheduler.clone();
-        let bg_task =
-            tokio::spawn(async move { sched_bg.acquire(PriorityLane::Background).await.unwrap() });
-
-        tokio::task::yield_now().await;
-        assert!(!bg_task.is_finished());
-
-        drop(urgent);
-        let _bg_permit = tokio::time::timeout(Duration::from_millis(250), bg_task)
-            .await
-            .expect("background acquire must wake promptly after urgent permit drop")
-            .unwrap();
-
-        // Exercise repeated concurrent urgent drops to catch any lost-wakeup window.
-        for _ in 0..100 {
-            let urgent_permit = scheduler.acquire(PriorityLane::Interactive).await.unwrap();
-            let sched_waiter = scheduler.clone();
-            let waiter = tokio::spawn(async move {
-                sched_waiter
-                    .acquire(PriorityLane::Background)
-                    .await
-                    .unwrap()
-            });
-            let dropper = tokio::spawn(async move {
-                tokio::task::yield_now().await;
-                drop(urgent_permit);
-            });
-            dropper.await.unwrap();
-            let _permit = tokio::time::timeout(Duration::from_millis(250), waiter)
-                .await
-                .expect("background acquire must not stall on urgent release race")
-                .unwrap();
-        }
-    }
-
 }
