@@ -4078,4 +4078,186 @@ mod tests {
             .unwrap();
         cleanup_endpoint(&endpoint);
     }
+
+    #[tokio::test]
+    async fn play_context_resume_saved_keeps_unmodified_playlist_clean_and_dirties_reordered() {
+        let mut store = Store::open_in_memory().unwrap();
+        let playlist_id = PlaylistId::from("pl_resume_clean");
+        let ctx_uri = ContextUri::from("spotify:playlist:pl_resume_clean");
+        let reordered_id = PlaylistId::from("pl_resume_reordered");
+        let reordered_ctx = ContextUri::from("spotify:playlist:pl_resume_reordered");
+        let t1 = mk_track("t1", "Track One", "art_1", "Artist One");
+        let t2 = mk_track("t2", "Track Two", "art_1", "Artist One");
+        let t3 = mk_track("t3", "Track Three", "art_1", "Artist One");
+
+        for (pid, name) in [
+            (&playlist_id, "Resume Clean"),
+            (&reordered_id, "Resume Reordered"),
+        ] {
+            store
+                .upsert_playlist_with_items(
+                    &PlaylistWriteMeta {
+                        id: pid.clone(),
+                        name: name.to_owned(),
+                        owner_name: "owner-1".to_owned(),
+                        snapshot_id: "snap-1".to_owned(),
+                        public: Some(false),
+                        collaborative: false,
+                        cover_url: None,
+                    },
+                    &[
+                        StoredPlaylistTrack {
+                            track: t1.clone(),
+                            added_at: None,
+                        },
+                        StoredPlaylistTrack {
+                            track: t2.clone(),
+                            added_at: None,
+                        },
+                        StoredPlaylistTrack {
+                            track: t3.clone(),
+                            added_at: None,
+                        },
+                    ],
+                    1_700_000_000_000,
+                )
+                .unwrap();
+        }
+
+        // Unmodified saved resume state: saved context queue matches playlist order [t2, t3].
+        store
+            .save_context_resume_state(
+                &ctx_uri,
+                &crate::store::ContextResumeWrite {
+                    shuffle: true,
+                    repeat: RepeatMode::Context,
+                    last_track_uri: Some(t1.uri.clone()),
+                    last_position_ms: 12_000,
+                    queue: vec![
+                        crate::store::PersistedQueueItem {
+                            layer: QueueLayer::Context,
+                            uri: t2.uri.clone(),
+                        },
+                        crate::store::PersistedQueueItem {
+                            layer: QueueLayer::Context,
+                            uri: t3.uri.clone(),
+                        },
+                    ],
+                    loop_manual_only: false,
+                },
+                1_700_000_000_100,
+            )
+            .unwrap();
+
+        // Reordered saved resume state: saved context queue reverses [t3, t2].
+        store
+            .save_context_resume_state(
+                &reordered_ctx,
+                &crate::store::ContextResumeWrite {
+                    shuffle: false,
+                    repeat: RepeatMode::Off,
+                    last_track_uri: Some(t1.uri.clone()),
+                    last_position_ms: 12_000,
+                    queue: vec![
+                        crate::store::PersistedQueueItem {
+                            layer: QueueLayer::Context,
+                            uri: t3.uri.clone(),
+                        },
+                        crate::store::PersistedQueueItem {
+                            layer: QueueLayer::Context,
+                            uri: t2.uri.clone(),
+                        },
+                    ],
+                    loop_manual_only: false,
+                },
+                1_700_000_000_200,
+            )
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("resume-clean");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "resume-clean");
+        let (client, _events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        assert_eq!(
+            client
+                .request(Command::PlayContext {
+                    context_uri: ctx_uri.clone(),
+                    offset: None,
+                    position_ms: 0,
+                    resume_saved: true,
+                    apply_saved_prefs: true,
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+
+        let snap = match client.request(Command::GetSnapshot).await.unwrap().1 {
+            ResponseData::Snapshot(s) => s,
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+        assert!(
+            !snap.queue.dirty,
+            "resuming an unmodified playlist must keep queue clean"
+        );
+        assert_eq!(snap.queue.context_len, 2);
+
+        // Resuming a playlist whose saved context order differs must mark the queue dirty.
+        assert_eq!(
+            client
+                .request(Command::PlayContext {
+                    context_uri: reordered_ctx.clone(),
+                    offset: None,
+                    position_ms: 0,
+                    resume_saved: true,
+                    apply_saved_prefs: true,
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+
+        let snap2 = match client.request(Command::GetSnapshot).await.unwrap().1 {
+            ResponseData::Snapshot(s) => s,
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+        assert!(
+            snap2.queue.dirty,
+            "resuming a reordered playlist queue must mark queue dirty"
+        );
+        assert_eq!(snap2.queue.context_len, 2);
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
 }

@@ -1112,6 +1112,7 @@ where
             .map_err(map_store_err)?;
         let context_tracks = parse_playlist_context_id(&context_uri)
             .and_then(|pid| self.store.get_playlist_tracks(&pid).ok());
+        let has_context_tracks = context_tracks.as_ref().is_some_and(|t| !t.is_empty());
 
         let mut eff_offset = offset;
         let mut eff_pos = position_ms;
@@ -1165,9 +1166,16 @@ where
             } else {
                 self.hydrate_tracks(&context_uris).await
             };
-            let should_mark_dirty = !manual_tracks.is_empty()
-                || resume.loop_manual_only
-                || !saved_ctx_tracks.is_empty();
+            let default_ctx = self.sync.queue().context_queue();
+            let saved_ctx_differs = has_context_tracks
+                && !context_uris.is_empty()
+                && (saved_ctx_tracks.len() != default_ctx.len()
+                    || saved_ctx_tracks
+                        .iter()
+                        .zip(default_ctx.iter())
+                        .any(|(a, b)| a.uri != b.uri));
+            let should_mark_dirty =
+                !manual_tracks.is_empty() || resume.loop_manual_only || saved_ctx_differs;
             let current = self.sync.playback_state().item.clone();
             let mut summary = self.sync.queue_mut().restore_checkpoint(
                 Some(context_uri),
