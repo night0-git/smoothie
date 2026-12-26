@@ -19,9 +19,9 @@ mod tests {
     use std::time::Duration;
 
     use smoothie_protocol::{
-        AlbumId, AlbumRef, ArtistId, ArtistRef, ContextUri, DeviceId, DeviceInfo, Event,
-        NoticeCode, PlaybackStatus, PlaylistId, PositionAnchor, RepeatMode, SyncState,
-        TrackSummary, TrackUri,
+        AlbumId, AlbumRef, ArtistId, ArtistRef, ContextPlaybackPrefs, ContextUri, DeviceId,
+        DeviceInfo, Event, NoticeCode, PlaybackStatus, PlaylistId, PositionAnchor, RepeatMode,
+        SyncState, TrackSummary, TrackUri,
     };
     use tokio::sync::{broadcast, mpsc};
 
@@ -64,6 +64,8 @@ mod tests {
         pauses: usize,
         skip_nexts: usize,
         volumes: Vec<u8>,
+        shuffles: Vec<bool>,
+        repeats: Vec<RepeatMode>,
         queue_snapshot: BackendQueueSnapshot,
         skip_tracks: Vec<TrackSummary>,
     }
@@ -159,11 +161,13 @@ mod tests {
             Ok(())
         }
 
-        async fn set_shuffle(&self, _enabled: bool) -> Result<(), PlaybackError> {
+        async fn set_shuffle(&self, enabled: bool) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().shuffles.push(enabled);
             Ok(())
         }
 
-        async fn set_repeat(&self, _mode: RepeatMode) -> Result<(), PlaybackError> {
+        async fn set_repeat(&self, mode: RepeatMode) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().repeats.push(mode);
             Ok(())
         }
 
@@ -1181,5 +1185,76 @@ mod tests {
             .await;
         assert_eq!(engine.queue().manual_queue().len(), 1);
         assert_eq!(engine.queue().context_queue().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn play_context_defers_local_prefs_until_context_plays() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+
+        let ctx = ContextUri::from("spotify:playlist:pl_resume");
+        let prefs = ContextPlaybackPrefs {
+            shuffle: true,
+            repeat: RepeatMode::Context,
+            last_track_uri: Some(TrackUri::from("spotify:track:t2")),
+            last_position_ms: 25_000,
+            has_saved_queue: false,
+        };
+        engine
+            .play_context(ctx.clone(), None, 25_000, Some(prefs), None)
+            .await
+            .unwrap();
+
+        // Must not fire shuffle/repeat while still Detached or Buffering.
+        assert!(backend.state.lock().unwrap().shuffles.is_empty());
+        assert!(backend.state.lock().unwrap().repeats.is_empty());
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Buffering,
+                is_active: true,
+                context_uri: Some(ctx.clone()),
+                item: Some(mk_track("t2")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert!(backend.state.lock().unwrap().shuffles.is_empty());
+        assert!(backend.state.lock().unwrap().repeats.is_empty());
+
+        // Once Soloist reports Playing for the target context, apply saved prefs via local WS.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ctx),
+                item: Some(mk_track("t2")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(backend.state.lock().unwrap().shuffles, vec![true]);
+        assert_eq!(
+            backend.state.lock().unwrap().repeats,
+            vec![RepeatMode::Context]
+        );
     }
 }

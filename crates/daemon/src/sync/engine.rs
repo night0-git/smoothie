@@ -35,6 +35,9 @@ pub struct SyncEngine<B, N> {
     scratch_playlist_id: Option<PlaylistId>,
     expiry_warning_emitted: bool,
     backend_logged_in: bool,
+    /// Saved shuffle/repeat preferences queued by `play_context` for local playback so they are
+    /// applied via Soloist WS after the new context finishes loading rather than racing `PUT /play`.
+    pending_context_prefs: Option<(ContextUri, ContextPlaybackPrefs)>,
     event_tx: mpsc::UnboundedSender<Event>,
 }
 
@@ -72,6 +75,7 @@ where
             scratch_playlist_id,
             expiry_warning_emitted: false,
             backend_logged_in: false,
+            pending_context_prefs: None,
             event_tx,
         }
     }
@@ -309,6 +313,15 @@ where
                     if self.sync_state != SyncState::TransferringOut {
                         self.set_sync_state(SyncState::LocalActive);
                     }
+                    if matches!(
+                        self.playback.status,
+                        PlaybackStatus::Playing | PlaybackStatus::Paused
+                    ) && let Some((pending_ctx, _)) = self.pending_context_prefs.as_ref()
+                        && self.playback.context_uri.as_ref() == Some(pending_ctx)
+                        && let Some((_, prefs)) = self.pending_context_prefs.take()
+                    {
+                        self.apply_local_context_prefs(prefs).await;
+                    }
                 } else {
                     if self.playback.active_device_id() == self.backend.device_id().as_ref() {
                         self.playback.active_device = None;
@@ -544,6 +557,7 @@ where
         let position_ms = self.projected_position_ms();
 
         self.set_sync_state(SyncState::TransferringOut);
+        self.pending_context_prefs = None;
         self.last_transfer_at = Some(Instant::now());
 
         let has_custom_queue = handoff_queue
@@ -752,6 +766,7 @@ where
         let clamped_offset = offset.min(tracks.len() - 1);
         let uris: Vec<TrackUri> = tracks.iter().map(|t| t.uri.clone()).collect();
         let target_dev = self.preferred_playback_device_id();
+        self.pending_context_prefs = None;
 
         let send_len = uris.len().min(DIRECT_URI_PLAY_LIMIT);
         let send_offset = clamped_offset.min(send_len.saturating_sub(1));
@@ -788,6 +803,7 @@ where
         context_tracks: Option<Vec<TrackSummary>>,
     ) -> Result<(), SyncError> {
         let target_dev = self.preferred_playback_device_id();
+        self.pending_context_prefs = None;
         self.net
             .play_context(
                 target_dev.as_ref(),
@@ -798,8 +814,17 @@ where
             .await?;
 
         if let Some(prefs) = saved_prefs {
-            let _ = self.set_shuffle(prefs.shuffle).await;
-            let _ = self.set_repeat(prefs.repeat).await;
+            let targets_local = self.backend.is_connected()
+                && target_dev.is_some()
+                && target_dev == self.backend.device_id();
+            if targets_local {
+                // Defer shuffle/repeat until Soloist reports the new context as Playing/Paused so
+                // context initialization never overwrites an early Web API shuffle toggle.
+                self.pending_context_prefs = Some((context_uri.clone(), prefs));
+            } else {
+                let _ = self.set_shuffle(prefs.shuffle).await;
+                let _ = self.set_repeat(prefs.repeat).await;
+            }
         }
 
         if let Some(tracks) = context_tracks
@@ -945,6 +970,37 @@ where
         self.playback.repeat = mode;
         self.emit_playback_changed();
         Ok(())
+    }
+
+    async fn apply_local_context_prefs(&mut self, prefs: ContextPlaybackPrefs) {
+        tracing::debug!(
+            target: "daemon::sync",
+            shuffle = prefs.shuffle,
+            repeat = ?prefs.repeat,
+            "applying deferred per-context prefs on local backend"
+        );
+        if self.playback.shuffle != prefs.shuffle
+            && let Err(err) = self.backend.set_shuffle(prefs.shuffle).await
+        {
+            tracing::warn!(
+                target: "daemon::sync",
+                error = %err,
+                "failed applying deferred shuffle preference"
+            );
+        } else {
+            self.playback.shuffle = prefs.shuffle;
+        }
+        if self.playback.repeat != prefs.repeat
+            && let Err(err) = self.backend.set_repeat(prefs.repeat).await
+        {
+            tracing::warn!(
+                target: "daemon::sync",
+                error = %err,
+                "failed applying deferred repeat preference"
+            );
+        } else {
+            self.playback.repeat = prefs.repeat;
+        }
     }
 
     /// Drains immutable external Spotify `source: "queue"` entries on the active local
