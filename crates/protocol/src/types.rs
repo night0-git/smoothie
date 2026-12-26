@@ -365,6 +365,10 @@ pub struct QueueSummary {
     pub external_len: usize,
     pub manual_len: usize,
     pub context_len: usize,
+    /// Zero-based index within the `Manual` layer of the currently playing track while
+    /// cursor-mode manual display is active (`None` outside the manual layer or in normal pop mode).
+    #[serde(default)]
+    pub manual_cursor: Option<usize>,
     pub loop_manual_only: bool,
     /// True when local queue edits have not yet been flushed to Spotify Connect.
     pub dirty: bool,
@@ -372,12 +376,23 @@ pub struct QueueSummary {
     pub can_redo: bool,
 }
 
-/// Paginated slice of upcoming queue entries for virtualized UI rendering.
+impl QueueSummary {
+    /// Returns the unified `QueueEntry::index` (`external_len + manual_cursor`) of the currently
+    /// playing manual entry while cursor-mode manual display is active.
+    pub fn active_manual_index(&self) -> Option<usize> {
+        self.manual_cursor.map(|idx| self.external_len + idx)
+    }
+}
+
+/// Paginated slice of queue entries for virtualized UI rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueSlice {
     pub revision: u64,
     pub offset: usize,
     pub total_len: usize,
+    /// Unified `QueueEntry::index` of the currently playing cursor-mode manual entry, if active.
+    #[serde(default)]
+    pub active_index: Option<usize>,
     pub entries: Vec<QueueEntry>,
 }
 

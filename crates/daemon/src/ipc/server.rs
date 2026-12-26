@@ -442,6 +442,7 @@ mod tests {
                     external_len: 0,
                     manual_len: i as usize,
                     context_len: 0,
+                    manual_cursor: None,
                     loop_manual_only: false,
                     dirty: true,
                     can_undo: false,
@@ -493,6 +494,7 @@ mod tests {
                 external_len: 0,
                 manual_len: 7,
                 context_len: 0,
+                manual_cursor: None,
                 loop_manual_only: false,
                 dirty: true,
                 can_undo: false,
@@ -533,6 +535,7 @@ mod tests {
                         revision: 7,
                         offset: 0,
                         total_len: 0,
+                        active_index: None,
                         entries: Vec::new(),
                     })),
                 ));

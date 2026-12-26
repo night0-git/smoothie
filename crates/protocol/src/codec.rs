@@ -188,6 +188,7 @@ mod tests {
                 external_len: 1,
                 manual_len: 3,
                 context_len: 42,
+                manual_cursor: Some(1),
                 loop_manual_only: true,
                 dirty: false,
                 can_undo: true,
@@ -929,6 +930,7 @@ mod tests {
                 revision: 2,
                 offset: 0,
                 total_len: 3,
+                active_index: Some(1),
                 entries: vec![
                     crate::QueueEntry {
                         index: 0,

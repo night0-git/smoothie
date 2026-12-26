@@ -2605,8 +2605,9 @@ mod tests {
                 .iter()
                 .map(|t| t.uri.as_str())
                 .collect::<Vec<_>>(),
-            vec!["spotify:track:m2"]
+            vec!["spotify:track:m1", "spotify:track:m2"]
         );
+        assert_eq!(engine.queue().manual_cursor(), Some(0));
         assert_eq!(engine.queue().context_queue().len(), 2);
         let _ = drain_events(&mut ev_rx);
 
@@ -2635,8 +2636,9 @@ mod tests {
                 .iter()
                 .map(|t| t.uri.as_str())
                 .collect::<Vec<_>>(),
-            vec!["spotify:track:m2"]
+            vec!["spotify:track:m1", "spotify:track:m2"]
         );
+        assert_eq!(engine.queue().manual_cursor(), Some(0));
         assert_eq!(
             engine
                 .queue()
@@ -2671,7 +2673,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, Event::QueueChanged(q) if q.external_len == 1 && q.manual_len == 1 && q.context_len == 2 && q.loop_manual_only))
+                .any(|e| matches!(e, Event::QueueChanged(q) if q.external_len == 1 && q.manual_len == 2 && q.manual_cursor == Some(0) && q.context_len == 2 && q.loop_manual_only))
         );
         assert_eq!(
             engine
@@ -2687,7 +2689,8 @@ mod tests {
             smoothie_protocol::QueueLayer::Manual
         );
         assert!(engine.queue().loop_manual_only());
-        assert_eq!(engine.queue().manual_queue().len(), 1);
+        assert_eq!(engine.queue().manual_queue().len(), 2);
+        assert_eq!(engine.queue().manual_cursor(), Some(0));
         assert_eq!(engine.queue().context_queue().len(), 2);
 
         // Also preserve loop_manual_only even when manual_queue is empty.

@@ -1755,6 +1755,7 @@ mod tests {
                 external_len: 0,
                 manual_len: 0,
                 context_len: 0,
+                manual_cursor: None,
                 loop_manual_only: false,
                 dirty: false,
                 can_undo: false,

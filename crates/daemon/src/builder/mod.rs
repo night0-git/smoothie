@@ -522,10 +522,17 @@ mod tests {
             ]
         );
 
-        // Turning off loop-manual lets playback drain naturally into context_queue.
-        qb.set_loop_manual_only(false);
+        // Turning off loop-manual at m1 plays the remaining track (m2) while keeping the full
+        // manual queue visible, then clears manual_queue when advancing into context_queue.
         assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
+        assert_eq!(qb.manual_cursor(), Some(0));
+        qb.set_loop_manual_only(false);
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m2");
+        assert_eq!(qb.manual_cursor(), Some(1));
+        assert_eq!(qb.manual_queue().len(), 2);
         assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:c1");
+        assert!(qb.manual_queue().is_empty());
+        assert_eq!(qb.manual_cursor(), None);
     }
 
     #[test]
@@ -702,33 +709,7 @@ mod tests {
         assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
         assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m2");
         assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
-        assert_eq!(
-            qb.manual_queue()
-                .iter()
-                .map(|t| t.uri.as_str())
-                .collect::<Vec<_>>(),
-            vec!["spotify:track:m2"]
-        );
-
-        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:m2");
-        assert_eq!(
-            qb.manual_queue()
-                .iter()
-                .map(|t| t.uri.as_str())
-                .collect::<Vec<_>>(),
-            vec!["spotify:track:m1"]
-        );
-
-        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:m1");
-        assert_eq!(
-            qb.manual_queue()
-                .iter()
-                .map(|t| t.uri.as_str())
-                .collect::<Vec<_>>(),
-            vec!["spotify:track:m2"]
-        );
-
-        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:c0");
+        assert_eq!(qb.manual_cursor(), Some(0));
         assert_eq!(
             qb.manual_queue()
                 .iter()
@@ -737,7 +718,37 @@ mod tests {
             vec!["spotify:track:m1", "spotify:track:m2"]
         );
 
-        // Single-track manual loop round trip.
+        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:m2");
+        assert_eq!(qb.manual_cursor(), Some(1));
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m1", "spotify:track:m2"]
+        );
+
+        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:m1");
+        assert_eq!(qb.manual_cursor(), Some(0));
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m1", "spotify:track:m2"]
+        );
+
+        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:c0");
+        assert_eq!(qb.manual_cursor(), None);
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m1", "spotify:track:m2"]
+        );
+
+        // Single-track manual loop round trip keeps the track displayed in manual_queue.
         let mut single = QueueBuilder::new();
         single.load_context(None, Some(simple("s0", "Artist C")), vec![]);
         single.append(vec![simple("only", "Artist M")]);
@@ -747,23 +758,27 @@ mod tests {
             single.advance_next().unwrap().uri.as_str(),
             "spotify:track:only"
         );
-        assert!(single.manual_queue().is_empty());
+        assert_eq!(single.manual_cursor(), Some(0));
+        assert_eq!(single.manual_queue().len(), 1);
 
         for _ in 0..3 {
             assert_eq!(
                 single.advance_next().unwrap().uri.as_str(),
                 "spotify:track:only"
             );
-            assert!(single.manual_queue().is_empty());
+            assert_eq!(single.manual_cursor(), Some(0));
+            assert_eq!(single.manual_queue().len(), 1);
         }
         for _ in 0..3 {
             assert_eq!(
                 single.step_prev().unwrap().uri.as_str(),
                 "spotify:track:only"
             );
-            assert!(single.manual_queue().is_empty());
+            assert_eq!(single.manual_cursor(), Some(0));
+            assert_eq!(single.manual_queue().len(), 1);
         }
         assert_eq!(single.step_prev().unwrap().uri.as_str(), "spotify:track:s0");
+        assert_eq!(single.manual_cursor(), None);
         assert_eq!(
             single
                 .manual_queue()
@@ -788,6 +803,7 @@ mod tests {
             with_ext.advance_next().unwrap().uri.as_str(),
             "spotify:track:e1"
         );
+        assert_eq!(with_ext.manual_cursor(), None);
         assert_eq!(
             with_ext
                 .manual_queue()
@@ -800,7 +816,15 @@ mod tests {
             with_ext.step_prev().unwrap().uri.as_str(),
             "spotify:track:m_only"
         );
-        assert!(with_ext.manual_queue().is_empty());
+        assert_eq!(with_ext.manual_cursor(), Some(0));
+        assert_eq!(
+            with_ext
+                .manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m_only"]
+        );
         assert_eq!(
             with_ext
                 .external_queue()
@@ -990,5 +1014,132 @@ mod tests {
         // Undo history recorded before mirroring stays intact so accidental load_context
         // switches remain undoable after Soloist emits QueueChanged.
         assert!(summary.can_undo);
+    }
+
+    #[test]
+    fn queue_builder_manual_loop_displays_full_queue_until_disabled_and_drained() {
+        let mut qb = QueueBuilder::new();
+        qb.load_context(
+            Some(ContextUri::from("spotify:playlist:p_full")),
+            Some(simple("c0", "Artist C")),
+            vec![simple("c1", "Artist C"), simple("c2", "Artist C")],
+        );
+        qb.append(vec![
+            simple("m1", "Artist M"),
+            simple("m2", "Artist M"),
+            simple("m3", "Artist M"),
+        ]);
+
+        // Enabling loop_manual_only while already playing a popped manual track re-inserts it
+        // under cursor tracking so the user still sees the active track in manual_queue.
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
+        assert_eq!(qb.manual_queue().len(), 2);
+        let summary = qb.set_loop_manual_only(true);
+        assert_eq!(summary.manual_len, 3);
+        assert_eq!(summary.manual_cursor, Some(0));
+
+        // Slice reports active_index matching summary.active_manual_index() and keeps all 3 visible.
+        let slice = qb.slice(0, 10);
+        assert_eq!(slice.entries.len(), 5);
+        assert_eq!(slice.active_index, Some(0));
+        assert_eq!(summary.active_manual_index(), Some(0));
+
+        // Advance to m2: full queue stays in stable order, save_as_playlist avoids duplicating m2.
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m2");
+        assert_eq!(qb.manual_cursor(), Some(1));
+        assert_eq!(
+            qb.save_as_playlist_tracks()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "spotify:track:m1",
+                "spotify:track:m2",
+                "spotify:track:m3",
+                "spotify:track:c1",
+                "spotify:track:c2",
+            ]
+        );
+
+        // insert_next places tracks right after the active cursor (m2 -> m_next -> m3).
+        qb.insert_next(vec![simple("m_next", "Artist M")]);
+        assert_eq!(qb.manual_cursor(), Some(1));
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "spotify:track:m1",
+                "spotify:track:m2",
+                "spotify:track:m_next",
+                "spotify:track:m3",
+            ]
+        );
+
+        // Removing an entry before cursor shifts cursor left; removing cursor itself keeps current
+        // playing and resumes at the following entry.
+        qb.remove_indices(&[0]).unwrap();
+        assert_eq!(qb.manual_cursor(), Some(0));
+        qb.undo().unwrap();
+        assert_eq!(qb.manual_cursor(), Some(1));
+
+        // Moving m2 (index 1) to index 2 moves manual_cursor with it.
+        qb.move_item(1, 2).unwrap();
+        assert_eq!(qb.manual_cursor(), Some(2));
+        qb.undo().unwrap();
+        assert_eq!(qb.manual_cursor(), Some(1));
+
+        // Disable loop_manual_only mid-loop: full manual_queue stays visible while draining
+        // m_next -> m3, does not replay m1, then clears once playback enters c1.
+        qb.set_loop_manual_only(false);
+        assert_eq!(
+            qb.materialized_uris(10, false)
+                .iter()
+                .map(TrackUri::as_str)
+                .collect::<Vec<_>>(),
+            vec![
+                "spotify:track:m2",
+                "spotify:track:m_next",
+                "spotify:track:m3",
+                "spotify:track:c1",
+                "spotify:track:c2",
+            ]
+        );
+        assert_eq!(
+            qb.advance_next().unwrap().uri.as_str(),
+            "spotify:track:m_next"
+        );
+        assert_eq!(qb.manual_cursor(), Some(2));
+        assert_eq!(qb.manual_queue().len(), 4);
+
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m3");
+        assert_eq!(qb.manual_cursor(), Some(3));
+        assert_eq!(qb.manual_queue().len(), 4);
+
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:c1");
+        assert_eq!(qb.manual_cursor(), None);
+        assert!(qb.manual_queue().is_empty());
+
+        // Stepping back from c1 restores the cleared manual queue at its last entry (m3).
+        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:m3");
+        assert_eq!(qb.manual_cursor(), Some(3));
+        assert_eq!(qb.manual_queue().len(), 4);
+
+        // restore_checkpoint re-attaches manual_cursor when resuming an active manual-loop track.
+        let mut restored = QueueBuilder::new();
+        let summary = restored.restore_checkpoint(
+            Some(ContextUri::from("spotify:playlist:p_full")),
+            Some(simple("m2", "Artist M")),
+            vec![
+                simple("m1", "Artist M"),
+                simple("m2", "Artist M"),
+                simple("m3", "Artist M"),
+            ],
+            vec![simple("c1", "Artist C")],
+            true,
+        );
+        assert_eq!(summary.manual_cursor, Some(1));
+        assert_eq!(restored.current_layer(), QueueLayer::Manual);
     }
 }

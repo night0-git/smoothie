@@ -434,13 +434,18 @@ fn print_queue_slice(slice: &QueueSlice) {
         slice.total_len
     );
     for entry in &slice.entries {
+        let marker = if slice.active_index == Some(entry.index) {
+            '*'
+        } else {
+            ' '
+        };
         let tag = match entry.layer {
             QueueLayer::ExternalQueue => "ext",
             QueueLayer::Manual => "man",
             QueueLayer::Context => "ctx",
         };
         println!(
-            "  {:>4} [{tag}] {} ({})",
+            " {marker}{:>4} [{tag}] {} ({})",
             entry.index,
             format_track_inline(&entry.track),
             entry.track.uri

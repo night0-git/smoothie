@@ -26,12 +26,13 @@ const MAX_HISTORY_LEN: usize = 200;
 struct HistoryItem {
     layer: QueueLayer,
     track: TrackSummary,
-    /// True when advancing appended a copy of `track` to the tail of `manual_queue` under
-    /// `loop_manual_only` (and it was not immediately popped back as `current`).
-    looped_to_manual_tail: bool,
-    /// True when a single-track `manual_queue` loop immediately popped the pushed track back as
-    /// `current`, so stepping backward must not re-insert `current` onto `manual_queue`.
-    self_looped: bool,
+    /// Cursor index inside `manual_queue` when this track was playing in cursor mode.
+    manual_cursor: Option<usize>,
+    /// Deferred resume index inside `manual_queue` when an external track interrupted cursor mode.
+    manual_resume_index: Option<usize>,
+    /// Full `manual_queue` cleared when a non-looping cursor-mode manual queue ran out,
+    /// preserved so `step_prev` can restore it intact.
+    cleared_manual_queue: Option<Vec<TrackSummary>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,8 @@ struct QueueMemento {
     external_queue: Vec<TrackSummary>,
     manual_queue: Vec<TrackSummary>,
     context_queue: Vec<TrackSummary>,
+    manual_cursor: Option<usize>,
+    manual_resume_index: Option<usize>,
     history: Vec<HistoryItem>,
     loop_manual_only: bool,
 }
@@ -56,6 +59,12 @@ pub struct QueueBuilder {
     external_queue: Vec<TrackSummary>,
     manual_queue: Vec<TrackSummary>,
     context_queue: Vec<TrackSummary>,
+    /// Active cursor inside `manual_queue` when playing in full-display manual loop mode (or while
+    /// draining a previously looped manual queue to completion).
+    manual_cursor: Option<usize>,
+    /// Next manual slot to resume at after an `external_queue` interruption or removal of the
+    /// currently playing manual entry.
+    manual_resume_index: Option<usize>,
     history: Vec<HistoryItem>,
     loop_manual_only: bool,
     revision: u64,
@@ -80,6 +89,8 @@ impl QueueBuilder {
             external_queue: Vec::new(),
             manual_queue: Vec::new(),
             context_queue: Vec::new(),
+            manual_cursor: None,
+            manual_resume_index: None,
             history: Vec::new(),
             loop_manual_only: false,
             revision: 0,
@@ -119,14 +130,27 @@ impl QueueBuilder {
     ) -> QueueSummary {
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.replace_layers(
+        let _ = self.replace_layers(
             context_uri,
             current,
             Vec::new(),
             manual_queue,
             context_queue,
             loop_manual_only,
-        )
+        );
+        // When resuming a manual-looping session whose active track is already stored inside
+        // `manual_queue`, re-attach the cursor so clients highlight it without duplicating it.
+        if self.loop_manual_only
+            && let Some(cur) = &self.current
+            && let Some(idx) = self
+                .manual_queue
+                .iter()
+                .position(|tr| tracks_match_relink(tr, cur))
+        {
+            self.current_layer = QueueLayer::Manual;
+            self.manual_cursor = Some(idx);
+        }
+        self.summary()
     }
 
     /// Mirrors remote Connect queue state (preserving pre-existing Spotify `source: "queue"`
@@ -148,8 +172,9 @@ impl QueueBuilder {
         )
     }
 
-    /// Replaces active queue layers and resets transient local state (`current_layer`, `history`,
-    /// `dirty`) in one place so reset entry points cannot leave stale local flags behind.
+    /// Replaces active queue layers and resets transient local state (`current_layer`,
+    /// `manual_cursor`, `manual_resume_index`, `history`, `dirty`) in one place so reset entry
+    /// points cannot leave stale local flags behind.
     fn replace_layers(
         &mut self,
         context_uri: Option<ContextUri>,
@@ -165,6 +190,8 @@ impl QueueBuilder {
         self.external_queue = external_queue;
         self.manual_queue = manual_queue;
         self.context_queue = context_queue;
+        self.manual_cursor = None;
+        self.manual_resume_index = None;
         self.history.clear();
         self.loop_manual_only = loop_manual_only;
         self.dirty = false;
@@ -180,6 +207,7 @@ impl QueueBuilder {
             external_len: self.external_queue.len(),
             manual_len: self.manual_queue.len(),
             context_len: self.context_queue.len(),
+            manual_cursor: self.manual_cursor,
             loop_manual_only: self.loop_manual_only,
             dirty: self.dirty,
             can_undo: !self.undo_stack.is_empty(),
@@ -187,15 +215,16 @@ impl QueueBuilder {
         }
     }
 
-    /// Returns a paginated slice across the unified upcoming layers
-    /// (`ExternalQueue -> Manual -> Context`).
+    /// Returns a paginated slice across the unified queue layers (`ExternalQueue -> Manual -> Context`).
     pub fn slice(&self, offset: usize, limit: usize) -> QueueSlice {
         let total_len = self.upcoming_len();
+        let active_index = self.manual_cursor.map(|i| self.external_queue.len() + i);
         if offset >= total_len || limit == 0 {
             return QueueSlice {
                 revision: self.revision,
                 offset,
                 total_len,
+                active_index,
                 entries: Vec::new(),
             };
         }
@@ -215,6 +244,7 @@ impl QueueBuilder {
             revision: self.revision,
             offset,
             total_len,
+            active_index,
             entries,
         }
     }
@@ -259,6 +289,11 @@ impl QueueBuilder {
         self.loop_manual_only
     }
 
+    /// Returns the zero-based cursor inside `manual_queue` when playing in cursor mode.
+    pub fn manual_cursor(&self) -> Option<usize> {
+        self.manual_cursor
+    }
+
     /// Returns true when local edits have not yet been flushed to Spotify Connect.
     pub fn is_dirty(&self) -> bool {
         self.dirty
@@ -280,6 +315,8 @@ impl QueueBuilder {
         !self.manual_queue.is_empty()
             || self.current_layer == QueueLayer::Manual
             || self.loop_manual_only
+            || self.manual_cursor.is_some()
+            || self.manual_resume_index.is_some()
     }
 
     /// Replaces only `external_queue` when it changed, preserving `current`, `manual_queue`,
@@ -305,13 +342,17 @@ impl QueueBuilder {
         self.external_queue.len() + self.manual_queue.len() + self.context_queue.len()
     }
 
-    /// Inserts tracks at the front of `manual_queue` so they play immediately next.
+    /// Inserts tracks at the front of `manual_queue` (or immediately after the active manual
+    /// cursor) so they play immediately next.
     pub fn insert_next(&mut self, tracks: Vec<TrackSummary>) -> QueueSummary {
         if tracks.is_empty() {
             return self.summary();
         }
         self.push_undo();
-        self.manual_queue.splice(0..0, tracks);
+        let insert_at = self
+            .next_manual_slot()
+            .map_or(0, |slot| slot.min(self.manual_queue.len()));
+        self.manual_queue.splice(insert_at..insert_at, tracks);
         self.dirty = true;
         self.bump_revision();
         self.summary()
@@ -347,6 +388,8 @@ impl QueueBuilder {
 
         self.push_undo();
         let man_end = ext_len + self.manual_queue.len();
+        let old_cursor = self.manual_cursor;
+        let old_resume = self.manual_resume_index;
 
         let mut man_idx = ext_len;
         self.manual_queue.retain(|_| {
@@ -361,6 +404,27 @@ impl QueueBuilder {
             ctx_idx += 1;
             keep
         });
+
+        if self.manual_queue.is_empty() {
+            self.manual_cursor = None;
+            self.manual_resume_index = None;
+        } else if let Some(cur) = old_cursor {
+            let removed_before = (0..cur)
+                .filter(|&i| drop_set.contains(&(ext_len + i)))
+                .count();
+            if drop_set.contains(&(ext_len + cur)) {
+                self.manual_cursor = None;
+                self.manual_resume_index =
+                    Some((cur - removed_before).min(self.manual_queue.len()));
+            } else {
+                self.manual_cursor = Some(cur - removed_before);
+            }
+        } else if let Some(res) = old_resume {
+            let removed_before = (0..res)
+                .filter(|&i| drop_set.contains(&(ext_len + i)))
+                .count();
+            self.manual_resume_index = Some((res - removed_before).min(self.manual_queue.len()));
+        }
 
         self.dirty = true;
         self.bump_revision();
@@ -397,9 +461,10 @@ impl QueueBuilder {
         self.push_undo();
 
         let man_end = ext_len + self.manual_queue.len();
+        let src_is_manual = from < man_end;
         let dest_is_manual = to < man_end;
 
-        let item = if from < man_end {
+        let item = if src_is_manual {
             self.manual_queue.remove(from - ext_len)
         } else {
             self.context_queue.remove(from - man_end)
@@ -408,10 +473,61 @@ impl QueueBuilder {
         if dest_is_manual {
             let dst = to.saturating_sub(ext_len).min(self.manual_queue.len());
             self.manual_queue.insert(dst, item);
+            if src_is_manual {
+                let src = from - ext_len;
+                if let Some(cur) = self.manual_cursor {
+                    self.manual_cursor = Some(if cur == src {
+                        dst
+                    } else if src < cur && dst >= cur {
+                        cur - 1
+                    } else if src > cur && dst <= cur {
+                        cur + 1
+                    } else {
+                        cur
+                    });
+                } else if let Some(res) = self.manual_resume_index {
+                    let updated = if res == src {
+                        dst
+                    } else if src < res && dst >= res {
+                        res - 1
+                    } else if src > res && dst <= res {
+                        res + 1
+                    } else {
+                        res
+                    };
+                    self.manual_resume_index = Some(updated.min(self.manual_queue.len()));
+                }
+            } else if let Some(cur) = self.manual_cursor {
+                if dst <= cur {
+                    self.manual_cursor = Some(cur + 1);
+                }
+            } else if let Some(res) = self.manual_resume_index
+                && dst <= res
+            {
+                self.manual_resume_index = Some(res + 1);
+            }
         } else {
             let start = ext_len + self.manual_queue.len();
             let dst = to.saturating_sub(start).min(self.context_queue.len());
             self.context_queue.insert(dst, item);
+            if src_is_manual {
+                let src = from - ext_len;
+                if self.manual_queue.is_empty() {
+                    self.manual_cursor = None;
+                    self.manual_resume_index = None;
+                } else if let Some(cur) = self.manual_cursor {
+                    if cur == src {
+                        self.manual_cursor = None;
+                        self.manual_resume_index = Some(src.min(self.manual_queue.len()));
+                    } else if src < cur {
+                        self.manual_cursor = Some(cur - 1);
+                    }
+                } else if let Some(res) = self.manual_resume_index
+                    && src < res
+                {
+                    self.manual_resume_index = Some(res - 1);
+                }
+            }
         }
 
         self.dirty = true;
@@ -428,12 +544,34 @@ impl QueueBuilder {
         }
         let before_manual = self.manual_queue.clone();
         let before_context = self.context_queue.clone();
+        let before_cursor = self.manual_cursor;
+        let before_resume = self.manual_resume_index;
 
         for op in ops {
             self.apply_layered_op(op);
         }
 
         if self.manual_queue != before_manual || self.context_queue != before_context {
+            if self.manual_queue.is_empty() {
+                self.manual_cursor = None;
+                self.manual_resume_index = None;
+            } else if before_cursor.is_some() {
+                if let Some(cur) = &self.current
+                    && let Some(new_idx) = self
+                        .manual_queue
+                        .iter()
+                        .position(|tr| tracks_match_relink(tr, cur))
+                {
+                    self.manual_cursor = Some(new_idx);
+                    self.manual_resume_index = None;
+                } else {
+                    self.manual_cursor = None;
+                    self.manual_resume_index = Some(0);
+                }
+            } else if let Some(res) = before_resume {
+                self.manual_resume_index = Some(res.min(self.manual_queue.len()));
+            }
+
             let memento = QueueMemento {
                 context_uri: self.context_uri.clone(),
                 current: self.current.clone(),
@@ -441,6 +579,8 @@ impl QueueBuilder {
                 external_queue: self.external_queue.clone(),
                 manual_queue: before_manual,
                 context_queue: before_context,
+                manual_cursor: before_cursor,
+                manual_resume_index: before_resume,
                 history: self.history.clone(),
                 loop_manual_only: self.loop_manual_only,
             };
@@ -453,12 +593,32 @@ impl QueueBuilder {
     }
 
     /// Enables or disables looping scoped strictly to `manual_queue`.
+    ///
+    /// When enabled while already playing a popped `Manual` track, re-inserts `current` at the
+    /// front of `manual_queue` under cursor tracking so the full manual queue is visible. When
+    /// disabled mid-loop, keeps the cursor-tracked `manual_queue` visible until playback finishes
+    /// its remaining entries and advances into `context_queue`.
     pub fn set_loop_manual_only(&mut self, enabled: bool) -> QueueSummary {
         if self.loop_manual_only == enabled {
             return self.summary();
         }
         self.push_undo();
         self.loop_manual_only = enabled;
+        if enabled {
+            if self.current_layer == QueueLayer::Manual
+                && self.manual_cursor.is_none()
+                && let Some(cur) = self.current.clone()
+            {
+                self.manual_queue.insert(0, cur);
+                self.manual_cursor = Some(0);
+                self.manual_resume_index = None;
+            } else if let Some(res) = self.manual_resume_index
+                && res >= self.manual_queue.len()
+                && !self.manual_queue.is_empty()
+            {
+                self.manual_resume_index = Some(0);
+            }
+        }
         self.dirty = true;
         self.bump_revision();
         self.summary()
@@ -478,33 +638,34 @@ impl QueueBuilder {
     }
 
     /// Steps backward to the most recent track in `history`, pushing the current track back onto
-    /// the front of its originating layer.
+    /// the front of its originating layer unless it is already tracked in place by `manual_cursor`.
     pub fn step_prev(&mut self) -> Option<TrackSummary> {
         let prev = self.history.last().cloned()?;
         self.push_undo();
         self.history.pop();
 
-        if !prev.self_looped {
-            if prev.looped_to_manual_tail
-                && self
-                    .manual_queue
-                    .last()
-                    .is_some_and(|t| t.uri == prev.track.uri)
-            {
-                self.manual_queue.pop();
+        let current_in_manual_cursor =
+            self.current_layer == QueueLayer::Manual && self.manual_cursor.is_some();
+        if let Some(cur) = self.current.take()
+            && !current_in_manual_cursor
+        {
+            match self.current_layer {
+                QueueLayer::ExternalQueue => self.external_queue.insert(0, cur),
+                QueueLayer::Manual => self.manual_queue.insert(0, cur),
+                QueueLayer::Context => self.context_queue.insert(0, cur),
             }
+        }
 
-            if let Some(cur) = self.current.take() {
-                match self.current_layer {
-                    QueueLayer::ExternalQueue => self.external_queue.insert(0, cur),
-                    QueueLayer::Manual => self.manual_queue.insert(0, cur),
-                    QueueLayer::Context => self.context_queue.insert(0, cur),
-                }
-            }
+        if let Some(cleared) = prev.cleared_manual_queue {
+            self.manual_queue = cleared;
         }
 
         self.current = Some(prev.track.clone());
         self.current_layer = prev.layer;
+        self.manual_cursor = prev.manual_cursor.filter(|&i| i < self.manual_queue.len());
+        self.manual_resume_index = prev
+            .manual_resume_index
+            .map(|i| i.min(self.manual_queue.len()));
         self.dirty = true;
         self.bump_revision();
         Some(prev.track)
@@ -576,18 +737,18 @@ impl QueueBuilder {
             }
         }
 
-        if self.loop_manual_only {
-            let cycle = self.manual_loop_cycle();
-            if !cycle.is_empty() {
+        if let Some(slot) = self.next_manual_slot() {
+            let tail = self.manual_queue.get(slot..).unwrap_or(&[]);
+            if self.loop_manual_only && !self.manual_queue.is_empty() {
                 let target_len = max_len.min(MANUAL_LOOP_MATERIALIZE_CAP);
-                for tr in &self.manual_queue {
+                for tr in tail {
                     if out.len() >= target_len {
                         return out;
                     }
                     out.push(tr.clone());
                 }
                 while out.len() < target_len {
-                    for tr in &cycle {
+                    for tr in &self.manual_queue {
                         if out.len() >= target_len {
                             break;
                         }
@@ -596,6 +757,33 @@ impl QueueBuilder {
                 }
                 return out;
             }
+
+            for tr in tail {
+                if out.len() >= max_len {
+                    return out;
+                }
+                out.push(tr.clone());
+            }
+            for tr in &self.context_queue {
+                if out.len() >= max_len {
+                    return out;
+                }
+                out.push(tr.clone());
+            }
+            return out;
+        }
+
+        if self.loop_manual_only && !self.manual_queue.is_empty() {
+            let target_len = max_len.min(MANUAL_LOOP_MATERIALIZE_CAP);
+            while out.len() < target_len {
+                for tr in &self.manual_queue {
+                    if out.len() >= target_len {
+                        break;
+                    }
+                    out.push(tr.clone());
+                }
+            }
+            return out;
         }
 
         for tr in &self.manual_queue {
@@ -624,15 +812,16 @@ impl QueueBuilder {
     /// Returns the ordered list of local tracks (`current`, `manual_queue`, then `context_queue`)
     /// used by `Command::QueueSaveAsPlaylist`.
     ///
-    /// Excludes `external_queue` and emits `manual_queue` once without `loop_manual_only`
-    /// unrolling.
+    /// Excludes `external_queue` and emits `manual_queue` once in stable order without
+    /// `loop_manual_only` unrolling or duplicating `current` when `manual_cursor` is active.
     pub fn save_as_playlist_tracks(&self) -> Vec<TrackSummary> {
+        let current_in_manual = self.manual_cursor.is_some();
         let mut out = Vec::with_capacity(
-            usize::from(self.current.is_some())
+            usize::from(self.current.is_some() && !current_in_manual)
                 + self.manual_queue.len()
                 + self.context_queue.len(),
         );
-        if let Some(cur) = &self.current {
+        if !current_in_manual && let Some(cur) = &self.current {
             out.push(cur.clone());
         }
         out.extend(self.manual_queue.iter().cloned());
@@ -696,39 +885,111 @@ impl QueueBuilder {
         }
     }
 
+    fn next_manual_slot(&self) -> Option<usize> {
+        self.manual_cursor
+            .map(|idx| idx + 1)
+            .or(self.manual_resume_index)
+    }
+
     fn advance_internal(&mut self) -> Option<TrackSummary> {
         let outgoing = self.current.take();
         let outgoing_layer = self.current_layer;
-        let mut pushed_to_empty_manual = false;
-
-        if let Some(prev) = outgoing {
-            let mut looped_to_manual_tail = false;
-            if self.loop_manual_only && outgoing_layer == QueueLayer::Manual {
-                pushed_to_empty_manual = self.manual_queue.is_empty();
-                self.manual_queue.push(prev.clone());
-                looped_to_manual_tail = true;
-            }
-            self.push_history(HistoryItem {
-                layer: outgoing_layer,
-                track: prev,
-                looped_to_manual_tail,
-                self_looped: false,
-            });
-        }
+        let outgoing_cursor = self.manual_cursor.take();
+        let outgoing_resume = self.manual_resume_index.take();
+        let next_manual_slot = outgoing_cursor.map(|idx| idx + 1).or(outgoing_resume);
 
         if !self.external_queue.is_empty() {
+            if let Some(prev) = outgoing {
+                self.push_history(HistoryItem {
+                    layer: outgoing_layer,
+                    track: prev,
+                    manual_cursor: outgoing_cursor,
+                    manual_resume_index: outgoing_resume,
+                    cleared_manual_queue: None,
+                });
+            }
+            if let Some(slot) = next_manual_slot {
+                self.manual_resume_index = if slot < self.manual_queue.len() {
+                    Some(slot)
+                } else if self.loop_manual_only && !self.manual_queue.is_empty() {
+                    Some(0)
+                } else {
+                    Some(self.manual_queue.len())
+                };
+            }
             let next = self.external_queue.remove(0);
             self.current_layer = QueueLayer::ExternalQueue;
             self.current = Some(next.clone());
-            Some(next)
-        } else if !self.manual_queue.is_empty() {
-            let next = self.manual_queue.remove(0);
-            self.current_layer = QueueLayer::Manual;
-            self.current = Some(next.clone());
-            if pushed_to_empty_manual && let Some(last) = self.history.last_mut() {
-                last.looped_to_manual_tail = false;
-                last.self_looped = true;
+            return Some(next);
+        }
+
+        if let Some(slot) = next_manual_slot {
+            let resolved = if slot < self.manual_queue.len() {
+                Some(slot)
+            } else if self.loop_manual_only && !self.manual_queue.is_empty() {
+                Some(0)
+            } else {
+                None
+            };
+
+            if let Some(next_idx) = resolved {
+                if let Some(prev) = outgoing {
+                    self.push_history(HistoryItem {
+                        layer: outgoing_layer,
+                        track: prev,
+                        manual_cursor: outgoing_cursor,
+                        manual_resume_index: outgoing_resume,
+                        cleared_manual_queue: None,
+                    });
+                }
+                let next = self.manual_queue[next_idx].clone();
+                self.current_layer = QueueLayer::Manual;
+                self.manual_cursor = Some(next_idx);
+                self.current = Some(next.clone());
+                return Some(next);
             }
+
+            // A non-looping cursor-mode manual queue has run out; clear it and continue to context.
+            let cleared =
+                (!self.manual_queue.is_empty()).then(|| std::mem::take(&mut self.manual_queue));
+            if let Some(prev) = outgoing {
+                self.push_history(HistoryItem {
+                    layer: outgoing_layer,
+                    track: prev,
+                    manual_cursor: outgoing_cursor,
+                    manual_resume_index: outgoing_resume,
+                    cleared_manual_queue: cleared,
+                });
+            }
+            if !self.context_queue.is_empty() {
+                let next = self.context_queue.remove(0);
+                self.current_layer = QueueLayer::Context;
+                self.current = Some(next.clone());
+                return Some(next);
+            }
+            self.current = None;
+            return None;
+        }
+
+        if let Some(prev) = outgoing {
+            self.push_history(HistoryItem {
+                layer: outgoing_layer,
+                track: prev,
+                manual_cursor: outgoing_cursor,
+                manual_resume_index: outgoing_resume,
+                cleared_manual_queue: None,
+            });
+        }
+
+        if !self.manual_queue.is_empty() {
+            self.current_layer = QueueLayer::Manual;
+            let next = if self.loop_manual_only {
+                self.manual_cursor = Some(0);
+                self.manual_queue[0].clone()
+            } else {
+                self.manual_queue.remove(0)
+            };
+            self.current = Some(next.clone());
             Some(next)
         } else if !self.context_queue.is_empty() {
             let next = self.context_queue.remove(0);
@@ -745,24 +1006,19 @@ impl QueueBuilder {
         if let Some(tr) = self.external_queue.first() {
             return Some(tr);
         }
+        if let Some(slot) = self.next_manual_slot() {
+            if let Some(tr) = self.manual_queue.get(slot) {
+                return Some(tr);
+            }
+            if self.loop_manual_only {
+                return self.manual_queue.first();
+            }
+            return self.context_queue.first();
+        }
         if let Some(tr) = self.manual_queue.first() {
             return Some(tr);
         }
-        if self.loop_manual_only && self.current_layer == QueueLayer::Manual {
-            return self.current.as_ref();
-        }
         self.context_queue.first()
-    }
-
-    fn manual_loop_cycle(&self) -> Vec<TrackSummary> {
-        let mut cycle = Vec::with_capacity(self.manual_queue.len() + 1);
-        if self.current_layer == QueueLayer::Manual
-            && let Some(cur) = &self.current
-        {
-            cycle.push(cur.clone());
-        }
-        cycle.extend(self.manual_queue.iter().cloned());
-        cycle
     }
 
     fn entry_at(&self, index: usize) -> Option<(QueueLayer, &TrackSummary)> {
@@ -815,6 +1071,8 @@ impl QueueBuilder {
             external_queue: self.external_queue.clone(),
             manual_queue: self.manual_queue.clone(),
             context_queue: self.context_queue.clone(),
+            manual_cursor: self.manual_cursor,
+            manual_resume_index: self.manual_resume_index,
             history: self.history.clone(),
             loop_manual_only: self.loop_manual_only,
         }
@@ -827,6 +1085,8 @@ impl QueueBuilder {
         self.external_queue = memento.external_queue;
         self.manual_queue = memento.manual_queue;
         self.context_queue = memento.context_queue;
+        self.manual_cursor = memento.manual_cursor;
+        self.manual_resume_index = memento.manual_resume_index;
         self.history = memento.history;
         self.loop_manual_only = memento.loop_manual_only;
     }
