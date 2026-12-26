@@ -686,4 +686,128 @@ mod tests {
         mgr.remove(sid).unwrap();
         assert!(mgr.is_empty());
     }
+    #[test]
+    fn queue_builder_manual_loop_step_prev_round_trip_without_duplication() {
+        // Two-track manual loop round trip.
+        let mut qb = QueueBuilder::new();
+        qb.load_context(
+            Some(ContextUri::from("spotify:playlist:p_loop")),
+            Some(simple("c0", "Artist C")),
+            vec![simple("c1", "Artist C")],
+        );
+        qb.append(vec![simple("m1", "Artist M"), simple("m2", "Artist M")]);
+        qb.set_loop_manual_only(true);
+
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m2");
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m2"]
+        );
+
+        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:m2");
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m1"]
+        );
+
+        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:m1");
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m2"]
+        );
+
+        assert_eq!(qb.step_prev().unwrap().uri.as_str(), "spotify:track:c0");
+        assert_eq!(
+            qb.manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m1", "spotify:track:m2"]
+        );
+
+        // Single-track manual loop round trip.
+        let mut single = QueueBuilder::new();
+        single.load_context(None, Some(simple("s0", "Artist C")), vec![]);
+        single.append(vec![simple("only", "Artist M")]);
+        single.set_loop_manual_only(true);
+
+        assert_eq!(
+            single.advance_next().unwrap().uri.as_str(),
+            "spotify:track:only"
+        );
+        assert!(single.manual_queue().is_empty());
+
+        for _ in 0..3 {
+            assert_eq!(
+                single.advance_next().unwrap().uri.as_str(),
+                "spotify:track:only"
+            );
+            assert!(single.manual_queue().is_empty());
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                single.step_prev().unwrap().uri.as_str(),
+                "spotify:track:only"
+            );
+            assert!(single.manual_queue().is_empty());
+        }
+        assert_eq!(single.step_prev().unwrap().uri.as_str(), "spotify:track:s0");
+        assert_eq!(
+            single
+                .manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:only"]
+        );
+
+        // Single-track manual loop when external_queue intercepts the next slot.
+        let mut with_ext = QueueBuilder::new();
+        with_ext.sync_from_remote(None, Some(simple("m_only", "Artist M")), vec![], vec![]);
+        with_ext.append(vec![simple("m_only", "Artist M")]);
+        with_ext.set_loop_manual_only(true);
+        assert_eq!(
+            with_ext.advance_next().unwrap().uri.as_str(),
+            "spotify:track:m_only"
+        );
+        with_ext.sync_external_only(vec![simple("e1", "Artist E")]);
+        assert!(with_ext.has_local_layering());
+        assert_eq!(
+            with_ext.advance_next().unwrap().uri.as_str(),
+            "spotify:track:e1"
+        );
+        assert_eq!(
+            with_ext
+                .manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m_only"]
+        );
+        assert_eq!(
+            with_ext.step_prev().unwrap().uri.as_str(),
+            "spotify:track:m_only"
+        );
+        assert!(with_ext.manual_queue().is_empty());
+        assert_eq!(
+            with_ext
+                .external_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:e1"]
+        );
+    }
+
 }

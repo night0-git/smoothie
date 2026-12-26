@@ -26,6 +26,12 @@ const MAX_HISTORY_LEN: usize = 200;
 struct HistoryItem {
     layer: QueueLayer,
     track: TrackSummary,
+    /// True when advancing appended a copy of `track` to the tail of `manual_queue` under
+    /// `loop_manual_only` (and it was not immediately popped back as `current`).
+    looped_to_manual_tail: bool,
+    /// True when a single-track `manual_queue` loop immediately popped the pushed track back as
+    /// `current`, so stepping backward must not re-insert `current` onto `manual_queue`.
+    self_looped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,11 +443,22 @@ impl QueueBuilder {
         self.push_undo();
         self.history.pop();
 
-        if let Some(cur) = self.current.take() {
-            match self.current_layer {
-                QueueLayer::ExternalQueue => self.external_queue.insert(0, cur),
-                QueueLayer::Manual => self.manual_queue.insert(0, cur),
-                QueueLayer::Context => self.context_queue.insert(0, cur),
+        if !prev.self_looped {
+            if prev.looped_to_manual_tail
+                && self
+                    .manual_queue
+                    .last()
+                    .is_some_and(|t| t.uri == prev.track.uri)
+            {
+                self.manual_queue.pop();
+            }
+
+            if let Some(cur) = self.current.take() {
+                match self.current_layer {
+                    QueueLayer::ExternalQueue => self.external_queue.insert(0, cur),
+                    QueueLayer::Manual => self.manual_queue.insert(0, cur),
+                    QueueLayer::Context => self.context_queue.insert(0, cur),
+                }
             }
         }
 
@@ -641,11 +658,20 @@ impl QueueBuilder {
     fn advance_internal(&mut self) -> Option<TrackSummary> {
         let outgoing = self.current.take();
         let outgoing_layer = self.current_layer;
+        let mut pushed_to_empty_manual = false;
 
         if let Some(prev) = outgoing {
+            let mut looped_to_manual_tail = false;
+            if self.loop_manual_only && outgoing_layer == QueueLayer::Manual {
+                pushed_to_empty_manual = self.manual_queue.is_empty();
+                self.manual_queue.push(prev.clone());
+                looped_to_manual_tail = true;
+            }
             self.push_history(HistoryItem {
                 layer: outgoing_layer,
-                track: prev.clone(),
+                track: prev,
+                looped_to_manual_tail,
+                self_looped: false,
             });
             if self.loop_manual_only && outgoing_layer == QueueLayer::Manual {
                 self.manual_queue.push(prev);
@@ -661,6 +687,10 @@ impl QueueBuilder {
             let next = self.manual_queue.remove(0);
             self.current_layer = QueueLayer::Manual;
             self.current = Some(next.clone());
+            if pushed_to_empty_manual && let Some(last) = self.history.last_mut() {
+                last.looped_to_manual_tail = false;
+                last.self_looped = true;
+            }
             Some(next)
         } else if !self.context_queue.is_empty() {
             let next = self.context_queue.remove(0);
