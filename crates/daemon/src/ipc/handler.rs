@@ -397,7 +397,8 @@ where
         let started = std::time::Instant::now();
         let (mut reply_seq, res, should_shutdown) = self.handle_command(cmd).await;
         if is_clear_external && was_local_active {
-            self.drain_clear_external_backend_events(backend_rx, backend_open)
+            let lagged = self
+                .drain_clear_external_backend_events(backend_rx, backend_open)
                 .await;
             reply_seq = self.current_seq();
         }
@@ -894,11 +895,14 @@ where
     /// Discards transient playback, volume, track, and queue events buffered in `backend_rx`
     /// while `Command::QueueClearExternal` muted and skipped through Spotify's server-side queue,
     /// while still forwarding critical backend lifecycle events.
+    ///
+    /// Returns `true` if `backend_rx` lagged while draining so the caller can request a fresh
+    /// playback snapshot.
     async fn drain_clear_external_backend_events(
         &mut self,
         backend_rx: &mut broadcast::Receiver<BackendEvent>,
         backend_open: &mut bool,
-    ) {
+    ) -> bool {
         if !*backend_open {
             return;
         }
@@ -908,7 +912,8 @@ where
                     BackendEvent::Expired
                     | BackendEvent::Disconnected { .. }
                     | BackendEvent::AuthState { .. }
-                    | BackendEvent::Ready { .. } => {
+                    | BackendEvent::Ready { .. }
+                    | BackendEvent::DeviceChanged { .. } => {
                         self.on_backend_event(ev).await;
                     }
                     BackendEvent::DeviceChanged { .. }
@@ -924,6 +929,7 @@ where
                 },
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    lagged = true;
                     tracing::warn!(
                         target: "daemon::ipc",
                         skipped,
@@ -937,6 +943,7 @@ where
                 }
             }
         }
+        lagged
     }
 
     pub(crate) fn handle_extras_msg(&mut self, msg: crate::extras::ExtrasMsg) {

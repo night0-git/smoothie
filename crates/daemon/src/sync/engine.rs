@@ -27,6 +27,10 @@ const SOLOIST_EXPIRY_WARNING_DAYS: i32 = 14;
 /// is reconciled without flushing queue edits made after the skip was sent.
 const CLEAN_SKIP_GRACE: Duration = Duration::from_secs(3);
 
+/// Bounded timeout waiting for Soloist to confirm restored volume and pause state
+/// after draining external queue entries.
+const RESTORE_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Deterministic Connect sync engine coordinating `PlaybackBackend`, `NetClient`, and `QueueBuilder`.
 pub struct SyncEngine<B, N> {
     backend: B,
@@ -1300,10 +1304,6 @@ where
                     .await?;
                 self.wait_for_track_match(&mut rx, &target_uri).await?;
             }
-
-            if !was_playing {
-                self.backend.pause().await?;
-            }
             Ok(())
         }
         .await;
@@ -1314,6 +1314,64 @@ where
 
         match drain_result {
             Ok(()) => {
+                // Subscribe before issuing restore commands so confirmation events cannot race.
+                let mut restore_rx = self.backend.subscribe();
+                if !was_playing {
+                    let _ = self.backend.pause().await;
+                }
+                if saved_volume > 0 {
+                    let _ = self.backend.set_volume(saved_volume).await;
+                }
+
+                let mut need_volume = saved_volume > 0;
+                let mut need_pause = !was_playing;
+                if need_volume || need_pause {
+                    let _ = tokio::time::timeout(
+                        RESTORE_SETTLE_TIMEOUT.min(self.cfg.confirm_timeout),
+                        async {
+                            while need_volume || need_pause {
+                                match restore_rx.recv().await {
+                                    Ok(BackendEvent::VolumeChanged(v)) if v == saved_volume => {
+                                        need_volume = false;
+                                    }
+                                    Ok(BackendEvent::PlaybackStatusChanged(
+                                        PlaybackStatus::Paused,
+                                    )) => {
+                                        need_pause = false;
+                                    }
+                                    Ok(BackendEvent::PlaybackState(s)) if s.is_active => {
+                                        if s.volume_pct == saved_volume {
+                                            need_volume = false;
+                                        }
+                                        if s.status == PlaybackStatus::Paused {
+                                            need_pause = false;
+                                        }
+                                    }
+                                    Ok(
+                                        BackendEvent::DeviceChanged { is_active: false }
+                                        | BackendEvent::Expired
+                                        | BackendEvent::Disconnected { .. },
+                                    )
+                                    | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                        break;
+                                    }
+                                    Ok(_)
+                                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        continue;
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                }
+
+                self.playback.volume_pct = saved_volume;
+                if let Some(dev) = self.playback.active_device.as_mut()
+                    && dev.is_local
+                {
+                    dev.volume_pct = Some(saved_volume);
+                }
                 if let Some(item) = saved_item {
                     self.playback.item = Some(item);
                 }
@@ -1322,6 +1380,7 @@ where
                 } else {
                     PlaybackStatus::Paused
                 };
+                self.playback.position = Some(self.anchor_now(saved_pos_ms));
                 self.queue.clear_external();
                 self.queue.mark_clean();
                 self.emit_playback_changed();
@@ -1481,6 +1540,9 @@ where
             loop {
                 match rx.recv().await {
                     Ok(e @ BackendEvent::TrackChanged(_)) => return Ok(e),
+                    Ok(BackendEvent::DeviceChanged { is_active: false }) => {
+                        return Err(SyncError::NotLocalActive);
+                    }
                     Ok(BackendEvent::Expired) => {
                         return Err(SyncError::Playback(crate::playback::PlaybackError::Expired));
                     }
@@ -1531,6 +1593,9 @@ where
                         {
                             return Ok(tr);
                         }
+                    }
+                    Ok(BackendEvent::DeviceChanged { is_active: false }) => {
+                        return Err(SyncError::NotLocalActive);
                     }
                     Ok(BackendEvent::Expired) => {
                         return Err(SyncError::Playback(crate::playback::PlaybackError::Expired));
