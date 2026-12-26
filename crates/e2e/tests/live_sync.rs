@@ -458,7 +458,20 @@ async fn transfer_to_remote_and_claim_local() {
                 );
             }
 
-            session.req_ack(Command::ClaimLocal).await;
+            // Respect the daemon's 1.5s transfer cooldown if Spotify Connect confirmed
+            // the outbound transfer faster than the cooldown window.
+            let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                match session.req_result(Command::ClaimLocal).await {
+                    Ok(ResponseData::Ack) => break,
+                    Err(smoothie_protocol::ClientError::Daemon(
+                        smoothie_protocol::IpcError::TransferInFlight,
+                    )) if tokio::time::Instant::now() < claim_deadline => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    other => panic!("unexpected ClaimLocal response: {other:?}"),
+                }
+            }
 
             session
                 .wait_synced_playback(
@@ -498,7 +511,20 @@ async fn transfer_to_remote_and_claim_local() {
                 .await;
 
             session.req_ack(Command::ReconcileNow).await;
-            session.req_ack(Command::ClaimLocal).await;
+            // Respect the daemon's 1.5s transfer cooldown if Spotify Connect confirmed
+            // the outbound transfer faster than the cooldown window.
+            let claim_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                match session.req_result(Command::ClaimLocal).await {
+                    Ok(ResponseData::Ack) => break,
+                    Err(smoothie_protocol::ClientError::Daemon(
+                        smoothie_protocol::IpcError::TransferInFlight,
+                    )) if tokio::time::Instant::now() < claim_deadline => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    other => panic!("unexpected ClaimLocal response: {other:?}"),
+                }
+            }
 
             session
                 .truth

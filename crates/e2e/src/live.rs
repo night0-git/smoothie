@@ -2120,6 +2120,11 @@ impl LiveSession {
     /// blast audio through host speakers.
     pub async fn start_muted_playback(&mut self, uris: &[String]) {
         self.ensure_local_active().await;
+        let first_uri = uris.first().cloned();
+        let first_isrc = match &first_uri {
+            Some(uri) => self.truth.get_track_isrc(uri).await,
+            None => None,
+        };
         let track_uris: Vec<TrackUri> = uris.iter().cloned().map(TrackUri::from).collect();
         self.req_ack(Command::PlayTracks {
             uris: track_uris,
@@ -2132,12 +2137,32 @@ impl LiveSession {
         let truth = self
             .wait_synced_playback(
                 Duration::from_secs(12),
-                "local soloist active",
+                "local soloist active on requested track",
                 |s| {
+                    let track_ok = first_uri.as_deref().is_none_or(|exp| {
+                        s.playback.item.as_ref().is_some_and(|item| {
+                            item.uri.as_str() == exp
+                                || item
+                                    .linked_from_uri
+                                    .as_ref()
+                                    .is_some_and(|u| u.as_str() == exp)
+                                || first_isrc.as_deref().is_some_and(|isrc| {
+                                    item.isrc
+                                        .as_deref()
+                                        .is_some_and(|got| got.eq_ignore_ascii_case(isrc))
+                                })
+                        })
+                    });
                     s.sync_state == SyncState::LocalActive
                         && s.playback.status == PlaybackStatus::Playing
+                        && track_ok
                 },
-                |pb| pb.device_id.as_deref() == Some(local_id.as_str()) && pb.is_playing,
+                |pb| {
+                    let track_ok = first_uri
+                        .as_deref()
+                        .is_none_or(|exp| pb.matches_track_or_isrc(exp, first_isrc.as_deref()));
+                    pb.device_id.as_deref() == Some(local_id.as_str()) && pb.is_playing && track_ok
+                },
             )
             .await;
         self.last_truth_non_linear = truth.shuffle_state || truth.repeat_state != RepeatMode::Off;
