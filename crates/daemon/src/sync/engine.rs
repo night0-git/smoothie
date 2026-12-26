@@ -289,6 +289,30 @@ where
                 }
             }
             BackendEvent::PlaybackState(snap) => {
+                let has_remote_device = self
+                    .playback
+                    .active_device
+                    .as_ref()
+                    .is_some_and(|d| !d.is_local);
+
+                if !snap.is_active && self.sync_state == SyncState::RemoteActive {
+                    // RemoteActive already holds authoritative remote state; ignore inactive local
+                    // Soloist pushes so local mixer volume and default shuffle/repeat cannot clobber it.
+                    self.playback.is_local_active = false;
+                    if self.playback.active_device_id() == self.backend.device_id().as_ref() {
+                        self.playback.active_device = None;
+                    }
+                    tracing::debug!(
+                        target: "daemon::sync",
+                        status = ?snap.status,
+                        volume = snap.volume_pct,
+                        shuffle = snap.shuffle,
+                        repeat = ?snap.repeat,
+                        "ignoring inactive playback_state while RemoteActive"
+                    );
+                    return;
+                }
+
                 let prev_shuffle = self.playback.shuffle;
                 let prev_repeat = self.playback.repeat;
                 self.playback.status = snap.status;
@@ -296,9 +320,11 @@ where
                 self.playback.context_uri = snap.context_uri;
                 self.playback.item = self.preserve_track_metadata(snap.item);
                 self.playback.position = snap.position;
-                self.playback.volume_pct = snap.volume_pct;
-                self.playback.shuffle = snap.shuffle;
-                self.playback.repeat = snap.repeat;
+                if snap.is_active || !has_remote_device {
+                    self.playback.volume_pct = snap.volume_pct;
+                    self.playback.shuffle = snap.shuffle;
+                    self.playback.repeat = snap.repeat;
+                }
 
                 tracing::debug!(
                     target: "daemon::sync",
@@ -422,6 +448,15 @@ where
                 self.emit_playback_changed();
             }
             BackendEvent::VolumeChanged(vol) => {
+                if !self.playback.is_local_active {
+                    tracing::debug!(
+                        target: "daemon::sync",
+                        volume = vol,
+                        sync_state = ?self.sync_state,
+                        "ignoring local volume_changed while local backend is inactive"
+                    );
+                    return;
+                }
                 self.playback.volume_pct = vol;
                 if let Some(dev) = self.playback.active_device.as_mut() {
                     dev.volume_pct = Some(vol);

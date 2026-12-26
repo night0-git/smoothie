@@ -1373,4 +1373,71 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn inactive_soloist_push_preserves_remote_volume_and_shuffle() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("remote-phone"),
+                name: "Phone".to_owned(),
+                device_type: "Smartphone".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(60),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 10_000,
+            timestamp_ms: 0,
+            shuffle: true,
+            repeat: RepeatMode::Off,
+            context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+            item: Some(mk_track("t1")),
+        });
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert_eq!(engine.playback_state().volume_pct, 60);
+        assert_eq!(
+            engine
+                .playback_state()
+                .active_device
+                .as_ref()
+                .and_then(|d| d.volume_pct),
+            Some(60)
+        );
+        assert!(engine.playback_state().shuffle);
+
+        // Inactive Soloist pushes its own local volume and shuffle; neither may clobber remote state.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+                item: Some(mk_track("t1")),
+                position: None,
+                volume_pct: 75,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        engine
+            .on_backend_event(BackendEvent::VolumeChanged(75))
+            .await;
+
+        let pb = engine.playback_state();
+        let dev_vol = pb.active_device.as_ref().and_then(|d| d.volume_pct);
+        assert!(
+            pb.volume_pct == 60 && dev_vol == Some(60) && pb.shuffle,
+            "inactive local pushes clobbered remote state: playback.volume_pct={}, active_device.volume_pct={:?}, shuffle={}",
+            pb.volume_pct,
+            dev_vol,
+            pb.shuffle
+        );
+    }
+
 }

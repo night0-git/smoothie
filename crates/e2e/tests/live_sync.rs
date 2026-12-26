@@ -443,6 +443,21 @@ async fn transfer_to_remote_and_claim_local() {
                 )
                 .await;
 
+            // While RemoteActive, reported volume must reflect the remote device rather than the
+            // muted local Soloist backend.
+            let remote_snap = session.snapshot().await;
+            if let Some(dev_vol) = remote_snap
+                .playback
+                .active_device
+                .as_ref()
+                .and_then(|d| d.volume_pct)
+            {
+                assert_eq!(
+                    remote_snap.playback.volume_pct, dev_vol,
+                    "RemoteActive playback volume_pct must match active remote device volume"
+                );
+            }
+
             session.req_ack(Command::ClaimLocal).await;
 
             session
