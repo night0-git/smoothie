@@ -23,14 +23,23 @@ use crate::cli::{
 use crate::doctor::{DoctorOptions, DoctorStage, run_doctor};
 use crate::format::{print_event, print_response, print_welcome_snapshot};
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     if let Err(err) = preload_from_env_arg() {
         eprintln!("smoothie-ctl: {err}");
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse();
-    match run(cli).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("smoothie-ctl: failed to start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("smoothie-ctl: {err}");
@@ -90,7 +99,8 @@ fn load_env_file(path: &std::path::Path) -> Result<(), String> {
         if key.is_empty() || val.is_empty() {
             continue;
         }
-        // SAFETY: Called once at process startup before Cli::parse() or spawning tasks.
+        // SAFETY: Called once at process startup before Cli::parse(), constructing the Tokio
+        // runtime, or spawning any background threads.
         unsafe {
             std::env::set_var(key, val);
         }
