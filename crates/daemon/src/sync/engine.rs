@@ -1046,13 +1046,17 @@ where
                 if let Err(err) = self.net.pause(target.as_ref()).await {
                     if is_device_not_found(&err) {
                         self.handle_device_not_found(target.as_ref()).await;
+                    } else if is_restriction_violated(&err) {
+                        let _ = self.reconcile_now().await;
                     }
                     return Err(err.into());
                 }
-                let projected = self.projected_position_ms();
-                self.playback.status = PlaybackStatus::Paused;
-                self.playback.position = Some(self.anchor_now(projected));
-                self.emit_playback_changed();
+                if self.sync_state == SyncState::RemoteActive && self.playback.item.is_some() {
+                    let projected = self.projected_position_ms();
+                    self.playback.status = PlaybackStatus::Paused;
+                    self.playback.position = Some(self.anchor_now(projected));
+                    self.emit_playback_changed();
+                }
             }
         }
         Ok(())
@@ -1066,13 +1070,17 @@ where
                 if let Err(err) = self.net.resume(target.as_ref()).await {
                     if is_device_not_found(&err) {
                         self.handle_device_not_found(target.as_ref()).await;
+                    } else if is_restriction_violated(&err) {
+                        let _ = self.reconcile_now().await;
                     }
                     return Err(err.into());
                 }
-                let projected = self.projected_position_ms();
-                self.playback.status = PlaybackStatus::Playing;
-                self.playback.position = Some(self.anchor_now(projected));
-                self.emit_playback_changed();
+                if self.sync_state == SyncState::RemoteActive && self.playback.item.is_some() {
+                    let projected = self.projected_position_ms();
+                    self.playback.status = PlaybackStatus::Playing;
+                    self.playback.position = Some(self.anchor_now(projected));
+                    self.emit_playback_changed();
+                }
             }
         }
         Ok(())
@@ -1690,7 +1698,15 @@ where
         let route = if self.sync_state == SyncState::LocalActive {
             TransportRoute::Local
         } else {
-            TransportRoute::Remote(self.preferred_playback_device_id())
+            // Only target a known remote active device; never fall back to an inactive local
+            // Soloist device_id on control-only transport commands (pause/resume/skip/etc.).
+            TransportRoute::Remote(
+                self.playback
+                    .active_device
+                    .as_ref()
+                    .filter(|d| !d.is_local)
+                    .map(|d| d.id.clone()),
+            )
         };
         tracing::debug!(
             target: "daemon::sync",
@@ -1956,6 +1972,17 @@ enum TransportRoute {
 /// `DEVICE_NOT_FOUND` or `NO_ACTIVE_DEVICE`), indicating the targeted device is gone or inactive.
 fn is_device_not_found(err: &NetError) -> bool {
     matches!(err, NetError::Api { status: 404, .. })
+}
+
+/// Returns true when Spotify rejected a player transport command with HTTP 403
+/// `Restriction violated` (e.g., pausing an already-paused/idle device), indicating local
+/// playback status has drifted from Spotify's actual state.
+fn is_restriction_violated(err: &NetError) -> bool {
+    matches!(
+        err,
+        NetError::Api { status: 403, message }
+            if message.to_ascii_lowercase().contains("restriction violated")
+    )
 }
 
 fn split_backend_queue(

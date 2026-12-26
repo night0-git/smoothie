@@ -2975,4 +2975,77 @@ mod tests {
         assert!(engine.playback_state().shuffle);
         assert_eq!(engine.playback_state().repeat, RepeatMode::Context);
     }
+
+    #[tokio::test]
+    async fn detached_resume_does_not_fabricate_playing_and_403_restriction_reconciles() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net.clone(), SyncConfig::default(), None, ev_tx);
+
+        // Local Soloist is logged in and registered, but engine is Detached/Idle with no item.
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+        assert_eq!(engine.playback_state().status, PlaybackStatus::Idle);
+
+        // Toggle/resume while Detached must NOT target inactive local device_id and must NOT
+        // optimistically flip status to Playing.
+        engine.toggle_play().await.unwrap();
+        assert_eq!(net.state.lock().unwrap().resumes, vec![None]);
+        assert_eq!(engine.playback_state().status, PlaybackStatus::Idle);
+        assert!(net.state.lock().unwrap().pauses.is_empty());
+
+        // Subsequent toggle still sends resume (never wedges sending pause -> 403).
+        engine.toggle_play().await.unwrap();
+        assert_eq!(net.state.lock().unwrap().resumes.len(), 2);
+        assert!(net.state.lock().unwrap().pauses.is_empty());
+
+        // While RemoteActive with a stale Playing status, HTTP 403 Restriction violated on pause
+        // triggers reconciliation so status self-heals to Spotify's actual Paused state.
+        let phone = DeviceInfo {
+            id: DeviceId::from("phone-dev"),
+            name: "Phone".to_owned(),
+            device_type: "Smartphone".to_owned(),
+            is_active: true,
+            is_local: false,
+            is_restricted: false,
+            volume_pct: Some(50),
+            supports_volume: Some(true),
+        };
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            is_playing: true,
+            progress_ms: 5_000,
+            timestamp_ms: 1_700_000_000_000,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            context_uri: None,
+            item: Some(mk_track("t1")),
+            device: Some(phone.clone()),
+        });
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert_eq!(engine.playback_state().status, PlaybackStatus::Playing);
+
+        // Phone was paused externally; Spotify returns 403 Restriction violated on pause and
+        // GET /me/player now reports is_playing: false.
+        {
+            let mut st = net.state.lock().unwrap();
+            st.pause_err_queue.push_back((
+                403,
+                r#"{"error":{"status":403,"message":"Player command failed: Restriction violated","reason":"UNKNOWN"}}"#.to_owned(),
+            ));
+            st.remote_playback.as_mut().unwrap().is_playing = false;
+        }
+        let err = engine.toggle_play().await.unwrap_err();
+        assert!(matches!(
+            err,
+            SyncError::Net(NetError::Api { status: 403, .. })
+        ));
+        assert_eq!(engine.playback_state().status, PlaybackStatus::Paused);
+    }
 }
