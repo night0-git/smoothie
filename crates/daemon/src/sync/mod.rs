@@ -61,6 +61,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockBackendState {
         device_id: Option<DeviceId>,
+        connected: bool,
+        registered: bool,
         activates: usize,
         fail_next_activate: bool,
         pauses: usize,
@@ -84,6 +86,8 @@ mod tests {
             Self {
                 state: Arc::new(Mutex::new(MockBackendState {
                     device_id: Some(DeviceId::from(device_id)),
+                    connected: true,
+                    registered: true,
                     ..Default::default()
                 })),
                 event_tx,
@@ -109,7 +113,11 @@ mod tests {
         }
 
         fn is_connected(&self) -> bool {
-            true
+            self.state.lock().unwrap().connected
+        }
+
+        fn is_registered(&self) -> bool {
+            self.state.lock().unwrap().registered
         }
 
         fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
@@ -2046,6 +2054,87 @@ mod tests {
             .await;
         assert!(backend2.state.lock().unwrap().shuffles.is_empty());
         assert!(backend2.state.lock().unwrap().repeats.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnected_backend_blocks_local_reconcile_claim_and_clears_playback_on_detach() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig {
+                transfer_cooldown: Duration::ZERO,
+                ..Default::default()
+            },
+            None,
+            ev_tx,
+        );
+
+        // 1. Detach from LocalActive resets status/position and emits PlaybackChanged.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_1")),
+                item: Some(mk_track("t1")),
+                position: Some(PositionAnchor {
+                    position_ms: 15_000,
+                    timestamp_ms: now_epoch_ms(),
+                    speed: 1.0,
+                }),
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::LocalActive);
+        let _ = drain_events(&mut ev_rx);
+
+        backend.state.lock().unwrap().connected = false;
+        engine
+            .on_backend_event(BackendEvent::Disconnected {
+                reason: "ws closed".to_owned(),
+            })
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+        assert_eq!(engine.playback_state().status, PlaybackStatus::Idle);
+        assert!(engine.playback_state().position.is_none());
+        assert!(engine.playback_state().active_device.is_none());
+        assert!(drain_events(&mut ev_rx).iter().any(|e| matches!(
+            e,
+            Event::PlaybackChanged(pb) if pb.status == PlaybackStatus::Idle && pb.position.is_none()
+        )));
+
+        // 2. Reconcile while disconnected must NOT claim LocalActive even if device ID matches.
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("local-dev"),
+                name: "Smoothie".to_owned(),
+                device_type: "Computer".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(50),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 5_000,
+            timestamp_ms: 0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            context_uri: None,
+            item: Some(mk_track("t1")),
+        });
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert!(!engine.playback_state().is_local_active);
+
+        // 3. Synthetic/null-context claim_local while disconnected returns LocalDeviceUnavailable.
+        let claim_err = engine.claim_local().await;
+        assert!(matches!(claim_err, Err(SyncError::LocalDeviceUnavailable)));
+        assert!(net.state.lock().unwrap().play_uris_calls.is_empty());
     }
 
 }

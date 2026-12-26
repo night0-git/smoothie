@@ -736,10 +736,10 @@ where
             }
             Some(r) => {
                 let local_id = self.backend.device_id();
-                let is_local = r
-                    .device
-                    .as_ref()
-                    .is_some_and(|d| local_id.as_ref() == Some(&d.id));
+                let is_local = self.backend.is_connected()
+                    && r.device
+                        .as_ref()
+                        .is_some_and(|d| local_id.as_ref() == Some(&d.id));
                 self.playback.status = if r.is_playing {
                     PlaybackStatus::Playing
                 } else {
@@ -1202,6 +1202,9 @@ where
     }
 
     async fn claim_synthetic_webapi_context(&mut self) -> Result<(), SyncError> {
+        if !self.backend.is_connected() {
+            return Err(SyncError::LocalDeviceUnavailable);
+        }
         let local_id = self
             .backend
             .device_id()
@@ -1556,6 +1559,8 @@ where
             {
                 self.playback.active_device = None;
             }
+            self.playback.status = PlaybackStatus::Idle;
+            self.playback.position = None;
             self.set_sync_state(SyncState::Detached);
         }
     }
