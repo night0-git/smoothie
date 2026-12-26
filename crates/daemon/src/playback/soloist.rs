@@ -184,21 +184,21 @@ fn render_soloist_prefs(existing: &str, quality: AudioQuality, normalize: bool) 
     out
 }
 
-struct SoloistRuntime {
-    data_dir: Option<PathBuf>,
-    device_id: RwLock<Option<DeviceId>>,
-    expires_in_days: RwLock<Option<i32>>,
-    connected: AtomicBool,
+pub(crate) struct SoloistRuntime {
+    pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) device_id: RwLock<Option<DeviceId>>,
+    pub(crate) expires_in_days: RwLock<Option<i32>>,
+    pub(crate) connected: AtomicBool,
     /// True once Soloist has registered with Spotify Connect (dealer/cluster) and its
     /// `device_id` can be targeted by Web API playback commands.
-    registered: AtomicBool,
+    pub(crate) registered: AtomicBool,
     /// True once Soloist's WS `auth_state` reports an authenticated Spotify session
     /// (occurs before Connect registration finishes).
-    logged_in: AtomicBool,
-    cmd_tx: mpsc::UnboundedSender<Value>,
-    event_tx: broadcast::Sender<BackendEvent>,
-    child: Mutex<Option<Child>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    pub(crate) logged_in: AtomicBool,
+    pub(crate) cmd_tx: mpsc::UnboundedSender<Value>,
+    pub(crate) event_tx: broadcast::Sender<BackendEvent>,
+    pub(crate) child: Mutex<Option<Child>>,
+    pub(crate) tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl SoloistRuntime {
@@ -237,7 +237,7 @@ impl SoloistRuntime {
 /// Primary playback backend managing a Soloist child process over one persistent WebSocket.
 #[derive(Clone)]
 pub struct SoloistBackend {
-    rt: Arc<SoloistRuntime>,
+    pub(crate) rt: Arc<SoloistRuntime>,
 }
 
 impl SoloistBackend {
@@ -1255,7 +1255,7 @@ async fn wait_for_ws_port(
     .map_err(|_| PlaybackError::Timeout("waiting for Soloist ws.port".to_owned()))?
 }
 
-async fn drain_stdio<R: AsyncRead + Unpin>(
+pub(crate) async fn drain_stdio<R: AsyncRead + Unpin>(
     stream: R,
     rt: Arc<SoloistRuntime>,
     listening: Arc<Notify>,
@@ -1318,13 +1318,18 @@ async fn drain_stdio<R: AsyncRead + Unpin>(
             *g = Some(id);
             ready_updated = true;
         }
-        if ready_updated {
+        // During startup, `DeferredBackend::attach` emits the single consolidated `Ready` event
+        // once connected. Emit from stdio only for late metadata updates after WS connection when
+        // `device_id` is present.
+        if ready_updated && rt.connected.load(Ordering::Acquire) {
             let device_id = rt.device_id.read().ok().and_then(|g| g.clone());
-            let expires_in_days = rt.expires_in_days.read().ok().and_then(|g| *g);
-            let _ = rt.event_tx.send(BackendEvent::Ready {
-                device_id,
-                expires_in_days,
-            });
+            if device_id.is_some() {
+                let expires_in_days = rt.expires_in_days.read().ok().and_then(|g| *g);
+                let _ = rt.event_tx.send(BackendEvent::Ready {
+                    device_id,
+                    expires_in_days,
+                });
+            }
         }
     }
 }

@@ -798,4 +798,65 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn soloist_startup_emits_single_ready_event() {
+        use std::collections::VecDeque;
+        use std::sync::RwLock;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::{Notify, mpsc};
+
+        let deferred: DeferredBackend<SoloistBackend> = DeferredBackend::new();
+        let mut events = deferred.subscribe();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(soloist::SoloistRuntime {
+            data_dir: None,
+            device_id: RwLock::new(None),
+            expires_in_days: RwLock::new(None),
+            connected: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
+            logged_in: AtomicBool::new(false),
+            cmd_tx,
+            event_tx: deferred.event_sender(),
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        });
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        writer
+            .write_all(
+                b"05:20:46.184 I [f:128] client expires in 74 days\n\
+                  05:20:46.235 I [main] ready, device_name=Smoothie device_id=syn-dev-1\n",
+            )
+            .await
+            .unwrap();
+        drop(writer);
+
+        soloist::drain_stdio(
+            reader,
+            Arc::clone(&rt),
+            Arc::new(Notify::new()),
+            Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        )
+        .await;
+
+        deferred.attach(SoloistBackend { rt }).await;
+
+        let mut ready_events = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, BackendEvent::Ready { .. }) {
+                ready_events.push(ev);
+            }
+        }
+
+        assert_eq!(
+            ready_events,
+            vec![BackendEvent::Ready {
+                device_id: Some(DeviceId::from("syn-dev-1")),
+                expires_in_days: Some(74),
+            }],
+            "startup should emit a single Ready event carrying both device_id and expires_in_days"
+        );
+    }
+
 }

@@ -88,6 +88,13 @@ async fn play_tracks_pause_and_resume() {
         logs.assert_no_errors();
         logs.assert_contains("daemon::ws");
         logs.assert_contains("daemon::http");
+        let ready_events = logs.lines_matching("backend event received event=Ready(");
+        assert_eq!(
+            ready_events.len(),
+            1,
+            "expected exactly 1 backend Ready event on startup, got {}: {ready_events:?}",
+            ready_events.len()
+        );
     })
     .await;
 }
