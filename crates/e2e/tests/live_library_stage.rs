@@ -134,16 +134,22 @@ async fn delta_library_sync_and_offline_search() {
                 "SearchLibrary must execute strictly offline with 0 HTTP calls"
             );
 
-            // Second non-full delta sync must skip all unchanged snapshot_id playlists.
+            // Second non-full delta sync must skip unchanged playlists and not refetch /me/tracks.
+            let liked_fetches_before = session.logs().lines_matching("path=/v1/me/tracks").len();
             let http_before_delta = session.http_requests_total().await;
             let delta_sync = session
                 .trigger_and_wait_library_sync(false, Duration::from_secs(20))
                 .await;
             let http_delta_calls = session.http_requests_total().await - http_before_delta;
+            let liked_fetches_after = session.logs().lines_matching("path=/v1/me/tracks").len();
             assert_eq!(delta_sync.synced_playlists, cold_sync.synced_playlists);
             assert!(
                 http_delta_calls < http_cold_calls,
                 "unchanged delta sync should make fewer HTTP calls than cold sync (delta={http_delta_calls}, cold={http_cold_calls})"
+            );
+            assert_eq!(
+                liked_fetches_after, liked_fetches_before,
+                "unchanged delta sync must not refetch /v1/me/tracks (before={liked_fetches_before}, after={liked_fetches_after})"
             );
 
             let logs = session.shutdown().await;

@@ -16,6 +16,10 @@ use crate::net::{BACKGROUND_MAX_CONCURRENCY, NetClient, PriorityLane, RemotePlay
 use crate::store::{PlaylistWriteMeta, StoredPlaylistTrack};
 use crate::sync::now_epoch_ms;
 
+/// Maximum age of a cached Liked Songs sync before a non-forced delta sync refetches
+/// `GET /me/tracks` (5 minutes).
+pub(crate) const LIKED_TRACKS_DELTA_TTL_MS: i64 = 5 * 60 * 1000;
+
 /// Incremental progress messages sent from the background library sync task to `DaemonCore`.
 pub(crate) enum LibrarySyncMsg {
     Discovered {
@@ -47,6 +51,7 @@ pub(crate) fn spawn_library_sync<N>(
     net: N,
     existing_snapshots: HashMap<PlaylistId, String>,
     force_full: bool,
+    skip_liked_tracks: bool,
     tx: mpsc::UnboundedSender<LibrarySyncMsg>,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -57,6 +62,7 @@ where
         tracing::info!(
             target: "daemon::library",
             force_full,
+            skip_liked_tracks,
             cached_playlists = existing_snapshots.len(),
             "starting background library sync"
         );
@@ -148,25 +154,32 @@ where
 
         while tasks.join_next().await.is_some() {}
 
-        match net.fetch_liked_tracks(PriorityLane::Background).await {
-            Ok(items) => {
-                tracing::debug!(
-                    target: "daemon::library",
-                    liked_tracks = items.len(),
-                    "fetched liked tracks"
-                );
-                let _ = tx.send(LibrarySyncMsg::LikedTracksFetched { items });
-            }
-            Err(err) => {
-                tracing::warn!(
-                    target: "daemon::library",
-                    error = %err,
-                    "failed to sync liked tracks"
-                );
-                let _ = tx.send(LibrarySyncMsg::Failed {
-                    error: format!("failed to sync liked tracks: {err}"),
-                });
-                return;
+        if skip_liked_tracks {
+            tracing::debug!(
+                target: "daemon::library",
+                "skipping liked tracks fetch within delta ttl"
+            );
+        } else {
+            match net.fetch_liked_tracks(PriorityLane::Background).await {
+                Ok(items) => {
+                    tracing::debug!(
+                        target: "daemon::library",
+                        liked_tracks = items.len(),
+                        "fetched liked tracks"
+                    );
+                    let _ = tx.send(LibrarySyncMsg::LikedTracksFetched { items });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "daemon::library",
+                        error = %err,
+                        "failed to sync liked tracks"
+                    );
+                    let _ = tx.send(LibrarySyncMsg::Failed {
+                        error: format!("failed to sync liked tracks: {err}"),
+                    });
+                    return;
+                }
             }
         }
 

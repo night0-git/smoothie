@@ -11,7 +11,7 @@ use smoothie_protocol::{
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::builder::{StageManager, plan_naive_replace, track_matches_uri_or_relink};
-use crate::ipc::sync_library::{LibrarySyncMsg, spawn_library_sync};
+use crate::ipc::sync_library::{LIKED_TRACKS_DELTA_TTL_MS, LibrarySyncMsg, spawn_library_sync};
 use crate::ipc::{
     DaemonConfig, NetRuntime, map_builder_err, map_net_err, map_store_err, map_sync_err,
 };
@@ -27,6 +27,11 @@ pub(crate) enum InternalMsg {
     LibrarySync(LibrarySyncMsg),
     OAuthCompleted(Result<(), NetError>),
     InitialPlaybackHydrated(Option<crate::net::RemotePlayback>),
+    LibraryMutationCompleted {
+        reply_seq: u64,
+        result: Result<ResponseData, IpcError>,
+        reply: oneshot::Sender<(u64, Result<ResponseData, IpcError>)>,
+    },
 }
 
 /// Single-owner actor holding SQLite storage, playlist stages, sync engine, and event fan-out.
@@ -293,9 +298,33 @@ where
         backend_rx: &mut broadcast::Receiver<BackendEvent>,
         backend_open: &mut bool,
     ) -> bool {
-        let (cmd, reply) = match self.extras.try_dispatch(cmd, self.current_seq(), reply) {
-            None => return false,
-            Some(unhandled) => unhandled,
+        let is_library_mutation = matches!(
+            cmd,
+            Command::SaveToLibrary { .. } | Command::RemoveFromLibrary { .. }
+        );
+        let (cmd, reply) = if is_library_mutation {
+            let (inner_tx, inner_rx) = oneshot::channel();
+            match self.extras.try_dispatch(cmd, self.current_seq(), inner_tx) {
+                None => {
+                    let internal_tx = self.internal_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok((reply_seq, result)) = inner_rx.await {
+                            let _ = internal_tx.send(InternalMsg::LibraryMutationCompleted {
+                                reply_seq,
+                                result,
+                                reply,
+                            });
+                        }
+                    });
+                    return false;
+                }
+                Some((unhandled_cmd, _)) => (unhandled_cmd, reply),
+            }
+        } else {
+            match self.extras.try_dispatch(cmd, self.current_seq(), reply) {
+                None => return false,
+                Some(unhandled) => unhandled,
+            }
         };
 
         let cmd_debug = if tracing::enabled!(target: "daemon::ipc", tracing::Level::DEBUG) {
@@ -763,6 +792,16 @@ where
             InternalMsg::InitialPlaybackHydrated(remote) => {
                 self.sync.hydrate_if_detached(remote);
                 self.drain_sync_events();
+            }
+            InternalMsg::LibraryMutationCompleted {
+                reply_seq,
+                result,
+                reply,
+            } => {
+                if result.is_ok() {
+                    let _ = self.store.clear_liked_tracks_synced_at_ms();
+                }
+                let _ = reply.send((reply_seq, result));
             }
         }
     }
@@ -1240,6 +1279,14 @@ where
             .store
             .stored_playlist_snapshots()
             .map_err(map_store_err)?;
+        let liked_synced_at_ms = self
+            .store
+            .get_liked_tracks_synced_at_ms()
+            .map_err(map_store_err)?;
+        let now = now_epoch_ms();
+        let skip_liked_tracks = !force_full
+            && liked_synced_at_ms
+                .is_some_and(|ts| now >= ts && now.saturating_sub(ts) < LIKED_TRACKS_DELTA_TTL_MS);
 
         self.library_sync_running = true;
         self.sync_changed_playlists.clear();
@@ -1263,6 +1310,7 @@ where
             self.net.clone(),
             existing,
             force_full,
+            skip_liked_tracks,
             sync_tx,
         ));
         Ok(())
@@ -1315,7 +1363,9 @@ where
                 });
             }
             LibrarySyncMsg::LikedTracksFetched { items } => {
-                let _ = self.store.replace_liked_tracks(&items);
+                if self.store.replace_liked_tracks(&items).is_ok() {
+                    let _ = self.store.set_liked_tracks_synced_at_ms(now);
+                }
             }
             LibrarySyncMsg::Finished { completed_ms } => {
                 let _ = self.store.rebuild_fts();

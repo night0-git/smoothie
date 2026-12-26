@@ -325,6 +325,7 @@ mod tests {
         playlist_tracks: std::collections::HashMap<PlaylistId, Vec<StoredPlaylistTrack>>,
         liked: Vec<StoredPlaylistTrack>,
         fetch_items_calls: usize,
+        fetch_liked_calls: usize,
         write_plan_calls: usize,
         play_uris_attempts: usize,
         fail_next_play_uris: bool,
@@ -563,7 +564,9 @@ mod tests {
             _lane: PriorityLane,
         ) -> Result<Vec<StoredPlaylistTrack>, NetError> {
             self.req_count.fetch_add(1, Ordering::Relaxed);
-            Ok(self.state.lock().unwrap().liked.clone())
+            let mut st = self.state.lock().unwrap();
+            st.fetch_liked_calls += 1;
+            Ok(st.liked.clone())
         }
 
         async fn create_playlist(
@@ -2485,4 +2488,148 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn delta_library_sync_skips_fresh_liked_tracks_and_refetches_on_force_or_mutation() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        net.state.lock().unwrap().liked = vec![StoredPlaylistTrack {
+            track: mk_track("liked1", "Liked One", "art_l1", "Artist L1"),
+            added_at: Some("2026-01-01T00:00:00Z".to_owned()),
+        }];
+
+        let endpoint = temp_endpoint("liked-ttl");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "liked-ttl");
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        async fn wait_for_sync_idle(events: &mut smoothie_protocol::EventStream) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut saw_running = false;
+                while let Some((_seq, ev)) = events.next().await {
+                    if let Event::LibrarySyncProgress(st) = ev {
+                        if st.phase == LibrarySyncPhase::Running {
+                            saw_running = true;
+                        } else if saw_running && st.phase == LibrarySyncPhase::Idle {
+                            return;
+                        }
+                    }
+                }
+                panic!("event stream closed before library sync reached Idle");
+            })
+            .await
+            .expect("library sync should reach Idle");
+        }
+
+        // 1. First sync fetches Liked Songs once.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: false })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        wait_for_sync_idle(&mut events).await;
+        assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 1);
+
+        // 2. Immediate non-forced delta sync makes 0 Liked Songs fetches within the TTL window.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: false })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        wait_for_sync_idle(&mut events).await;
+        assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 1);
+
+        // 3. force_full: true bypasses the TTL and refetches Liked Songs.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync { force_full: true })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        wait_for_sync_idle(&mut events).await;
+        assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 2);
+
+        // 4. SaveToLibrary and RemoveFromLibrary invalidate the TTL for the next delta sync.
+        #[cfg(feature = "extras-history")]
+        {
+            assert_eq!(
+                client
+                    .request(Command::SaveToLibrary {
+                        uris: vec!["spotify:track:liked2".to_owned()],
+                    })
+                    .await
+                    .unwrap()
+                    .1,
+                ResponseData::Ack
+            );
+            assert_eq!(
+                client
+                    .request(Command::TriggerLibrarySync { force_full: false })
+                    .await
+                    .unwrap()
+                    .1,
+                ResponseData::Ack
+            );
+            wait_for_sync_idle(&mut events).await;
+            assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 3);
+
+            assert_eq!(
+                client
+                    .request(Command::RemoveFromLibrary {
+                        uris: vec!["spotify:track:liked2".to_owned()],
+                    })
+                    .await
+                    .unwrap()
+                    .1,
+                ResponseData::Ack
+            );
+            assert_eq!(
+                client
+                    .request(Command::TriggerLibrarySync { force_full: false })
+                    .await
+                    .unwrap()
+                    .1,
+                ResponseData::Ack
+            );
+            wait_for_sync_idle(&mut events).await;
+            assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 4);
+        }
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
 }

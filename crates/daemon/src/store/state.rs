@@ -13,6 +13,7 @@ use crate::store::{Store, StoreError};
 const KEY_QUEUE_CHECKPOINT: &str = "queue_checkpoint";
 const KEY_SCRATCH_PLAYLIST_ID: &str = "scratch_playlist_id";
 const KEY_LAST_LIBRARY_SYNC_MS: &str = "last_library_sync_ms";
+const KEY_LIKED_TRACKS_SYNCED_AT_MS: &str = "liked_tracks_synced_at_ms";
 const KEY_PLAYBACK_SETTINGS: &str = "playback_settings";
 const KEY_USER_PROFILE: &str = "user_profile";
 
@@ -355,6 +356,21 @@ impl Store {
         self.set_kv_json(KEY_LAST_LIBRARY_SYNC_MS, &ts_ms, ts_ms)
     }
 
+    /// Returns the Unix epoch timestamp (ms) of the last completed Liked Songs sync.
+    pub fn get_liked_tracks_synced_at_ms(&self) -> Result<Option<i64>, StoreError> {
+        self.get_kv_json(KEY_LIKED_TRACKS_SYNCED_AT_MS)
+    }
+
+    /// Records the Unix epoch timestamp (ms) of the last completed Liked Songs sync.
+    pub fn set_liked_tracks_synced_at_ms(&mut self, ts_ms: i64) -> Result<(), StoreError> {
+        self.set_kv_json(KEY_LIKED_TRACKS_SYNCED_AT_MS, &ts_ms, ts_ms)
+    }
+
+    /// Clears the cached Liked Songs sync timestamp so the next delta sync refetches Liked Songs.
+    pub fn clear_liked_tracks_synced_at_ms(&mut self) -> Result<(), StoreError> {
+        self.delete_kv(KEY_LIKED_TRACKS_SYNCED_AT_MS)
+    }
+
     /// Loads persisted local playback backend settings, falling back to defaults when unset.
     pub fn get_playback_settings(&self) -> Result<PlaybackSettings, StoreError> {
         Ok(self.get_kv_json(KEY_PLAYBACK_SETTINGS)?.unwrap_or_default())
@@ -417,6 +433,12 @@ impl Store {
             Some(json) => Ok(Some(serde_json::from_str(&json)?)),
             None => Ok(None),
         }
+    }
+
+    fn delete_kv(&mut self, key: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM kv_state WHERE key = ?1", params![key])?;
+        Ok(())
     }
 }
 
