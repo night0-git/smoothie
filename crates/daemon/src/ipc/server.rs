@@ -132,7 +132,9 @@ pub async fn run_daemon_server<B, N>(
                         let _ = reply.send(pair);
                     }
                     ActorReq::Command { cmd, reply } => {
-                        let should_shutdown = core.dispatch_command(cmd, reply).await;
+                        let should_shutdown = core
+                            .dispatch_command(cmd, reply, &mut backend_rx, &mut backend_open)
+                            .await;
                         if should_shutdown {
                             core.trigger_shutdown();
                             break;

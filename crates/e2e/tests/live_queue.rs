@@ -10,7 +10,9 @@ use smoothie_e2e::live::{
     LIVE_TEST_TIMEOUT, LiveResultExt, LiveSession, SpotifyGroundTruth, TempPlaylistGuard,
     with_test_timeout,
 };
-use smoothie_protocol::{BuilderOp, Command, PlaybackStatus, QueueLayer, ResponseData, TrackUri};
+use smoothie_protocol::{
+    BuilderOp, Command, Event, PlaybackStatus, QueueLayer, ResponseData, TrackUri,
+};
 
 #[tokio::test]
 #[ignore = "live Spotify + Soloist"]
@@ -299,12 +301,50 @@ async fn clear_external_drains_spotify_queue_and_restores_track() {
                 )
                 .await;
 
+            // Drain buffered events so post-command assertions only inspect events emitted by
+            // QueueClearExternal and its immediate backend flush.
+            while matches!(
+                tokio::time::timeout(Duration::from_millis(1), session.events.next()).await,
+                Ok(Some(_))
+            ) {}
+
             let ResponseData::QueueSummary(summary) =
                 session.req(Command::QueueClearExternal).await
             else {
                 panic!("expected QueueSummary");
             };
             assert_eq!(summary.external_len, 0);
+
+            // Inspect PlaybackChanged events flushed right after the drain to ensure neither the
+            // temporary mute (volume_pct == 0) nor the drained external track leaked to clients.
+            let flush_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while let Ok(Some((_, ev))) =
+                tokio::time::timeout_at(flush_deadline, session.events.next()).await
+            {
+                if let Event::PlaybackChanged(pb) = ev {
+                    assert_ne!(
+                        pb.volume_pct, 0,
+                        "QueueClearExternal leaked muted volume_pct=0 in PlaybackChanged"
+                    );
+                    if let Some(item) = pb.item.as_ref() {
+                        let leaked_drained_track = item.uri.as_str() == tracks[2].as_str()
+                            || item
+                                .linked_from_uri
+                                .as_ref()
+                                .is_some_and(|u| u.as_str() == tracks[2].as_str())
+                            || t2_isrc.as_deref().is_some_and(|exp| {
+                                item.isrc
+                                    .as_deref()
+                                    .is_some_and(|got| got.eq_ignore_ascii_case(exp))
+                            });
+                        assert!(
+                            !leaked_drained_track,
+                            "QueueClearExternal leaked drained external track {:?} (isrc={:?}) in PlaybackChanged",
+                            item.uri, item.isrc
+                        );
+                    }
+                }
+            }
 
             // Independent Spotify ground truth must confirm original track, position, paused state,
             // and 20% volume are all restored while the external queue entry is gone.

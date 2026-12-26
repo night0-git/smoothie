@@ -290,6 +290,8 @@ where
         &mut self,
         cmd: Command,
         reply: oneshot::Sender<(u64, Result<ResponseData, IpcError>)>,
+        backend_rx: &mut broadcast::Receiver<BackendEvent>,
+        backend_open: &mut bool,
     ) -> bool {
         let (cmd, reply) = match self.extras.try_dispatch(cmd, self.current_seq(), reply) {
             None => return false,
@@ -301,8 +303,15 @@ where
         } else {
             None
         };
+        let is_clear_external = matches!(cmd, Command::QueueClearExternal);
+        let was_local_active = self.sync.sync_state() == smoothie_protocol::SyncState::LocalActive;
         let started = std::time::Instant::now();
-        let (reply_seq, res, should_shutdown) = self.handle_command(cmd).await;
+        let (mut reply_seq, res, should_shutdown) = self.handle_command(cmd).await;
+        if is_clear_external && was_local_active {
+            self.drain_clear_external_backend_events(backend_rx, backend_open)
+                .await;
+            reply_seq = self.current_seq();
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match &res {
             Ok(_) => {
@@ -754,6 +763,54 @@ where
             InternalMsg::InitialPlaybackHydrated(remote) => {
                 self.sync.hydrate_if_detached(remote);
                 self.drain_sync_events();
+            }
+        }
+    }
+
+    /// Discards transient playback, volume, track, and queue events buffered in `backend_rx`
+    /// while `Command::QueueClearExternal` muted and skipped through Spotify's server-side queue,
+    /// while still forwarding critical backend lifecycle events.
+    async fn drain_clear_external_backend_events(
+        &mut self,
+        backend_rx: &mut broadcast::Receiver<BackendEvent>,
+        backend_open: &mut bool,
+    ) {
+        if !*backend_open {
+            return;
+        }
+        loop {
+            match backend_rx.try_recv() {
+                Ok(ev) => match ev {
+                    BackendEvent::Expired
+                    | BackendEvent::Disconnected { .. }
+                    | BackendEvent::AuthState { .. }
+                    | BackendEvent::Ready { .. } => {
+                        self.on_backend_event(ev).await;
+                    }
+                    BackendEvent::DeviceChanged { .. }
+                    | BackendEvent::PlaybackState(_)
+                    | BackendEvent::PlaybackStatusChanged(_)
+                    | BackendEvent::TrackChanged(_)
+                    | BackendEvent::ContextChanged(_)
+                    | BackendEvent::PositionSync(_)
+                    | BackendEvent::OptionsChanged { .. }
+                    | BackendEvent::VolumeChanged(_)
+                    | BackendEvent::QueueChanged(_)
+                    | BackendEvent::CommandFailed { .. } => {}
+                },
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        target: "daemon::ipc",
+                        skipped,
+                        "backend event channel lagged while draining QueueClearExternal transients"
+                    );
+                }
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    tracing::warn!(target: "daemon::ipc", "backend event channel closed");
+                    *backend_open = false;
+                    break;
+                }
             }
         }
     }

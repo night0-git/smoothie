@@ -170,8 +170,8 @@ mod tests {
     use crate::builder::WritePlan;
     use crate::net::{PriorityLane, RemotePlayback, RemotePlaylistMeta, RemoteQueue};
     use crate::playback::{
-        BackendEvent, BackendPlaybackSnapshot, BackendQueueSnapshot, DeferredBackend,
-        PlaybackBackend,
+        BackendEvent, BackendPlaybackSnapshot, BackendQueueItem, BackendQueueSnapshot,
+        BackendQueueSource, DeferredBackend, PlaybackBackend,
     };
     use crate::store::{PlaylistWriteMeta, Store, StoredPlaylistTrack};
 
@@ -208,10 +208,18 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct MockBackendState {
+        emit_volume_events: bool,
+        queue_snapshot: BackendQueueSnapshot,
+        skip_tracks: Vec<TrackSummary>,
+    }
+
     #[derive(Clone)]
     struct MockBackend {
         device_id: Option<DeviceId>,
         event_tx: broadcast::Sender<BackendEvent>,
+        state: Arc<Mutex<MockBackendState>>,
     }
 
     impl MockBackend {
@@ -224,6 +232,7 @@ mod tests {
             Self {
                 device_id: Some(DeviceId::from(device_id)),
                 event_tx,
+                state: Arc::new(Mutex::new(MockBackendState::default())),
             }
         }
     }
@@ -262,6 +271,17 @@ mod tests {
         }
 
         async fn skip_next(&self) -> Result<(), PlaybackError> {
+            let next_track = {
+                let mut st = self.state.lock().unwrap();
+                if st.skip_tracks.is_empty() {
+                    None
+                } else {
+                    Some(st.skip_tracks.remove(0))
+                }
+            };
+            if let Some(tr) = next_track {
+                let _ = self.event_tx.send(BackendEvent::TrackChanged(Some(tr)));
+            }
             Ok(())
         }
 
@@ -273,7 +293,10 @@ mod tests {
             Ok(())
         }
 
-        async fn set_volume(&self, _pct: u8) -> Result<(), PlaybackError> {
+        async fn set_volume(&self, pct: u8) -> Result<(), PlaybackError> {
+            if self.state.lock().unwrap().emit_volume_events {
+                let _ = self.event_tx.send(BackendEvent::VolumeChanged(pct));
+            }
             Ok(())
         }
 
@@ -290,7 +313,7 @@ mod tests {
         }
 
         async fn fetch_queue(&self, _limit: usize) -> Result<BackendQueueSnapshot, PlaybackError> {
-            Ok(BackendQueueSnapshot::default())
+            Ok(self.state.lock().unwrap().queue_snapshot.clone())
         }
 
         async fn shutdown(&self) {}
@@ -303,6 +326,8 @@ mod tests {
         liked: Vec<StoredPlaylistTrack>,
         fetch_items_calls: usize,
         write_plan_calls: usize,
+        play_uris_attempts: usize,
+        fail_next_play_uris: bool,
         play_context_calls: Vec<(ContextUri, Option<smoothie_protocol::Offset>, u64)>,
         remote_playback: Option<RemotePlayback>,
         volume_disallowed: bool,
@@ -313,6 +338,16 @@ mod tests {
         state: Arc<Mutex<MockNetState>>,
         req_count: Arc<AtomicU64>,
         write_seq: Arc<AtomicUsize>,
+        backend_tx: Option<broadcast::Sender<BackendEvent>>,
+    }
+
+    impl MockNet {
+        fn with_backend_tx(backend_tx: broadcast::Sender<BackendEvent>) -> Self {
+            Self {
+                backend_tx: Some(backend_tx),
+                ..Default::default()
+            }
+        }
     }
 
     impl NetClient for MockNet {
@@ -381,10 +416,28 @@ mod tests {
         async fn play_uris(
             &self,
             _device_id: Option<&DeviceId>,
-            _uris: &[TrackUri],
-            _offset: usize,
+            uris: &[TrackUri],
+            offset: usize,
             _position_ms: u64,
         ) -> Result<(), NetError> {
+            {
+                let mut st = self.state.lock().unwrap();
+                st.play_uris_attempts += 1;
+                if st.fail_next_play_uris {
+                    st.fail_next_play_uris = false;
+                    return Err(NetError::Api {
+                        status: 502,
+                        message: "simulated play_uris error".to_owned(),
+                    });
+                }
+            }
+            if let Some(tx) = &self.backend_tx
+                && let Some(first) = uris.get(offset)
+            {
+                let mut tr = mk_track("restored", "Restored", "art_1", "Artist One");
+                tr.uri = first.clone();
+                let _ = tx.send(BackendEvent::TrackChanged(Some(tr)));
+            }
             Ok(())
         }
 
@@ -2187,6 +2240,248 @@ mod tests {
         assert_eq!(
             created.track_count, 3,
             "saving a manual-looped 3-track queue must save each track once, not repeat up to 80"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_clear_external_suppresses_transients_and_avoids_dirty_flush_on_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        backend.state.lock().unwrap().emit_volume_events = true;
+        let net = MockNet::with_backend_tx(backend.event_tx.clone());
+        let endpoint = temp_endpoint("clear-ext");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let mut cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        cfg.sync.confirm_timeout = Duration::from_secs(2);
+
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend.clone(),
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "clear-ext");
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        let cur = mk_track("cur", "Current Track", "art_1", "Artist One");
+        let ext1 = mk_track("ext1", "External One", "art_2", "Artist Two");
+        let ext2 = mk_track("ext2", "External Two", "art_3", "Artist Three");
+        let ctx1 = mk_track("ctx1", "Context One", "art_4", "Artist Four");
+
+        // Synchronize initial LocalActive playback and external queue before testing.
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: None,
+                item: Some(cur.clone()),
+                position: Some(PositionAnchor {
+                    position_ms: 15_000,
+                    timestamp_ms: 0,
+                    speed: 0.0,
+                }),
+                volume_pct: 65,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }));
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![
+                    BackendQueueItem {
+                        uid: "u1".to_owned(),
+                        source: BackendQueueSource::ExternalQueue,
+                        track: ext1.clone(),
+                    },
+                    BackendQueueItem {
+                        uid: "u2".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: ctx1.clone(),
+                    },
+                ],
+            }));
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PositionSync(PositionAnchor {
+                position_ms: 1_000,
+                timestamp_ms: 1,
+                speed: 0.0,
+            }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                if matches!(ev, Event::PositionCorrected(a) if a.position_ms == 1_000) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial setup sentinel should arrive");
+
+        // (a) Success path: emitted VolumeChanged(0), TrackChanged(ext1), and VolumeChanged(65)
+        //     must not surface as transient PlaybackChanged frames on the client EventStream.
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.queue_snapshot = BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![BackendQueueItem {
+                    uid: "u1".to_owned(),
+                    source: BackendQueueSource::ExternalQueue,
+                    track: ext1.clone(),
+                }],
+            };
+            st.skip_tracks = vec![ext1.clone()];
+        }
+
+        let (_, clear_res) = client
+            .request(Command::QueueClearExternal)
+            .await
+            .expect("QueueClearExternal should succeed");
+        assert!(matches!(clear_res, ResponseData::QueueSummary(s) if s.external_len == 0));
+
+        // FIFO sentinel guarantees all backend events emitted during QueueClearExternal have been
+        // processed by the server loop before we inspect collected client events.
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PositionSync(PositionAnchor {
+                position_ms: 42_000,
+                timestamp_ms: 2,
+                speed: 0.0,
+            }));
+        let mut transient_zero_vol = 0usize;
+        let mut transient_ext_track = 0usize;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                match ev {
+                    Event::PositionCorrected(a) if a.position_ms == 42_000 => break,
+                    Event::PlaybackChanged(pb) => {
+                        if pb.volume_pct == 0 {
+                            transient_zero_vol += 1;
+                        }
+                        if pb.item.as_ref().map(|t| t.uri.as_str()) == Some("spotify:track:ext1") {
+                            transient_ext_track += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("post-clear sentinel should arrive");
+
+        // (b) Failure path: when play_uris fails while queue.is_dirty() == true, subsequent
+        //     backend event processing must not trigger an unintended extra dirty-queue flush.
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![
+                    BackendQueueItem {
+                        uid: "u3".to_owned(),
+                        source: BackendQueueSource::ExternalQueue,
+                        track: ext2.clone(),
+                    },
+                    BackendQueueItem {
+                        uid: "u4".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: ctx1,
+                    },
+                ],
+            }));
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PositionSync(PositionAnchor {
+                position_ms: 2_000,
+                timestamp_ms: 3,
+                speed: 0.0,
+            }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                if matches!(ev, Event::PositionCorrected(a) if a.position_ms == 2_000) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("second setup sentinel should arrive");
+
+        let (_, append_res) = client
+            .request(Command::QueueAppend {
+                uris: vec![TrackUri::from("spotify:track:man1")],
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(append_res, ResponseData::QueueSummary(s) if s.dirty && s.external_len == 1)
+        );
+
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.queue_snapshot = BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![BackendQueueItem {
+                    uid: "u3".to_owned(),
+                    source: BackendQueueSource::ExternalQueue,
+                    track: ext2.clone(),
+                }],
+            };
+            st.skip_tracks = vec![ext2];
+        }
+        net.state.lock().unwrap().fail_next_play_uris = true;
+
+        let attempts_before = net.state.lock().unwrap().play_uris_attempts;
+        let failed = client.request(Command::QueueClearExternal).await;
+        assert!(failed.is_err(), "expected QueueClearExternal to fail");
+
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PositionSync(PositionAnchor {
+                position_ms: 43_000,
+                timestamp_ms: 4,
+                speed: 0.0,
+            }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                if matches!(ev, Event::PositionCorrected(a) if a.position_ms == 43_000) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("post-failure sentinel should arrive");
+        let attempts_after_events = net.state.lock().unwrap().play_uris_attempts;
+        // One play_uris call is the failed restore inside QueueClearExternal itself; any
+        // additional call is an unintended dirty-queue flush triggered by stale TrackChanged.
+        let expected_attempts = attempts_before + 1;
+        assert!(attempts_after_events >= expected_attempts);
+        let extra_flushes = attempts_after_events - expected_attempts;
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+
+        assert!(
+            transient_zero_vol == 0 && transient_ext_track == 0 && extra_flushes == 0,
+            "QueueClearExternal leaked transients or flushed dirty queue on failure: transient_zero_vol={transient_zero_vol}, transient_ext_track={transient_ext_track}, extra_flushes={extra_flushes}"
         );
     }
 
