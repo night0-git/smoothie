@@ -527,7 +527,6 @@ where
             "claiming local playback"
         );
         self.set_sync_state(SyncState::ClaimingLocal);
-        self.last_transfer_at = Some(Instant::now());
         self.pending_clean_skip_until = None;
 
         let result = if use_direct_uris_claim {
@@ -546,6 +545,7 @@ where
             self.set_sync_state(prev_state);
             return Err(err);
         }
+        self.last_transfer_at = Some(Instant::now());
         Ok(())
     }
 
@@ -571,7 +571,6 @@ where
 
         self.set_sync_state(SyncState::TransferringOut);
         self.pending_context_prefs = None;
-        self.last_transfer_at = Some(Instant::now());
         self.pending_clean_skip_until = None;
 
         let has_custom_queue = handoff_queue
@@ -649,6 +648,7 @@ where
 
         match outcome {
             Ok(()) => {
+                self.last_transfer_at = Some(Instant::now());
                 self.playback.is_local_active = false;
                 if self.playback.active_device_id() != Some(target_device_id) {
                     self.playback.active_device = Some(DeviceInfo {

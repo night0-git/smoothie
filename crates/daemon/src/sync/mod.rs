@@ -62,6 +62,7 @@ mod tests {
     struct MockBackendState {
         device_id: Option<DeviceId>,
         activates: usize,
+        fail_next_activate: bool,
         pauses: usize,
         skip_nexts: usize,
         volumes: Vec<u8>,
@@ -116,7 +117,14 @@ mod tests {
         }
 
         async fn activate(&self) -> Result<(), PlaybackError> {
-            self.state.lock().unwrap().activates += 1;
+            let mut st = self.state.lock().unwrap();
+            st.activates += 1;
+            if st.fail_next_activate {
+                st.fail_next_activate = false;
+                return Err(PlaybackError::WebSocket(
+                    "simulated activate failure".to_owned(),
+                ));
+            }
             Ok(())
         }
 
@@ -186,6 +194,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockNetState {
         transfers: Vec<(DeviceId, bool)>,
+        fail_next_transfer: bool,
         play_uris_calls: Vec<(Option<DeviceId>, Vec<TrackUri>, usize, u64)>,
         play_context_calls: Vec<(
             Option<DeviceId>,
@@ -252,11 +261,15 @@ mod tests {
             device_id: &DeviceId,
             play: bool,
         ) -> Result<(), NetError> {
-            self.state
-                .lock()
-                .unwrap()
-                .transfers
-                .push((device_id.clone(), play));
+            let mut st = self.state.lock().unwrap();
+            if st.fail_next_transfer {
+                st.fail_next_transfer = false;
+                return Err(NetError::Api {
+                    status: 502,
+                    message: "simulated transfer error".to_owned(),
+                });
+            }
+            st.transfers.push((device_id.clone(), play));
             Ok(())
         }
 
@@ -1301,6 +1314,63 @@ mod tests {
             "delayed TrackChanged after a clean skip must not flush mid-edit queue"
         );
         assert!(engine.queue().is_dirty());
+    }
+
+    #[tokio::test]
+    async fn failed_claim_and_transfer_do_not_engage_cooldown() {
+        let cooldown_cfg = SyncConfig {
+            transfer_cooldown: Duration::from_millis(1500),
+            ..Default::default()
+        };
+
+        // 1. Failed claim_local must allow an immediate retry without hitting TransferInFlight.
+        let backend_claim = MockBackend::new("local-dev");
+        backend_claim.state.lock().unwrap().fail_next_activate = true;
+        let net_claim = MockNet::new(None);
+        let (ev_tx1, _ev_rx1) = mpsc::unbounded_channel();
+        let mut claim_engine = SyncEngine::new(
+            backend_claim.clone(),
+            net_claim,
+            cooldown_cfg.clone(),
+            None,
+            ev_tx1,
+        );
+        claim_engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_1")),
+                item: Some(mk_track("t0")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        let first_claim = claim_engine.claim_local().await;
+        assert!(first_claim.is_err());
+        assert!(!matches!(first_claim, Err(SyncError::TransferInFlight)));
+        let retry_claim = claim_engine.claim_local().await;
+
+        // 2. Failed transfer_to must allow an immediate retry without hitting TransferInFlight.
+        let backend_xfer = MockBackend::new("local-dev");
+        let net_xfer = MockNet::new(None);
+        net_xfer.state.lock().unwrap().fail_next_transfer = true;
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let mut xfer_engine = SyncEngine::new(backend_xfer, net_xfer, cooldown_cfg, None, ev_tx2);
+        xfer_engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        let target = DeviceId::from("phone-1");
+        let first_xfer = xfer_engine.transfer_to(&target, false).await;
+        assert!(first_xfer.is_err());
+        assert!(!matches!(first_xfer, Err(SyncError::TransferInFlight)));
+        let retry_xfer = xfer_engine.transfer_to(&target, false).await;
+
+        assert!(
+            retry_claim.is_ok() && retry_xfer.is_ok(),
+            "failed transfers must not engage cooldown: retry_claim={retry_claim:?}, retry_xfer={retry_xfer:?}"
+        );
     }
 
 }
