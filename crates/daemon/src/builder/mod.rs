@@ -1030,10 +1030,11 @@ mod tests {
             simple("m3", "Artist M"),
         ]);
 
-        // Enabling loop_manual_only while already playing a popped manual track re-inserts it
-        // under cursor tracking so the user still sees the active track in manual_queue.
+        // Entering manual_queue enters cursor mode immediately even when loop_manual_only is off,
+        // so active_index and the full manual queue stay consistent before and after toggling loop.
         assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
-        assert_eq!(qb.manual_queue().len(), 2);
+        assert_eq!(qb.manual_queue().len(), 3);
+        assert_eq!(qb.manual_cursor(), Some(0));
         let summary = qb.set_loop_manual_only(true);
         assert_eq!(summary.manual_len, 3);
         assert_eq!(summary.manual_cursor, Some(0));
@@ -1044,9 +1045,19 @@ mod tests {
         assert_eq!(slice.active_index, Some(0));
         assert_eq!(summary.active_manual_index(), Some(0));
 
-        // Advance to m2: full queue stays in stable order, save_as_playlist avoids duplicating m2.
+        // Advance around the 3-track loop and verify clean backward reconcile (clean prev).
         assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m2");
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m3");
+        assert_eq!(qb.advance_next().unwrap().uri.as_str(), "spotify:track:m1");
+        qb.mark_clean();
+        assert!(qb.reconcile_backend_track(&simple("m3", "Artist M")));
+        assert_eq!(qb.manual_cursor(), Some(2));
+        assert!(!qb.is_dirty());
+        assert!(qb.reconcile_backend_track(&simple("m2", "Artist M")));
         assert_eq!(qb.manual_cursor(), Some(1));
+        assert!(!qb.is_dirty());
+
+        // On m2: full queue stays in stable order, save_as_playlist avoids duplicating m2.
         assert_eq!(
             qb.save_as_playlist_tracks()
                 .iter()
@@ -1141,5 +1152,11 @@ mod tests {
         );
         assert_eq!(summary.manual_cursor, Some(1));
         assert_eq!(restored.current_layer(), QueueLayer::Manual);
+
+        // Even with empty history after checkpoint restore, clean prev reconciles backward.
+        assert!(restored.reconcile_backend_track(&simple("m1", "Artist M")));
+        assert_eq!(restored.manual_cursor(), Some(0));
+        assert!(restored.reconcile_backend_track(&simple("m3", "Artist M")));
+        assert_eq!(restored.manual_cursor(), Some(2));
     }
 }

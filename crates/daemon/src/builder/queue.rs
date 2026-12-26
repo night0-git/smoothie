@@ -594,30 +594,20 @@ impl QueueBuilder {
 
     /// Enables or disables looping scoped strictly to `manual_queue`.
     ///
-    /// When enabled while already playing a popped `Manual` track, re-inserts `current` at the
-    /// front of `manual_queue` under cursor tracking so the full manual queue is visible. When
-    /// disabled mid-loop, keeps the cursor-tracked `manual_queue` visible until playback finishes
-    /// its remaining entries and advances into `context_queue`.
+    /// Because `manual_queue` stays in cursor mode whenever playback enters the manual layer,
+    /// toggling this flag only controls wrap-around versus draining into `context_queue`.
     pub fn set_loop_manual_only(&mut self, enabled: bool) -> QueueSummary {
         if self.loop_manual_only == enabled {
             return self.summary();
         }
         self.push_undo();
         self.loop_manual_only = enabled;
-        if enabled {
-            if self.current_layer == QueueLayer::Manual
-                && self.manual_cursor.is_none()
-                && let Some(cur) = self.current.clone()
-            {
-                self.manual_queue.insert(0, cur);
-                self.manual_cursor = Some(0);
-                self.manual_resume_index = None;
-            } else if let Some(res) = self.manual_resume_index
-                && res >= self.manual_queue.len()
-                && !self.manual_queue.is_empty()
-            {
-                self.manual_resume_index = Some(0);
-            }
+        if enabled
+            && let Some(res) = self.manual_resume_index
+            && res >= self.manual_queue.len()
+            && !self.manual_queue.is_empty()
+        {
+            self.manual_resume_index = Some(0);
         }
         self.dirty = true;
         self.bump_revision();
@@ -640,39 +630,19 @@ impl QueueBuilder {
     /// Steps backward to the most recent track in `history`, pushing the current track back onto
     /// the front of its originating layer unless it is already tracked in place by `manual_cursor`.
     pub fn step_prev(&mut self) -> Option<TrackSummary> {
-        let prev = self.history.last().cloned()?;
+        if self.history.is_empty() {
+            return None;
+        }
         self.push_undo();
-        self.history.pop();
-
-        let current_in_manual_cursor =
-            self.current_layer == QueueLayer::Manual && self.manual_cursor.is_some();
-        if let Some(cur) = self.current.take()
-            && !current_in_manual_cursor
-        {
-            match self.current_layer {
-                QueueLayer::ExternalQueue => self.external_queue.insert(0, cur),
-                QueueLayer::Manual => self.manual_queue.insert(0, cur),
-                QueueLayer::Context => self.context_queue.insert(0, cur),
-            }
-        }
-
-        if let Some(cleared) = prev.cleared_manual_queue {
-            self.manual_queue = cleared;
-        }
-
-        self.current = Some(prev.track.clone());
-        self.current_layer = prev.layer;
-        self.manual_cursor = prev.manual_cursor.filter(|&i| i < self.manual_queue.len());
-        self.manual_resume_index = prev
-            .manual_resume_index
-            .map(|i| i.min(self.manual_queue.len()));
+        let prev = self.step_prev_internal()?;
         self.dirty = true;
         self.bump_revision();
-        Some(prev.track)
+        Some(prev)
     }
 
     /// Reconciles an incoming playback track transition from the backend without marking the queue
-    /// dirty when the backend advanced naturally to our expected head.
+    /// dirty when the backend stepped naturally forward (`peek_next_track`) or backward
+    /// (`history.last()` / previous cursor slot).
     pub fn reconcile_backend_track(&mut self, playing: &TrackSummary) -> bool {
         if self
             .current
@@ -688,6 +658,39 @@ impl QueueBuilder {
             self.bump_revision();
             return true;
         }
+
+        if self
+            .history
+            .last()
+            .is_some_and(|prev| tracks_match_relink(&prev.track, playing))
+        {
+            self.step_prev_internal();
+            self.bump_revision();
+            return true;
+        }
+
+        if let Some(cur_idx) = self.manual_cursor {
+            let prev_idx = if cur_idx > 0 {
+                Some(cur_idx - 1)
+            } else if self.loop_manual_only && self.manual_queue.len() > 1 {
+                Some(self.manual_queue.len() - 1)
+            } else {
+                None
+            };
+            if let Some(idx) = prev_idx
+                && self
+                    .manual_queue
+                    .get(idx)
+                    .is_some_and(|tr| tracks_match_relink(tr, playing))
+            {
+                self.manual_cursor = Some(idx);
+                self.current_layer = QueueLayer::Manual;
+                self.current = Some(self.manual_queue[idx].clone());
+                self.bump_revision();
+                return true;
+            }
+        }
+
         false
     }
 
@@ -983,12 +986,8 @@ impl QueueBuilder {
 
         if !self.manual_queue.is_empty() {
             self.current_layer = QueueLayer::Manual;
-            let next = if self.loop_manual_only {
-                self.manual_cursor = Some(0);
-                self.manual_queue[0].clone()
-            } else {
-                self.manual_queue.remove(0)
-            };
+            self.manual_cursor = Some(0);
+            let next = self.manual_queue[0].clone();
             self.current = Some(next.clone());
             Some(next)
         } else if !self.context_queue.is_empty() {
@@ -1000,6 +999,34 @@ impl QueueBuilder {
             self.current = None;
             None
         }
+    }
+
+    fn step_prev_internal(&mut self) -> Option<TrackSummary> {
+        let prev = self.history.pop()?;
+
+        let current_in_manual_cursor =
+            self.current_layer == QueueLayer::Manual && self.manual_cursor.is_some();
+        if let Some(cur) = self.current.take()
+            && !current_in_manual_cursor
+        {
+            match self.current_layer {
+                QueueLayer::ExternalQueue => self.external_queue.insert(0, cur),
+                QueueLayer::Manual => self.manual_queue.insert(0, cur),
+                QueueLayer::Context => self.context_queue.insert(0, cur),
+            }
+        }
+
+        if let Some(cleared) = prev.cleared_manual_queue {
+            self.manual_queue = cleared;
+        }
+
+        self.current = Some(prev.track.clone());
+        self.current_layer = prev.layer;
+        self.manual_cursor = prev.manual_cursor.filter(|&i| i < self.manual_queue.len());
+        self.manual_resume_index = prev
+            .manual_resume_index
+            .map(|i| i.min(self.manual_queue.len()));
+        Some(prev.track)
     }
 
     fn peek_next_track(&self) -> Option<&TrackSummary> {

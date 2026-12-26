@@ -46,6 +46,7 @@ Minimal, reliable desktop Spotify client in **Rust** for Linux and Windows, focu
   - Match Spotify tracks by relink/ISRC identity (`tracks_match_relink` / `tracks_match_isrc`), not raw URI equality alone, and preserve extensible `MediaType` support (`additional_types=track,episode` on `GET /me/player`).
   - Respect verified 2026 Spotify Personal Web API limits: `GET /artists/{id}/albums` requires `limit <= 10`, `PUT /me/player/play` caps at `1000` URIs per call, and multi-step playlist `WritePlan` commits must persist partial progress and invalidate cached `snapshot_id` on partial failure for safe retry.
   - Centralize full state resets in a single helper (such as `QueueBuilder::replace_layers`) so adding a new local mode flag cannot leak stale state across context loads, checkpoint restores, or remote mirrors.
+  - Reconcile clean backend track transitions symmetrically in both directions (`QueueBuilder::reconcile_backend_track` handles both forward `next` and backward `prev` via `history`/cursor), and keep mode toggles (like `loop_manual_only`) history-independent so identical states behave identically regardless of prior toggles.
 - **Concurrency, Storage & Runtime invariants:**
   - In `tokio::sync::Notify` wait loops, pin and `.enable()` the `Notified` future *before* checking the predicate to prevent lost wakeups.
   - Keep request coalescing partitioned by priority tier (`Interactive`/`Reconcile` vs `Background`), disarm drop-guard cleanup after explicit map removal, and preserve structured `NetError` variants for coalesced joiners.
