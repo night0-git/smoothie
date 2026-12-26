@@ -1259,4 +1259,48 @@ mod tests {
             vec![RepeatMode::Context]
         );
     }
+    #[tokio::test]
+    async fn delayed_track_changed_after_clean_skip_does_not_flush_mid_edit_queue() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine.queue_mut().load_context(
+            None,
+            Some(mk_track("t0")),
+            vec![mk_track("t1"), mk_track("t2")],
+        );
+        assert!(!engine.queue().is_dirty());
+
+        // Clean skip_next leaves TrackChanged pending from the backend.
+        engine.next().await.unwrap();
+        assert_eq!(backend.state.lock().unwrap().skip_nexts, 1);
+
+        // User starts editing the queue before the delayed TrackChanged arrives.
+        engine.queue_mut().insert_next(vec![mk_track("m1")]);
+        assert!(engine.queue().is_dirty());
+
+        // Delayed TrackChanged for the clean skip must not prematurely flush the mid-edit queue.
+        engine
+            .on_backend_event(BackendEvent::TrackChanged(Some(mk_track("t1"))))
+            .await;
+
+        assert_eq!(
+            net.state.lock().unwrap().play_uris_calls.len(),
+            0,
+            "delayed TrackChanged after a clean skip must not flush mid-edit queue"
+        );
+        assert!(engine.queue().is_dirty());
+    }
+
 }

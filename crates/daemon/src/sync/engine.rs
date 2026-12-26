@@ -1,6 +1,6 @@
 //! Explicit Spotify Connect synchronization, transfer, and playback state machine.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smoothie_protocol::{
     ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, MediaType, NoticeCode,
@@ -23,6 +23,10 @@ use crate::sync::state::{
 /// Expiry warning threshold in days for time-limited Soloist builds.
 const SOLOIST_EXPIRY_WARNING_DAYS: i32 = 14;
 
+/// Grace window in which a delayed `TrackChanged` from a clean `next`/`prev` skip
+/// is reconciled without flushing queue edits made after the skip was sent.
+const CLEAN_SKIP_GRACE: Duration = Duration::from_secs(3);
+
 /// Deterministic Connect sync engine coordinating `PlaybackBackend`, `NetClient`, and `QueueBuilder`.
 pub struct SyncEngine<B, N> {
     backend: B,
@@ -38,6 +42,9 @@ pub struct SyncEngine<B, N> {
     /// Saved shuffle/repeat preferences queued by `play_context` for local playback so they are
     /// applied via Soloist WS after the new context finishes loading rather than racing `PUT /play`.
     pending_context_prefs: Option<(ContextUri, ContextPlaybackPrefs)>,
+    /// Deadline until which an incoming `TrackChanged` is treated as the delayed result of a
+    /// clean local `next`/`prev` skip rather than a boundary flush trigger.
+    pending_clean_skip_until: Option<Instant>,
     event_tx: mpsc::UnboundedSender<Event>,
 }
 
@@ -76,6 +83,7 @@ where
             expiry_warning_emitted: false,
             backend_logged_in: false,
             pending_context_prefs: None,
+            pending_clean_skip_until: None,
             event_tx,
         }
     }
@@ -369,7 +377,11 @@ where
                 if self.sync_state == SyncState::LocalActive
                     && let Some(track) = &item
                 {
-                    if self.queue.is_dirty() {
+                    let from_clean_skip = self
+                        .pending_clean_skip_until
+                        .take()
+                        .is_some_and(|until| Instant::now() <= until);
+                    if self.queue.is_dirty() && !from_clean_skip {
                         tracing::info!(
                             target: "daemon::sync",
                             uri = %track.uri,
@@ -516,6 +528,7 @@ where
         );
         self.set_sync_state(SyncState::ClaimingLocal);
         self.last_transfer_at = Some(Instant::now());
+        self.pending_clean_skip_until = None;
 
         let result = if use_direct_uris_claim {
             self.claim_synthetic_webapi_context().await
@@ -559,6 +572,7 @@ where
         self.set_sync_state(SyncState::TransferringOut);
         self.pending_context_prefs = None;
         self.last_transfer_at = Some(Instant::now());
+        self.pending_clean_skip_until = None;
 
         let has_custom_queue = handoff_queue
             && (self.queue.is_dirty()
@@ -669,6 +683,7 @@ where
     /// Performs a bounded Web API reconciliation against `GET /me/player` and updates local state.
     pub async fn reconcile_now(&mut self) -> Result<(), SyncError> {
         let prev_state = self.sync_state;
+        self.pending_clean_skip_until = None;
         self.set_sync_state(SyncState::Reconciling);
 
         let remote = match self.net.get_playback_state(PriorityLane::Reconcile).await {
@@ -767,6 +782,7 @@ where
         let uris: Vec<TrackUri> = tracks.iter().map(|t| t.uri.clone()).collect();
         let target_dev = self.preferred_playback_device_id();
         self.pending_context_prefs = None;
+        self.pending_clean_skip_until = None;
 
         let send_len = uris.len().min(DIRECT_URI_PLAY_LIMIT);
         let send_offset = clamped_offset.min(send_len.saturating_sub(1));
@@ -804,6 +820,7 @@ where
     ) -> Result<(), SyncError> {
         let target_dev = self.preferred_playback_device_id();
         self.pending_context_prefs = None;
+        self.pending_clean_skip_until = None;
         self.net
             .play_context(
                 target_dev.as_ref(),
@@ -885,11 +902,16 @@ where
         match self.resolve_transport_route()? {
             TransportRoute::Local => {
                 if self.queue.is_dirty() && self.queue.advance_next().is_some() {
+                    self.pending_clean_skip_until = None;
                     self.flush_local_queue(0).await?;
                     self.emit_queue_changed();
                     return Ok(());
                 }
+                let was_clean = !self.queue.is_dirty();
                 self.backend.skip_next().await?;
+                if was_clean {
+                    self.pending_clean_skip_until = Some(Instant::now() + CLEAN_SKIP_GRACE);
+                }
             }
             TransportRoute::Remote(target) => self.net.next_track(target.as_ref()).await?,
         }
@@ -901,11 +923,16 @@ where
         match self.resolve_transport_route()? {
             TransportRoute::Local => {
                 if self.queue.is_dirty() && self.queue.step_prev().is_some() {
+                    self.pending_clean_skip_until = None;
                     self.flush_local_queue(0).await?;
                     self.emit_queue_changed();
                     return Ok(());
                 }
+                let was_clean = !self.queue.is_dirty();
                 self.backend.skip_prev().await?;
+                if was_clean {
+                    self.pending_clean_skip_until = Some(Instant::now() + CLEAN_SKIP_GRACE);
+                }
             }
             TransportRoute::Remote(target) => self.net.prev_track(target.as_ref()).await?,
         }
@@ -1016,6 +1043,7 @@ where
             .backend
             .device_id()
             .ok_or(SyncError::LocalDeviceUnavailable)?;
+        self.pending_clean_skip_until = None;
 
         let live_queue = self.backend.fetch_queue(0).await?;
         let ext_count = live_queue
