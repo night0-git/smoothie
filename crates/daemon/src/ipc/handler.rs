@@ -159,6 +159,7 @@ where
             current,
             manual,
             context,
+            checkpoint.manual_cursor,
             checkpoint.loop_manual_only,
         );
     }
@@ -973,6 +974,7 @@ where
                 .iter()
                 .map(|t| t.uri.clone())
                 .collect(),
+            manual_cursor: queue.manual_cursor(),
             loop_manual_only: queue.loop_manual_only(),
         };
         let _ = self.store.save_queue_checkpoint(&checkpoint, now);
@@ -1182,6 +1184,7 @@ where
                 current,
                 manual_tracks,
                 saved_ctx_tracks,
+                None,
                 resume.loop_manual_only,
             );
             if should_mark_dirty {
@@ -1236,6 +1239,7 @@ where
             Some(record.summary.track.clone()),
             manual_tracks.clone(),
             context_tracks.clone(),
+            None,
             record.summary.loop_manual_only,
         );
         let play_list = materialize_builder.materialized_tracks(DIRECT_URI_PLAY_LIMIT, false);
@@ -1250,6 +1254,7 @@ where
             Some(record.summary.track),
             manual_tracks,
             context_tracks,
+            None,
             record.summary.loop_manual_only,
         );
         self.emit_event(Event::QueueChanged(summary));

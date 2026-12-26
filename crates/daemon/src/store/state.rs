@@ -72,6 +72,8 @@ pub struct PersistedQueueState {
     pub context_uri: Option<ContextUri>,
     pub manual_queue: Vec<TrackUri>,
     pub context_queue: Vec<TrackUri>,
+    #[serde(default)]
+    pub manual_cursor: Option<usize>,
     pub loop_manual_only: bool,
 }
 

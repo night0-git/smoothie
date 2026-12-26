@@ -985,6 +985,7 @@ mod tests {
             Some(simple("t1", "Artist A")),
             vec![simple("m1", "Artist M")],
             vec![simple("t2", "Artist A")],
+            None,
             true,
         );
         // Advance into the manual layer so history and current_layer are non-default.
@@ -1137,7 +1138,24 @@ mod tests {
         assert_eq!(qb.manual_cursor(), Some(3));
         assert_eq!(qb.manual_queue().len(), 4);
 
-        // restore_checkpoint re-attaches manual_cursor when resuming an active manual-loop track.
+        // restore_checkpoint re-attaches persisted manual_cursor even when loop_manual_only is off.
+        let mut restored_non_loop = QueueBuilder::new();
+        let summary_non_loop = restored_non_loop.restore_checkpoint(
+            Some(ContextUri::from("spotify:playlist:p_full")),
+            Some(simple("m2", "Artist M")),
+            vec![
+                simple("m1", "Artist M"),
+                simple("m2", "Artist M"),
+                simple("m3", "Artist M"),
+            ],
+            vec![simple("c1", "Artist C")],
+            Some(1),
+            false,
+        );
+        assert_eq!(summary_non_loop.manual_cursor, Some(1));
+        assert_eq!(restored_non_loop.current_layer(), QueueLayer::Manual);
+
+        // Legacy loop-manual checkpoints without manual_cursor still re-attach via current match.
         let mut restored = QueueBuilder::new();
         let summary = restored.restore_checkpoint(
             Some(ContextUri::from("spotify:playlist:p_full")),
@@ -1148,6 +1166,7 @@ mod tests {
                 simple("m3", "Artist M"),
             ],
             vec![simple("c1", "Artist C")],
+            None,
             true,
         );
         assert_eq!(summary.manual_cursor, Some(1));

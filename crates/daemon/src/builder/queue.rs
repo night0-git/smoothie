@@ -7,7 +7,7 @@ use smoothie_protocol::{
 };
 
 use crate::builder::BuilderError;
-use crate::builder::identity::{SmartDedupeIndex, tracks_match_relink};
+use crate::builder::identity::{SmartDedupeIndex, tracks_match_isrc, tracks_match_relink};
 use crate::builder::ops::{apply_op, shuffle_slice};
 
 /// Maximum number of URIs sent directly in a single Spotify `PUT /me/player/play` call.
@@ -126,6 +126,7 @@ impl QueueBuilder {
         current: Option<TrackSummary>,
         manual_queue: Vec<TrackSummary>,
         context_queue: Vec<TrackSummary>,
+        manual_cursor: Option<usize>,
         loop_manual_only: bool,
     ) -> QueueSummary {
         self.undo_stack.clear();
@@ -138,15 +139,22 @@ impl QueueBuilder {
             context_queue,
             loop_manual_only,
         );
-        // When resuming a manual-looping session whose active track is already stored inside
-        // `manual_queue`, re-attach the cursor so clients highlight it without duplicating it.
-        if self.loop_manual_only
-            && let Some(cur) = &self.current
-            && let Some(idx) = self
-                .manual_queue
-                .iter()
-                .position(|tr| tracks_match_relink(tr, cur))
-        {
+        // Re-attach the persisted cursor when valid; fall back to matching `current` inside
+        // `manual_queue` for older loop-manual checkpoints saved before `manual_cursor` existed.
+        let resolved_cursor = manual_cursor
+            .filter(|&idx| idx < self.manual_queue.len())
+            .or_else(|| {
+                if self.loop_manual_only
+                    && let Some(cur) = &self.current
+                {
+                    self.manual_queue
+                        .iter()
+                        .position(|tr| tracks_match_relink(tr, cur))
+                } else {
+                    None
+                }
+            });
+        if let Some(idx) = resolved_cursor {
             self.current_layer = QueueLayer::Manual;
             self.manual_cursor = Some(idx);
         }
@@ -317,6 +325,37 @@ impl QueueBuilder {
             || self.loop_manual_only
             || self.manual_cursor.is_some()
             || self.manual_resume_index.is_some()
+    }
+
+    /// Returns true when a flattened Spotify Connect queue (`remote_current` + `remote_ctx`)
+    /// matches this builder's own materialized playback order, indicating Connect is echoing
+    /// our previously flushed local queue rather than an unrelated remote session.
+    pub fn matches_flattened_remote(
+        &self,
+        remote_current: Option<&TrackSummary>,
+        remote_ctx: &[TrackSummary],
+    ) -> bool {
+        let (Some(local_cur), Some(rem_cur)) = (&self.current, remote_current) else {
+            return false;
+        };
+        if !(tracks_match_relink(local_cur, rem_cur) || tracks_match_isrc(local_cur, rem_cur)) {
+            return false;
+        }
+
+        let expected = self.materialized_tracks(1 + remote_ctx.len(), false);
+        let expected_upcoming = &expected[1..];
+        if expected_upcoming.is_empty() {
+            return remote_ctx.is_empty();
+        }
+        if remote_ctx.is_empty() {
+            return false;
+        }
+
+        let check_len = expected_upcoming.len().min(remote_ctx.len());
+        expected_upcoming[..check_len]
+            .iter()
+            .zip(&remote_ctx[..check_len])
+            .all(|(exp, rem)| tracks_match_relink(exp, rem) || tracks_match_isrc(exp, rem))
     }
 
     /// Replaces only `external_queue` when it changed, preserving `current`, `manual_queue`,

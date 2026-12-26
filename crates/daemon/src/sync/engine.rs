@@ -497,10 +497,20 @@ where
                     let (ext, ctx) = split_backend_queue(snap.upcoming);
                     // Preserve local layering and longer synthetic queues against Spotify's
                     // flattened ~20-track upcoming snapshot.
-                    let preserve_local = self.sync_state == SyncState::LocalActive
-                        && (self.queue.has_local_layering()
-                            || (is_synthetic_webapi_context(self.playback.context_uri.as_ref())
-                                && self.queue.context_queue().len() > ctx.len()));
+                    let preserve_local = match self.sync_state {
+                        SyncState::LocalActive | SyncState::ClaimingLocal => {
+                            self.queue.has_local_layering()
+                                || (is_synthetic_webapi_context(self.playback.context_uri.as_ref())
+                                    && self.queue.context_queue().len() > ctx.len())
+                        }
+                        SyncState::RemoteActive => {
+                            self.queue.has_local_layering()
+                                && self
+                                    .queue
+                                    .matches_flattened_remote(self.playback.item.as_ref(), &ctx)
+                        }
+                        _ => false,
+                    };
                     let prev_rev = self.queue.summary().revision;
                     if preserve_local {
                         self.queue.sync_external_only(ext);

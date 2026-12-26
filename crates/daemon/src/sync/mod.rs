@@ -3101,4 +3101,157 @@ mod tests {
         engine.toggle_play().await.unwrap();
         assert_eq!(engine.sync_state(), SyncState::Detached);
     }
+
+    #[tokio::test]
+    async fn cold_start_remote_and_claiming_queue_changed_preserves_matching_manual_layer() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend.clone(), net, SyncConfig::default(), None, ev_tx);
+
+        // Cold-start restores manual_queue + manual_cursor + context_queue before Connect attaches.
+        engine.queue_mut().restore_checkpoint(
+            Some(ContextUri::from("spotify:playlist:pl_cold")),
+            Some(mk_track("m1")),
+            vec![mk_track("m1"), mk_track("m2")],
+            vec![mk_track("c1"), mk_track("c2")],
+            Some(0),
+            false,
+        );
+        assert!(!engine.queue().is_dirty());
+
+        // Soloist connects in RemoteActive echoing our previously flushed session ([m1, m2, c1]).
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Paused,
+                is_active: false,
+                context_uri: None,
+                item: Some(mk_track("m1")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![
+                    BackendQueueItem {
+                        uid: "ext1".to_owned(),
+                        source: BackendQueueSource::ExternalQueue,
+                        track: mk_track("e1"),
+                    },
+                    BackendQueueItem {
+                        uid: "ctx1".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: mk_track("m2"),
+                    },
+                    BackendQueueItem {
+                        uid: "ctx2".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: mk_track("c1"),
+                    },
+                ],
+            }))
+            .await;
+
+        // All 3 layers stay intact: external updated from Connect, manual + cursor + context preserved.
+        assert_eq!(
+            engine
+                .queue()
+                .external_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:e1"]
+        );
+        assert_eq!(
+            engine
+                .queue()
+                .manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m1", "spotify:track:m2"]
+        );
+        assert_eq!(engine.queue().manual_cursor(), Some(0));
+        assert_eq!(
+            engine
+                .queue()
+                .context_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:c1", "spotify:track:c2"]
+        );
+        let _ = drain_events(&mut ev_rx);
+
+        // During ClaimingLocal, a flattened QueueChanged must also preserve manual_queue.
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+        engine.claim_local().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::ClaimingLocal);
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![BackendQueueItem {
+                    uid: "flat_claim".to_owned(),
+                    source: BackendQueueSource::Context,
+                    track: mk_track("m2"),
+                }],
+            }))
+            .await;
+        assert_eq!(engine.queue().manual_queue().len(), 2);
+        assert_eq!(engine.queue().manual_cursor(), Some(0));
+        assert!(engine.queue().external_queue().is_empty());
+
+        // Switching to an unrelated track on a remote device still replaces stale local layering.
+        engine
+            .on_backend_event(BackendEvent::CommandFailed {
+                command: "activate".to_owned(),
+                message: "aborted".to_owned(),
+            })
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_phone")),
+                item: Some(mk_track("phone_1")),
+                position: None,
+                volume_pct: 60,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![BackendQueueItem {
+                    uid: "phone_next".to_owned(),
+                    source: BackendQueueSource::Context,
+                    track: mk_track("phone_2"),
+                }],
+            }))
+            .await;
+        assert!(engine.queue().manual_queue().is_empty());
+        assert_eq!(engine.queue().manual_cursor(), None);
+        assert_eq!(
+            engine
+                .queue()
+                .context_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:phone_2"]
+        );
+    }
 }

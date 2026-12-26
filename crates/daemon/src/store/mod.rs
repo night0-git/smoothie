@@ -387,6 +387,7 @@ mod tests {
             context_uri: Some(ctx),
             manual_queue: vec![TrackUri::from("spotify:track:m1")],
             context_queue: vec![TrackUri::from("spotify:track:c1")],
+            manual_cursor: Some(0),
             loop_manual_only: true,
         };
         store.save_queue_checkpoint(&checkpoint, 6_000).unwrap();
