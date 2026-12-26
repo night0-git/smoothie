@@ -2137,4 +2137,57 @@ mod tests {
         assert!(net.state.lock().unwrap().play_uris_calls.is_empty());
     }
 
+    #[tokio::test]
+    async fn play_tracks_windows_large_offset_and_command_failed_respects_command_and_origin() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        // 1. play_tracks with 1,200 tracks at offset = 1100 sends window [1100..1200] with offset 0.
+        let tracks: Vec<TrackSummary> = (0..1_200).map(|i| mk_track(&format!("t{i}"))).collect();
+        engine.play_tracks(tracks, 1_100, 3_000).await.unwrap();
+        {
+            let calls = &net.state.lock().unwrap().play_uris_calls;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].1.len(), 100);
+            assert_eq!(calls[0].1[0].as_str(), "spotify:track:t1100");
+            assert_eq!(calls[0].1[99].as_str(), "spotify:track:t1199");
+            assert_eq!(calls[0].2, 0);
+            assert_eq!(calls[0].3, 3_000);
+        }
+
+        // 2. CommandFailed from Detached claim: non-activate stays ClaimingLocal; activate restores Detached.
+        let backend2 = MockBackend::new("local-dev");
+        let net2 = MockNet::new(None);
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let mut engine2 = SyncEngine::new(backend2, net2, SyncConfig::default(), None, ev_tx2);
+
+        assert_eq!(engine2.sync_state(), SyncState::Detached);
+        engine2.claim_local().await.unwrap();
+        assert_eq!(engine2.sync_state(), SyncState::ClaimingLocal);
+
+        engine2
+            .on_backend_event(BackendEvent::CommandFailed {
+                command: "get_queue".to_owned(),
+                message: "transient error".to_owned(),
+            })
+            .await;
+        assert_eq!(engine2.sync_state(), SyncState::ClaimingLocal);
+
+        engine2
+            .on_backend_event(BackendEvent::CommandFailed {
+                command: "activate".to_owned(),
+                message: "activate rejected".to_owned(),
+            })
+            .await;
+        assert_eq!(engine2.sync_state(), SyncState::Detached);
+    }
+
 }

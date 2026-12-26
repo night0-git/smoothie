@@ -478,8 +478,19 @@ where
                     sync_state = ?self.sync_state,
                     "backend command failed"
                 );
-                if self.sync_state == SyncState::ClaimingLocal {
-                    self.set_sync_state(SyncState::RemoteActive);
+                if self.sync_state == SyncState::ClaimingLocal && command == "activate" {
+                    let has_remote = self
+                        .playback
+                        .active_device
+                        .as_ref()
+                        .is_some_and(|d| !d.is_local)
+                        || self.playback.item.is_some()
+                        || !matches!(self.playback.status, PlaybackStatus::Idle);
+                    self.set_sync_state(if has_remote {
+                        SyncState::RemoteActive
+                    } else {
+                        SyncState::Detached
+                    });
                 }
                 self.emit_always(Event::Notice {
                     level: NoticeLevel::Warning,
@@ -806,15 +817,16 @@ where
         self.pending_context_prefs = None;
         self.pending_clean_skip_until = None;
 
-        let send_len = uris.len().min(DIRECT_URI_PLAY_LIMIT);
-        let send_offset = clamped_offset.min(send_len.saturating_sub(1));
+        let win_start = if clamped_offset >= DIRECT_URI_PLAY_LIMIT {
+            clamped_offset
+        } else {
+            0
+        };
+        let win_end = (win_start + DIRECT_URI_PLAY_LIMIT).min(uris.len());
+        let send_offset = clamped_offset - win_start;
+        let send_uris = &uris[win_start..win_end];
         self.net
-            .play_uris(
-                target_dev.as_ref(),
-                &uris[..send_len],
-                send_offset,
-                position_ms,
-            )
+            .play_uris(target_dev.as_ref(), send_uris, send_offset, position_ms)
             .await?;
 
         let current = tracks[clamped_offset].clone();
