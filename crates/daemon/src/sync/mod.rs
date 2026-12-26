@@ -3048,4 +3048,54 @@ mod tests {
         ));
         assert_eq!(engine.playback_state().status, PlaybackStatus::Paused);
     }
+
+    #[tokio::test]
+    async fn claim_local_requires_logged_in_backend_and_recovers_on_unknown_error_or_timeout() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let cfg = SyncConfig {
+            confirm_timeout: Duration::from_millis(30),
+            transfer_cooldown: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let mut engine = SyncEngine::new(backend.clone(), net, cfg, None, ev_tx);
+
+        // Before Soloist is logged in or registered, claim_local must fail fast instead of
+        // sending `activate` and wedging in ClaimingLocal.
+        backend.state.lock().unwrap().registered = false;
+        assert!(matches!(
+            engine.claim_local().await,
+            Err(SyncError::LocalDeviceUnavailable)
+        ));
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+        assert_eq!(backend.state.lock().unwrap().activates, 0);
+
+        // Once logged in, ClaimingLocal recovers immediately on Soloist `{"type":"error"}`
+        // (`command == "unknown"`).
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+        engine.claim_local().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::ClaimingLocal);
+        engine
+            .on_backend_event(BackendEvent::CommandFailed {
+                command: "unknown".to_owned(),
+                message: "command requires authentication".to_owned(),
+            })
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+
+        // If ClaimingLocal receives no confirmation within confirm_timeout, subsequent commands
+        // expire the stale claim instead of staying wedged forever.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        engine.claim_local().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::ClaimingLocal);
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        engine.toggle_play().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+    }
 }

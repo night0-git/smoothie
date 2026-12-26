@@ -999,4 +999,17 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn parse_ws_event_parses_soloist_error_frames_as_command_failed() {
+        let ev = soloist::parse_ws_event(&json!({
+            "type": "error",
+            "message": "command requires authentication"
+        }));
+        assert!(matches!(
+            ev,
+            Some(BackendEvent::CommandFailed { command, message })
+                if command == "unknown" && message == "command requires authentication"
+        ));
+    }
 }

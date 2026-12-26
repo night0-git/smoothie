@@ -578,7 +578,7 @@ impl PlaybackBackend for SoloistBackend {
                 match rx.recv().await {
                     Ok(BackendEvent::QueueChanged(snap)) => return Ok(snap),
                     Ok(BackendEvent::CommandFailed { command, message })
-                        if command == "get_queue" =>
+                        if command == "get_queue" || command == "unknown" =>
                     {
                         return Err(PlaybackError::Protocol(format!(
                             "get_queue failed: {message}"
@@ -1693,6 +1693,22 @@ pub(crate) fn parse_ws_event(payload: &Value) -> Option<BackendEvent> {
                 command,
                 message: error.to_owned(),
             })
+        }
+        "error" => {
+            let message = payload
+                .get("message")
+                .or_else(|| payload.get("error"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown soloist error")
+                .to_owned();
+            let command = payload
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_owned();
+            Some(BackendEvent::CommandFailed { command, message })
         }
         _ => None,
     }

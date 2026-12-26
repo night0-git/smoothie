@@ -49,6 +49,7 @@ pub struct SyncEngine<B, N> {
     playback: PlaybackState,
     queue: QueueBuilder,
     last_transfer_at: Option<Instant>,
+    claiming_started_at: Option<Instant>,
     scratch_playlist_id: Option<PlaylistId>,
     expiry_warning_emitted: bool,
     backend_logged_in: bool,
@@ -92,6 +93,7 @@ where
             },
             queue: QueueBuilder::new(),
             last_transfer_at: None,
+            claiming_started_at: None,
             scratch_playlist_id,
             expiry_warning_emitted: false,
             backend_logged_in: false,
@@ -523,7 +525,9 @@ where
                     sync_state = ?self.sync_state,
                     "backend command failed"
                 );
-                if self.sync_state == SyncState::ClaimingLocal && command == "activate" {
+                if self.sync_state == SyncState::ClaimingLocal
+                    && (command == "activate" || command == "unknown")
+                {
                     let has_remote = self
                         .playback
                         .active_device
@@ -581,8 +585,14 @@ where
     ///   `PUT /me/player`, calling `PUT /me/player/play` directly with owned queue tracks
     ///   or Soloist's mirrored `get_queue(0)` context window.
     pub async fn claim_local(&mut self) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         if self.sync_state == SyncState::LocalActive {
             return Ok(());
+        }
+        if !self.backend.is_connected()
+            || (!self.backend_logged_in && !self.backend.is_registered())
+        {
+            return Err(SyncError::LocalDeviceUnavailable);
         }
         self.ensure_transfer_allowed()?;
 
@@ -631,6 +641,7 @@ where
         target_device_id: &DeviceId,
         handoff_queue: bool,
     ) -> Result<Option<PlaylistId>, SyncError> {
+        self.expire_stale_claim();
         if self.backend.device_id().as_ref() == Some(target_device_id) {
             self.claim_local().await?;
             return Ok(self.scratch_playlist_id.clone());
@@ -1040,6 +1051,7 @@ where
 
     /// Pauses active playback (local WS when `LocalActive`, Web API when remote).
     pub async fn pause(&mut self) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.pause().await?,
             TransportRoute::Remote(target) => {
@@ -1064,6 +1076,7 @@ where
 
     /// Resumes active playback (local WS when `LocalActive`, Web API when remote).
     pub async fn resume(&mut self) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.resume().await?,
             TransportRoute::Remote(target) => {
@@ -1097,6 +1110,7 @@ where
 
     /// Skips to the next track, flushing pending local queue edits immediately if dirty.
     pub async fn next(&mut self) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         match self.resolve_transport_route()? {
             TransportRoute::Local => {
                 // When server-side external queue entries remain ahead of local layers, delegate
@@ -1133,6 +1147,7 @@ where
 
     /// Steps to the previous track.
     pub async fn prev(&mut self) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         match self.resolve_transport_route()? {
             TransportRoute::Local => {
                 if self.queue.is_dirty() {
@@ -1167,6 +1182,7 @@ where
 
     /// Seeks to `position_ms`.
     pub async fn seek(&mut self, position_ms: u64) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.seek(position_ms).await?,
             TransportRoute::Remote(target) => {
@@ -1186,6 +1202,7 @@ where
 
     /// Sets volume percentage (`0..=100`).
     pub async fn set_volume(&mut self, pct: u8) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         let clamped = pct.min(100);
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.set_volume(clamped).await?,
@@ -1208,6 +1225,7 @@ where
 
     /// Toggles shuffle mode.
     pub async fn set_shuffle(&mut self, enabled: bool) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         self.ensure_not_transferring()?;
         self.pending_context_prefs = None;
         if self.playback.shuffle == enabled {
@@ -1239,6 +1257,7 @@ where
 
     /// Sets repeat mode (`Off`, `Context`, `Track`).
     pub async fn set_repeat(&mut self, mode: RepeatMode) -> Result<(), SyncError> {
+        self.expire_stale_claim();
         self.ensure_not_transferring()?;
         self.pending_context_prefs = None;
         if self.playback.repeat == mode {
@@ -1856,6 +1875,32 @@ where
         }
     }
 
+    fn expire_stale_claim(&mut self) {
+        if self.sync_state == SyncState::ClaimingLocal
+            && self
+                .claiming_started_at
+                .is_some_and(|started| started.elapsed() >= self.cfg.confirm_timeout)
+        {
+            let has_remote = self
+                .playback
+                .active_device
+                .as_ref()
+                .is_some_and(|d| !d.is_local)
+                || self.playback.item.is_some()
+                || !matches!(self.playback.status, PlaybackStatus::Idle);
+            tracing::warn!(
+                target: "daemon::sync",
+                timeout_ms = self.cfg.confirm_timeout.as_millis() as u64,
+                "ClaimingLocal timed out without backend confirmation; restoring state"
+            );
+            self.set_sync_state(if has_remote {
+                SyncState::RemoteActive
+            } else {
+                SyncState::Detached
+            });
+        }
+    }
+
     fn set_sync_state(&mut self, next: SyncState) {
         if self.sync_state != next {
             tracing::info!(
@@ -1867,6 +1912,11 @@ where
                 "sync state transition"
             );
             self.sync_state = next;
+            self.claiming_started_at = if next == SyncState::ClaimingLocal {
+                Some(Instant::now())
+            } else {
+                None
+            };
             self.emit_always(Event::SyncStateChanged {
                 state: next,
                 active_device_id: self.playback.active_device_id().cloned(),
