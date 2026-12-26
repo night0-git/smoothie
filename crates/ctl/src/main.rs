@@ -990,4 +990,485 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn cli_parses_transport_sync_queue_library_and_stage_commands() {
+        use smoothie_protocol::{PlaylistSetOp, RepeatMode};
+
+        let cases: &[(&[&str], Command)] = &[
+            (&["smoothie-ctl", "shutdown"], Command::ShutdownDaemon),
+            (
+                &[
+                    "smoothie-ctl",
+                    "play",
+                    "spotify:track:t1",
+                    "spotify:track:t2",
+                    "--offset",
+                    "1",
+                    "--position-ms",
+                    "5000",
+                ],
+                Command::PlayTracks {
+                    uris: vec![
+                        TrackUri::from("spotify:track:t1"),
+                        TrackUri::from("spotify:track:t2"),
+                    ],
+                    offset: 1,
+                    position_ms: 5000,
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "play",
+                    "--context",
+                    "spotify:playlist:p1",
+                    "--offset",
+                    "2",
+                    "--position-ms",
+                    "1500",
+                    "--resume-saved",
+                    "--no-saved-prefs",
+                ],
+                Command::PlayContext {
+                    context_uri: ContextUri::from("spotify:playlist:p1"),
+                    offset: Some(Offset::Position(2)),
+                    position_ms: 1500,
+                    resume_saved: true,
+                    apply_saved_prefs: false,
+                },
+            ),
+            (&["smoothie-ctl", "pause"], Command::Pause),
+            (&["smoothie-ctl", "resume"], Command::Resume),
+            (&["smoothie-ctl", "toggle"], Command::TogglePlay),
+            (&["smoothie-ctl", "next"], Command::Next),
+            (&["smoothie-ctl", "prev"], Command::Prev),
+            (
+                &["smoothie-ctl", "seek", "42000"],
+                Command::Seek { position_ms: 42000 },
+            ),
+            (
+                &["smoothie-ctl", "volume", "60"],
+                Command::SetVolume { pct: 60 },
+            ),
+            (
+                &["smoothie-ctl", "shuffle", "on"],
+                Command::SetShuffle { enabled: true },
+            ),
+            (
+                &["smoothie-ctl", "shuffle", "off"],
+                Command::SetShuffle { enabled: false },
+            ),
+            (
+                &["smoothie-ctl", "repeat", "context"],
+                Command::SetRepeat {
+                    mode: RepeatMode::Context,
+                },
+            ),
+            (
+                &["smoothie-ctl", "repeat", "track"],
+                Command::SetRepeat {
+                    mode: RepeatMode::Track,
+                },
+            ),
+            (
+                &["smoothie-ctl", "repeat", "off"],
+                Command::SetRepeat {
+                    mode: RepeatMode::Off,
+                },
+            ),
+            (&["smoothie-ctl", "devices"], Command::ListDevices),
+            (&["smoothie-ctl", "claim"], Command::ClaimLocal),
+            (
+                &["smoothie-ctl", "transfer", "dev_1"],
+                Command::TransferTo {
+                    device_id: DeviceId::from("dev_1"),
+                    handoff_queue: true,
+                },
+            ),
+            (
+                &["smoothie-ctl", "transfer", "dev_1", "--no-handoff"],
+                Command::TransferTo {
+                    device_id: DeviceId::from("dev_1"),
+                    handoff_queue: false,
+                },
+            ),
+            (&["smoothie-ctl", "reconcile"], Command::ReconcileNow),
+            (
+                &["smoothie-ctl", "snapshots", "list"],
+                Command::ListSessionSnapshots,
+            ),
+            (
+                &["smoothie-ctl", "snapshots", "resume", "9"],
+                Command::ResumeSessionSnapshot { id: SnapshotId(9) },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "queue",
+                    "list",
+                    "--offset",
+                    "4",
+                    "--limit",
+                    "12",
+                ],
+                Command::GetQueueSlice {
+                    offset: 4,
+                    limit: 12,
+                },
+            ),
+            (
+                &["smoothie-ctl", "queue", "next", "spotify:track:t1"],
+                Command::QueueInsertNext {
+                    uris: vec![TrackUri::from("spotify:track:t1")],
+                },
+            ),
+            (
+                &["smoothie-ctl", "queue", "append", "spotify:track:t2"],
+                Command::QueueAppend {
+                    uris: vec![TrackUri::from("spotify:track:t2")],
+                },
+            ),
+            (
+                &["smoothie-ctl", "queue", "remove", "0", "3"],
+                Command::QueueRemove {
+                    indices: vec![0, 3],
+                },
+            ),
+            (
+                &["smoothie-ctl", "queue", "move", "2", "0"],
+                Command::QueueMove { from: 2, to: 0 },
+            ),
+            (
+                &["smoothie-ctl", "queue", "loop-manual", "on"],
+                Command::QueueSetLoopManual { enabled: true },
+            ),
+            (
+                &["smoothie-ctl", "queue", "clear-external"],
+                Command::QueueClearExternal,
+            ),
+            (&["smoothie-ctl", "queue", "undo"], Command::QueueUndo),
+            (&["smoothie-ctl", "queue", "redo"], Command::QueueRedo),
+            (
+                &["smoothie-ctl", "queue", "save", "Synthetic Mix", "--public"],
+                Command::QueueSaveAsPlaylist {
+                    name: "Synthetic Mix".to_owned(),
+                    public: true,
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "library",
+                    "search",
+                    "synth",
+                    "--limit",
+                    "15",
+                ],
+                Command::SearchLibrary {
+                    query: "synth".to_owned(),
+                    limit: 15,
+                },
+            ),
+            (
+                &["smoothie-ctl", "library", "playlists"],
+                Command::ListPlaylists,
+            ),
+            (
+                &["smoothie-ctl", "library", "tracks", "pl_1"],
+                Command::GetPlaylistTracks {
+                    playlist_id: PlaylistId::from("pl_1"),
+                },
+            ),
+            (
+                &["smoothie-ctl", "library", "liked"],
+                Command::GetLikedTracks,
+            ),
+            (
+                &["smoothie-ctl", "library", "sync"],
+                Command::TriggerLibrarySync { force_full: false },
+            ),
+            (
+                &["smoothie-ctl", "library", "sync", "--full"],
+                Command::TriggerLibrarySync { force_full: true },
+            ),
+            (
+                &["smoothie-ctl", "library", "lock", "pl_1"],
+                Command::SetPlaylistLocked {
+                    playlist_id: PlaylistId::from("pl_1"),
+                    locked: true,
+                },
+            ),
+            (
+                &["smoothie-ctl", "library", "unlock", "pl_1"],
+                Command::SetPlaylistLocked {
+                    playlist_id: PlaylistId::from("pl_1"),
+                    locked: false,
+                },
+            ),
+            (
+                &["smoothie-ctl", "library", "prefs", "spotify:playlist:p1"],
+                Command::GetContextPrefs {
+                    context_uri: ContextUri::from("spotify:playlist:p1"),
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "library",
+                    "set-prefs",
+                    "spotify:playlist:p1",
+                    "--shuffle",
+                    "on",
+                    "--repeat",
+                    "context",
+                ],
+                Command::SetContextPrefs {
+                    context_uri: ContextUri::from("spotify:playlist:p1"),
+                    prefs: ContextPlaybackPrefs {
+                        shuffle: true,
+                        repeat: RepeatMode::Context,
+                        last_track_uri: None,
+                        last_position_ms: 0,
+                        has_saved_queue: false,
+                    },
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "open", "pl_1"],
+                Command::StageOpen {
+                    playlist_id: PlaylistId::from("pl_1"),
+                },
+            ),
+            (
+                &[
+                    "smoothie-ctl",
+                    "stage",
+                    "tracks",
+                    "7",
+                    "--offset",
+                    "5",
+                    "--limit",
+                    "25",
+                ],
+                Command::StageGetTracks {
+                    stage_id: StageId(7),
+                    offset: 5,
+                    limit: 25,
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "transform", "7", "--reverse"],
+                Command::StageTransform {
+                    stage_id: StageId(7),
+                    ops: vec![BuilderOp::Reverse],
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "set-op", "7", "merge", "pl_2"],
+                Command::StageSetOp {
+                    stage_id: StageId(7),
+                    op: PlaylistSetOp::Merge,
+                    other_playlist_id: PlaylistId::from("pl_2"),
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "set-op", "7", "intersect", "pl_2"],
+                Command::StageSetOp {
+                    stage_id: StageId(7),
+                    op: PlaylistSetOp::Intersect,
+                    other_playlist_id: PlaylistId::from("pl_2"),
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "set-op", "7", "subtract", "pl_2"],
+                Command::StageSetOp {
+                    stage_id: StageId(7),
+                    op: PlaylistSetOp::Subtract,
+                    other_playlist_id: PlaylistId::from("pl_2"),
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "undo", "7"],
+                Command::StageUndo {
+                    stage_id: StageId(7),
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "redo", "7"],
+                Command::StageRedo {
+                    stage_id: StageId(7),
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "diff", "7"],
+                Command::StagePreviewDiff {
+                    stage_id: StageId(7),
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "commit", "7"],
+                Command::StageCommit {
+                    stage_id: StageId(7),
+                },
+            ),
+            (
+                &["smoothie-ctl", "stage", "discard", "7"],
+                Command::StageDiscard {
+                    stage_id: StageId(7),
+                },
+            ),
+        ];
+
+        for (args, expected) in cases {
+            let parsed = Cli::try_parse_from(*args).unwrap();
+            assert_eq!(build_command(parsed.command).unwrap(), *expected);
+        }
+
+        // Validation errors inside `build_command`.
+        let empty_play = Cli::try_parse_from(["smoothie-ctl", "play"]).unwrap();
+        assert!(build_command(empty_play.command).is_err());
+
+        let empty_queue_transform =
+            Cli::try_parse_from(["smoothie-ctl", "queue", "transform"]).unwrap();
+        assert!(build_command(empty_queue_transform.command).is_err());
+
+        let empty_stage_transform =
+            Cli::try_parse_from(["smoothie-ctl", "stage", "transform", "1"]).unwrap();
+        assert!(build_command(empty_stage_transform.command).is_err());
+    }
+
+    #[test]
+    fn cli_endpoint_settings_and_remaining_transform_flags() {
+        use smoothie_protocol::{AlbumRef, Endpoint};
+
+        let sock =
+            Cli::try_parse_from(["smoothie-ctl", "--socket", "/tmp/test.sock", "status"]).unwrap();
+        assert_eq!(
+            sock.resolve_endpoint(),
+            (
+                Endpoint::UnixSocket(std::path::PathBuf::from("/tmp/test.sock")),
+                true
+            )
+        );
+
+        let pipe =
+            Cli::try_parse_from(["smoothie-ctl", "--pipe", r"\\.\pipe\test", "status"]).unwrap();
+        assert_eq!(
+            pipe.resolve_endpoint(),
+            (Endpoint::NamedPipe(r"\\.\pipe\test".to_owned()), true)
+        );
+
+        let def = Cli::try_parse_from(["smoothie-ctl", "status"]).unwrap();
+        assert!(!def.resolve_endpoint().1);
+
+        assert!(
+            Cli::try_parse_from([
+                "smoothie-ctl",
+                "--socket",
+                "/tmp/a.sock",
+                "--pipe",
+                "pipe_a",
+                "status"
+            ])
+            .is_err()
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "smoothie-ctl",
+                "settings",
+                "--quality",
+                "very_high",
+                "--normalize",
+                "false",
+                "--audio-device",
+                "default",
+                "--initial-volume",
+                "75",
+                "--cache-size-mb",
+                "256",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["smoothie-ctl", "settings", "--initial-volume", "101"]).is_err()
+        );
+
+        let parsed = Cli::try_parse_from([
+            "smoothie-ctl",
+            "queue",
+            "transform",
+            "--drop-artist",
+            "Artist Plain",
+            "--keep-album",
+            "alb_1:Album One",
+            "--drop-album",
+            "Album Two",
+            "--filter-text",
+            "keep token",
+            "--drop-text",
+            "drop token",
+            "--min-ms",
+            "60000",
+            "--max-ms",
+            "300000",
+            "--no-explicit",
+            "--dedupe-exact",
+            "--reverse",
+            "--interleave",
+            "--slice-start",
+            "1",
+            "--slice-len",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(
+            build_command(parsed.command).unwrap(),
+            Command::QueueTransform {
+                ops: vec![
+                    BuilderOp::DropArtist {
+                        artist: ArtistRef {
+                            id: None,
+                            name: "Artist Plain".to_owned(),
+                        },
+                    },
+                    BuilderOp::KeepAlbum {
+                        album: AlbumRef {
+                            id: Some(AlbumId::from("alb_1")),
+                            name: "Album One".to_owned(),
+                        },
+                    },
+                    BuilderOp::DropAlbum {
+                        album: AlbumRef {
+                            id: None,
+                            name: "Album Two".to_owned(),
+                        },
+                    },
+                    BuilderOp::FilterText {
+                        query: "keep token".to_owned(),
+                        keep: true,
+                    },
+                    BuilderOp::FilterText {
+                        query: "drop token".to_owned(),
+                        keep: false,
+                    },
+                    BuilderOp::FilterDuration {
+                        min_ms: Some(60_000),
+                        max_ms: Some(300_000),
+                    },
+                    BuilderOp::FilterExplicit {
+                        allow_explicit: false,
+                    },
+                    BuilderOp::DedupeExact,
+                    BuilderOp::Reverse,
+                    BuilderOp::InterleaveByArtist,
+                    BuilderOp::Slice {
+                        start: 1,
+                        len: Some(5),
+                    },
+                ],
+            }
+        );
+    }
 }
