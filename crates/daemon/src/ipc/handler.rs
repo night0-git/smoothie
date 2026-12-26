@@ -1241,21 +1241,15 @@ where
                     .is_ok()
                 {
                     self.sync_changed_playlists.push(pid);
+                    self.library_sync.synced_playlists = self
+                        .library_sync
+                        .synced_playlists
+                        .saturating_add(1)
+                        .min(self.library_sync.total_playlists);
                 }
-                self.library_sync.synced_playlists = self
-                    .library_sync
-                    .synced_playlists
-                    .saturating_add(1)
-                    .min(self.library_sync.total_playlists);
                 self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
             }
             LibrarySyncMsg::PlaylistFailed { playlist_id, error } => {
-                self.library_sync.synced_playlists = self
-                    .library_sync
-                    .synced_playlists
-                    .saturating_add(1)
-                    .min(self.library_sync.total_playlists);
-                self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
                 self.emit_event(Event::Notice {
                     level: NoticeLevel::Warning,
                     code: NoticeCode::LibrarySyncFailed,
@@ -1270,7 +1264,6 @@ where
                 let _ = self.store.rebuild_fts();
                 let _ = self.store.set_last_library_sync_ms(completed_ms);
                 self.library_sync.phase = LibrarySyncPhase::Idle;
-                self.library_sync.synced_playlists = self.library_sync.total_playlists;
                 self.library_sync.last_completed_ms = Some(completed_ms);
                 self.library_sync_running = false;
                 self.emit_event(Event::LibrarySyncProgress(self.library_sync.clone()));
