@@ -909,7 +909,13 @@ where
     pub async fn pause(&mut self) -> Result<(), SyncError> {
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.pause().await?,
-            TransportRoute::Remote(target) => self.net.pause(target.as_ref()).await?,
+            TransportRoute::Remote(target) => {
+                self.net.pause(target.as_ref()).await?;
+                let projected = self.projected_position_ms();
+                self.playback.status = PlaybackStatus::Paused;
+                self.playback.position = Some(self.anchor_now(projected));
+                self.emit_playback_changed();
+            }
         }
         Ok(())
     }
@@ -918,7 +924,13 @@ where
     pub async fn resume(&mut self) -> Result<(), SyncError> {
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.resume().await?,
-            TransportRoute::Remote(target) => self.net.resume(target.as_ref()).await?,
+            TransportRoute::Remote(target) => {
+                self.net.resume(target.as_ref()).await?;
+                let projected = self.projected_position_ms();
+                self.playback.status = PlaybackStatus::Playing;
+                self.playback.position = Some(self.anchor_now(projected));
+                self.emit_playback_changed();
+            }
         }
         Ok(())
     }
@@ -995,6 +1007,11 @@ where
             TransportRoute::Local => self.backend.set_volume(clamped).await?,
             TransportRoute::Remote(target) => {
                 self.net.set_volume(target.as_ref(), clamped).await?;
+                self.playback.volume_pct = clamped;
+                if let Some(dev) = &mut self.playback.active_device {
+                    dev.volume_pct = Some(clamped);
+                }
+                self.emit_playback_changed();
             }
         }
         Ok(())

@@ -203,6 +203,8 @@ mod tests {
             u64,
         )>,
         pauses: Vec<Option<DeviceId>>,
+        resumes: Vec<Option<DeviceId>>,
+        volumes: Vec<(Option<DeviceId>, u8)>,
         created_playlists: usize,
         write_plans: usize,
         fail_next_play_uris: bool,
@@ -323,7 +325,8 @@ mod tests {
             Ok(())
         }
 
-        async fn resume(&self, _device_id: Option<&DeviceId>) -> Result<(), NetError> {
+        async fn resume(&self, device_id: Option<&DeviceId>) -> Result<(), NetError> {
+            self.state.lock().unwrap().resumes.push(device_id.cloned());
             Ok(())
         }
 
@@ -343,11 +346,12 @@ mod tests {
             Ok(())
         }
 
-        async fn set_volume(
-            &self,
-            _device_id: Option<&DeviceId>,
-            _pct: u8,
-        ) -> Result<(), NetError> {
+        async fn set_volume(&self, device_id: Option<&DeviceId>, pct: u8) -> Result<(), NetError> {
+            self.state
+                .lock()
+                .unwrap()
+                .volumes
+                .push((device_id.cloned(), pct));
             Ok(())
         }
 
@@ -1437,6 +1441,60 @@ mod tests {
             pb.volume_pct,
             dev_vol,
             pb.shuffle
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_toggle_play_alternates_and_volume_updates_snapshot() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("remote-speaker"),
+                name: "Speaker".to_owned(),
+                device_type: "Speaker".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(60),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 5_000,
+            timestamp_ms: 0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+            item: Some(mk_track("t1")),
+        });
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net.clone(), SyncConfig::default(), None, ev_tx);
+
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert_eq!(engine.playback_state().status, PlaybackStatus::Playing);
+
+        engine.toggle_play().await.unwrap();
+        engine.toggle_play().await.unwrap();
+        engine.set_volume(40).await.unwrap();
+
+        let (pause_count, resume_count, volume_calls) = {
+            let st = net.state.lock().unwrap();
+            (st.pauses.len(), st.resumes.len(), st.volumes.clone())
+        };
+        assert_eq!(
+            volume_calls,
+            vec![(Some(DeviceId::from("remote-speaker")), 40)]
+        );
+        let pb_vol = engine.playback_state().volume_pct;
+        let dev_vol = engine
+            .playback_state()
+            .active_device
+            .as_ref()
+            .and_then(|d| d.volume_pct);
+        assert!(
+            pause_count == 1 && resume_count == 1 && pb_vol == 40 && dev_vol == Some(40),
+            "expected 1 pause, 1 resume, volume=40; got pauses={pause_count}, resumes={resume_count}, playback.volume_pct={pb_vol}, active_device.volume_pct={dev_vol:?}"
         );
     }
 
