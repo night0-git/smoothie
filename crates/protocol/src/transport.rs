@@ -254,13 +254,26 @@ impl IpcListener {
 }
 
 #[cfg(unix)]
+fn ensure_socket_parent(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let created = !parent.exists();
+        std::fs::create_dir_all(parent)?;
+        if created {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn bind_unix(path: &PathBuf) -> io::Result<IpcListener> {
     use std::os::unix::fs::PermissionsExt;
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
+    ensure_socket_parent(path)?;
 
     if path.exists() {
         // Probe before unlinking so a second launch cannot steal a live daemon's socket.
@@ -434,5 +447,50 @@ mod tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_dir(sock_path.parent().unwrap());
+    }
+
+    #[test]
+    fn ensure_socket_parent_preserves_existing_mode_and_handles_empty_parent() {
+        // Bare relative paths yield an empty parent; must be a clean no-op without ENOENT.
+        ensure_socket_parent(std::path::Path::new("smoothied.sock")).unwrap();
+
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("smoothie-proto-perm-{pid}-{n}"));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Newly created parent directory receives 0o700.
+        ensure_socket_parent(&base.join("smoothied.sock")).unwrap();
+        let created_mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(created_mode, 0o700);
+
+        // Pre-existing parent directory keeps its original permissions unchanged.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_socket_parent(&base.join("smoothied.sock")).unwrap();
+        let preserved_mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(preserved_mode, 0o755);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bind_unix_preserves_existing_parent_permissions() {
+        let endpoint = temp_endpoint("existing-parent");
+        let sock_path = match &endpoint {
+            Endpoint::UnixSocket(p) => p.clone(),
+            Endpoint::NamedPipe(_) => unreachable!(),
+        };
+        let parent = sock_path.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let parent_mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
+        let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600);
+
+        drop(listener);
+        let _ = std::fs::remove_dir(parent);
     }
 }
