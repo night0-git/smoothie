@@ -250,6 +250,28 @@ impl QueueBuilder {
         self.dirty = false;
     }
 
+    /// Marks local queue state as dirty and bumps its revision.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.bump_revision();
+    }
+
+    /// Returns true when local manual layering or manual-only looping is active.
+    pub fn has_local_layering(&self) -> bool {
+        !self.manual_queue.is_empty()
+            || self.current_layer == QueueLayer::Manual
+            || self.loop_manual_only
+    }
+
+    /// Replaces only `external_queue` when it changed, preserving `current`, `manual_queue`,
+    /// `context_queue`, `loop_manual_only`, and `dirty`.
+    pub fn sync_external_only(&mut self, external_queue: Vec<TrackSummary>) {
+        if self.external_queue != external_queue {
+            self.external_queue = external_queue;
+            self.bump_revision();
+        }
+    }
+
     /// Clears `external_queue` after the playback layer finishes draining Spotify's
     /// server-side `source: "queue"` entries.
     pub(crate) fn clear_external(&mut self) {
@@ -673,9 +695,6 @@ impl QueueBuilder {
                 looped_to_manual_tail,
                 self_looped: false,
             });
-            if self.loop_manual_only && outgoing_layer == QueueLayer::Manual {
-                self.manual_queue.push(prev);
-            }
         }
 
         if !self.external_queue.is_empty() {

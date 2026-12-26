@@ -686,6 +686,7 @@ mod tests {
         mgr.remove(sid).unwrap();
         assert!(mgr.is_empty());
     }
+
     #[test]
     fn queue_builder_manual_loop_step_prev_round_trip_without_duplication() {
         // Two-track manual loop round trip.
@@ -808,6 +809,41 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["spotify:track:e1"]
         );
+    }
+
+    #[test]
+    fn queue_builder_layering_and_sync_external_only_helpers() {
+        let mut qb = QueueBuilder::new();
+        assert!(!qb.has_local_layering());
+
+        qb.sync_from_remote(
+            Some(ContextUri::from("spotify:playlist:p_ext")),
+            Some(simple("c0", "Artist A")),
+            vec![simple("e0", "Artist E")],
+            vec![simple("c1", "Artist A")],
+        );
+        assert!(!qb.has_local_layering());
+        assert!(!qb.is_dirty());
+
+        let rev_before = qb.summary().revision;
+        qb.sync_external_only(vec![simple("e0", "Artist E")]);
+        assert_eq!(qb.summary().revision, rev_before);
+
+        qb.sync_external_only(vec![simple("e1", "Artist E")]);
+        assert_eq!(qb.summary().revision, rev_before + 1);
+        assert!(!qb.is_dirty());
+        assert_eq!(qb.current().unwrap().uri.as_str(), "spotify:track:c0");
+        assert_eq!(qb.external_queue()[0].uri.as_str(), "spotify:track:e1");
+
+        qb.append(vec![simple("m0", "Artist M")]);
+        assert!(qb.has_local_layering());
+        qb.mark_clean();
+        assert!(!qb.is_dirty());
+
+        let rev_dirty = qb.summary().revision;
+        qb.mark_dirty();
+        assert!(qb.is_dirty());
+        assert_eq!(qb.summary().revision, rev_dirty + 1);
     }
 
     #[test]

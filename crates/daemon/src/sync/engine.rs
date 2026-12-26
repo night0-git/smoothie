@@ -316,6 +316,10 @@ where
                 // from active local snapshots so inactive pushes never clobber remote volume.
                 if snap.is_active {
                     self.playback.volume_pct = snap.volume_pct;
+                }
+                if snap.is_active
+                    || (!has_remote_device && self.sync_state != SyncState::RemoteActive)
+                {
                     self.playback.shuffle = snap.shuffle;
                     self.playback.repeat = snap.repeat;
                 }
@@ -465,13 +469,26 @@ where
                 ) && !self.queue.is_dirty()
                 {
                     let (ext, ctx) = split_backend_queue(snap.upcoming);
-                    self.queue.sync_from_remote(
-                        self.playback.context_uri.clone(),
-                        self.playback.item.clone(),
-                        ext,
-                        ctx,
-                    );
-                    self.emit_queue_changed();
+                    // Preserve local layering and longer synthetic queues against Spotify's
+                    // flattened ~20-track upcoming snapshot.
+                    let preserve_local = self.sync_state == SyncState::LocalActive
+                        && (self.queue.has_local_layering()
+                            || (is_synthetic_webapi_context(self.playback.context_uri.as_ref())
+                                && self.queue.context_queue().len() > ctx.len()));
+                    let prev_rev = self.queue.summary().revision;
+                    if preserve_local {
+                        self.queue.sync_external_only(ext);
+                    } else {
+                        self.queue.sync_from_remote(
+                            self.playback.context_uri.clone(),
+                            self.playback.item.clone(),
+                            ext,
+                            ctx,
+                        );
+                    }
+                    if self.queue.summary().revision != prev_rev {
+                        self.emit_queue_changed();
+                    }
                 }
             }
             BackendEvent::CommandFailed { command, message } => {
@@ -622,7 +639,8 @@ where
         let mut player_device_not_found = false;
         let outcome: Result<(), SyncError> = async {
             if !has_custom_queue {
-                self.net
+                if let Err(err) = self
+                    .net
                     .transfer_playback(target_device_id, was_playing)
                     .await
                 {
@@ -634,7 +652,8 @@ where
 
             let tracks = self.queue.materialized_tracks(usize::MAX, true);
             if tracks.is_empty() {
-                self.net
+                if let Err(err) = self
+                    .net
                     .transfer_playback(target_device_id, was_playing)
                     .await
                 {
@@ -646,7 +665,8 @@ where
 
             let uris: Vec<TrackUri> = tracks.iter().map(|t| t.uri.clone()).collect();
             if uris.len() <= DIRECT_URI_PLAY_LIMIT {
-                self.net
+                if let Err(err) = self
+                    .net
                     .play_uris(Some(target_device_id), &uris, 0, position_ms)
                     .await
                 {
@@ -672,7 +692,8 @@ where
                     .unwrap_or(0);
                 let ctx_uri = ContextUri::from(format!("spotify:playlist:{}", scratch_id.as_str()));
                 let anchor_off = Offset::Position(anchor_offset);
-                self.net
+                if let Err(err) = self
+                    .net
                     .play_context(
                         Some(target_device_id),
                         &ctx_uri,
@@ -803,11 +824,7 @@ where
                 // `progress_ms` is already current at fetch time; anchor to `now_epoch_ms()`.
                 self.playback.position = Some(PositionAnchor {
                     position_ms: r.progress_ms,
-                    timestamp_ms: if r.timestamp_ms > 0 {
-                        r.timestamp_ms
-                    } else {
-                        now_epoch_ms()
-                    },
+                    timestamp_ms: now_epoch_ms(),
                     speed: if r.is_playing { 1.0 } else { 0.0 },
                 });
                 self.playback.shuffle = r.shuffle;
@@ -1308,10 +1325,6 @@ where
         }
         .await;
 
-        // Deterministic cleanup: always restore volume.
-        let _ = self.backend.set_volume(saved_volume).await;
-        self.playback.volume_pct = saved_volume;
-
         match drain_result {
             Ok(()) => {
                 // Subscribe before issuing restore commands so confirmation events cannot race.
@@ -1502,7 +1515,8 @@ where
             self.queue.mark_clean();
             return Ok(());
         }
-        self.net
+        if let Err(err) = self
+            .net
             .play_uris(Some(&local_id), &uris, 0, position_ms)
             .await
         {
@@ -1786,6 +1800,7 @@ where
             self.playback.status = PlaybackStatus::Idle;
             self.playback.position = None;
             self.set_sync_state(SyncState::Detached);
+            self.emit_playback_changed();
         }
     }
 

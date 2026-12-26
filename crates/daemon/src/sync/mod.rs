@@ -2555,4 +2555,284 @@ mod tests {
         assert_eq!(engine2.sync_state(), SyncState::Detached);
     }
 
+    #[tokio::test]
+    async fn local_queue_changed_preserves_manual_layering_and_loop_after_flush() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_1")),
+                item: Some(mk_track("t0")),
+                position: Some(PositionAnchor {
+                    position_ms: 1_000,
+                    timestamp_ms: now_epoch_ms(),
+                    speed: 1.0,
+                }),
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        engine.queue_mut().sync_from_remote(
+            Some(ContextUri::from("spotify:playlist:pl_1")),
+            Some(mk_track("t0")),
+            Vec::new(),
+            vec![mk_track("t1"), mk_track("t2")],
+        );
+        engine
+            .queue_mut()
+            .insert_next(vec![mk_track("m1"), mk_track("m2")]);
+        engine.queue_mut().set_loop_manual_only(true);
+        assert!(engine.queue().is_dirty());
+
+        // Flushing via next() advances onto m1 (Manual layer) and marks clean.
+        engine.next().await.unwrap();
+        assert!(!engine.queue().is_dirty());
+        assert_eq!(
+            engine.queue().current_layer(),
+            smoothie_protocol::QueueLayer::Manual
+        );
+        assert!(engine.queue().loop_manual_only());
+        assert_eq!(
+            engine
+                .queue()
+                .manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m2"]
+        );
+        assert_eq!(engine.queue().context_queue().len(), 2);
+        let _ = drain_events(&mut ev_rx);
+
+        // Flattened backend QueueChanged with unchanged empty external_queue preserves all local
+        // layers and does not emit a redundant QueueChanged event.
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![BackendQueueItem {
+                    uid: "u1".to_owned(),
+                    source: BackendQueueSource::Context,
+                    track: mk_track("flat_0"),
+                }],
+            }))
+            .await;
+        assert!(drain_events(&mut ev_rx).is_empty());
+        assert_eq!(
+            engine.queue().current_layer(),
+            smoothie_protocol::QueueLayer::Manual
+        );
+        assert!(engine.queue().loop_manual_only());
+        assert_eq!(
+            engine
+                .queue()
+                .manual_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:m2"]
+        );
+        assert_eq!(
+            engine
+                .queue()
+                .context_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:t1", "spotify:track:t2"]
+        );
+
+        // Flattened backend QueueChanged carrying a new external queue track updates external_queue
+        // and emits QueueChanged while keeping manual_queue, current_layer, loop_manual_only, and
+        // context_queue intact.
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![
+                    BackendQueueItem {
+                        uid: "ext1".to_owned(),
+                        source: BackendQueueSource::ExternalQueue,
+                        track: mk_track("ext_1"),
+                    },
+                    BackendQueueItem {
+                        uid: "flat2".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: mk_track("flat_1"),
+                    },
+                ],
+            }))
+            .await;
+        let events = drain_events(&mut ev_rx);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::QueueChanged(q) if q.external_len == 1 && q.manual_len == 1 && q.context_len == 2 && q.loop_manual_only))
+        );
+        assert_eq!(
+            engine
+                .queue()
+                .external_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:ext_1"]
+        );
+        assert_eq!(
+            engine.queue().current_layer(),
+            smoothie_protocol::QueueLayer::Manual
+        );
+        assert!(engine.queue().loop_manual_only());
+        assert_eq!(engine.queue().manual_queue().len(), 1);
+        assert_eq!(engine.queue().context_queue().len(), 2);
+
+        // Also preserve loop_manual_only even when manual_queue is empty.
+        let backend2 = MockBackend::new("local-dev");
+        let net2 = MockNet::new(None);
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let mut engine2 = SyncEngine::new(backend2, net2, SyncConfig::default(), None, ev_tx2);
+        engine2
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_2")),
+                item: Some(mk_track("t0")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        engine2.queue_mut().sync_from_remote(
+            Some(ContextUri::from("spotify:playlist:pl_2")),
+            Some(mk_track("t0")),
+            Vec::new(),
+            vec![mk_track("c1"), mk_track("c2")],
+        );
+        engine2.queue_mut().set_loop_manual_only(true);
+        engine2.queue_mut().mark_clean();
+        assert!(engine2.queue().manual_queue().is_empty());
+
+        engine2
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![
+                    BackendQueueItem {
+                        uid: "ext2".to_owned(),
+                        source: BackendQueueSource::ExternalQueue,
+                        track: mk_track("ext_2"),
+                    },
+                    BackendQueueItem {
+                        uid: "ctx_only".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: mk_track("flat_ctx"),
+                    },
+                ],
+            }))
+            .await;
+        assert!(engine2.queue().loop_manual_only());
+        assert_eq!(
+            engine2
+                .queue()
+                .external_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:ext_2"]
+        );
+        assert_eq!(
+            engine2
+                .queue()
+                .context_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:c1", "spotify:track:c2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_queue_changed_does_not_truncate_longer_synthetic_context_queue() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+
+        let synthetic_ctx = ContextUri::from("spotify:webapi:synthetic123");
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(synthetic_ctx.clone()),
+                item: Some(mk_track("cur")),
+                position: Some(PositionAnchor {
+                    position_ms: 2_000,
+                    timestamp_ms: now_epoch_ms(),
+                    speed: 1.0,
+                }),
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+
+        let full_context: Vec<TrackSummary> = (0..25).map(|i| mk_track(&format!("c{i}"))).collect();
+        engine.queue_mut().sync_from_remote(
+            Some(synthetic_ctx),
+            Some(mk_track("cur")),
+            Vec::new(),
+            full_context,
+        );
+        assert!(!engine.queue().is_dirty());
+        assert!(!engine.queue().has_local_layering());
+        assert_eq!(engine.queue().context_queue().len(), 25);
+        let _ = drain_events(&mut ev_rx);
+
+        let mut shorter_upcoming = vec![BackendQueueItem {
+            uid: "ext1".to_owned(),
+            source: BackendQueueSource::ExternalQueue,
+            track: mk_track("ext_1"),
+        }];
+        for i in 0..10 {
+            shorter_upcoming.push(BackendQueueItem {
+                uid: format!("u{i}"),
+                source: BackendQueueSource::Context,
+                track: mk_track(&format!("c{i}")),
+            });
+        }
+
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: shorter_upcoming,
+            }))
+            .await;
+
+        let events = drain_events(&mut ev_rx);
+        assert!(events.iter().any(
+            |e| matches!(e, Event::QueueChanged(q) if q.external_len == 1 && q.context_len == 25)
+        ));
+        assert_eq!(engine.queue().context_queue().len(), 25);
+        assert_eq!(
+            engine.queue().context_queue()[0].uri.as_str(),
+            "spotify:track:c0"
+        );
+        assert_eq!(
+            engine.queue().context_queue()[24].uri.as_str(),
+            "spotify:track:c24"
+        );
+        assert_eq!(
+            engine
+                .queue()
+                .external_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:ext_1"]
+        );
+    }
 }

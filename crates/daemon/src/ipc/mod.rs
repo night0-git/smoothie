@@ -360,6 +360,7 @@ mod tests {
         fail_next_write_plan_after: Option<usize>,
         update_playlist_details_calls: Vec<PlaylistDetailsCall>,
         play_uris_attempts: usize,
+        play_uris_calls: Vec<Vec<TrackUri>>,
         fail_next_play_uris: bool,
         play_context_calls: Vec<(ContextUri, Option<smoothie_protocol::Offset>, u64)>,
         shuffles: Vec<(Option<DeviceId>, bool)>,
@@ -458,6 +459,7 @@ mod tests {
             {
                 let mut st = self.state.lock().unwrap();
                 st.play_uris_attempts += 1;
+                st.play_uris_calls.push(uris.to_vec());
                 if st.fail_next_play_uris {
                     st.fail_next_play_uris = false;
                     return Err(NetError::Api {
@@ -2974,6 +2976,363 @@ mod tests {
         cleanup_endpoint(&endpoint);
     }
 
+    #[tokio::test]
+    async fn play_context_resume_saved_marks_restored_custom_queue_dirty() {
+        let mut store = Store::open_in_memory().unwrap();
+        let pid = PlaylistId::from("pl_resume");
+        let ctx_uri = ContextUri::from("spotify:playlist:pl_resume");
+        let t1 = mk_track("t1", "Track One", "art_1", "Artist One");
+        let t2 = mk_track("t2", "Track Two", "art_2", "Artist Two");
+        let t3 = mk_track("t3", "Track Three", "art_3", "Artist Three");
+        let m1 = mk_track("m1", "Manual Saved", "art_4", "Artist Four");
+
+        store
+            .upsert_playlist_with_items(
+                &PlaylistWriteMeta {
+                    id: pid,
+                    name: "Resume List".to_owned(),
+                    owner_name: "synthetic_user".to_owned(),
+                    snapshot_id: "snap-1".to_owned(),
+                    public: Some(false),
+                    collaborative: false,
+                    cover_url: None,
+                },
+                &[
+                    StoredPlaylistTrack {
+                        track: t1.clone(),
+                        added_at: None,
+                    },
+                    StoredPlaylistTrack {
+                        track: t2.clone(),
+                        added_at: None,
+                    },
+                    StoredPlaylistTrack {
+                        track: t3.clone(),
+                        added_at: None,
+                    },
+                ],
+                1_000,
+            )
+            .unwrap();
+        store.upsert_tracks(std::slice::from_ref(&m1)).unwrap();
+        store
+            .save_context_resume_state(
+                &ctx_uri,
+                &crate::store::ContextResumeWrite {
+                    shuffle: false,
+                    repeat: RepeatMode::Off,
+                    last_track_uri: Some(t1.uri.clone()),
+                    last_position_ms: 12_000,
+                    queue: vec![
+                        crate::store::PersistedQueueItem {
+                            layer: QueueLayer::Manual,
+                            uri: m1.uri.clone(),
+                        },
+                        crate::store::PersistedQueueItem {
+                            layer: QueueLayer::Context,
+                            uri: t3.uri.clone(),
+                        },
+                        crate::store::PersistedQueueItem {
+                            layer: QueueLayer::Context,
+                            uri: t2.uri.clone(),
+                        },
+                    ],
+                    loop_manual_only: false,
+                },
+                2_000,
+            )
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("resume-dirty");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend.clone(),
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts =
+            smoothie_protocol::ConnectOptions::new(endpoint.clone(), true, false, "resume-dirty");
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        // Settle into LocalActive before issuing PlayContext { resume_saved: true }.
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: None,
+                item: Some(t1.clone()),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }));
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PositionSync(PositionAnchor {
+                position_ms: 500,
+                timestamp_ms: 1,
+                speed: 0.0,
+            }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                if matches!(ev, Event::PositionCorrected(a) if a.position_ms == 500) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("setup sentinel should arrive");
+
+        assert_eq!(
+            client
+                .request(Command::PlayContext {
+                    context_uri: ctx_uri,
+                    offset: None,
+                    position_ms: 0,
+                    resume_saved: true,
+                    apply_saved_prefs: false,
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+
+        // Simulate Soloist immediately pushing the unedited context queue.
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![
+                    BackendQueueItem {
+                        uid: "u1".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: t2.clone(),
+                    },
+                    BackendQueueItem {
+                        uid: "u2".to_owned(),
+                        source: BackendQueueSource::Context,
+                        track: t3.clone(),
+                    },
+                ],
+            }));
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PositionSync(PositionAnchor {
+                position_ms: 999,
+                timestamp_ms: 2,
+                speed: 0.0,
+            }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some((_seq, ev)) = events.next().await {
+                if matches!(ev, Event::PositionCorrected(a) if a.position_ms == 999) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("post-QueueChanged sentinel should arrive");
+
+        match client.request(Command::GetSnapshot).await.unwrap().1 {
+            ResponseData::Snapshot(snap) => {
+                assert!(
+                    snap.queue.dirty,
+                    "restored custom queue must stay dirty so Soloist QueueChanged cannot wipe it"
+                );
+                assert_eq!(snap.queue.manual_len, 1);
+                assert_eq!(snap.queue.context_len, 2);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+        match client
+            .request(Command::GetQueueSlice {
+                offset: 0,
+                limit: 10,
+            })
+            .await
+            .unwrap()
+            .1
+        {
+            ResponseData::QueueSlice(slice) => {
+                let uris: Vec<&str> = slice.entries.iter().map(|e| e.track.uri.as_str()).collect();
+                assert_eq!(
+                    uris,
+                    vec!["spotify:track:m1", "spotify:track:t3", "spotify:track:t2"]
+                );
+            }
+            other => panic!("expected QueueSlice, got {other:?}"),
+        }
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn resume_session_snapshot_loop_manual_unrolls_without_context_leakage() {
+        let mut store = Store::open_in_memory().unwrap();
+        let cur = mk_track("cur", "Current Snap", "art_1", "Artist One");
+        let m1 = mk_track("m1", "Manual One", "art_2", "Artist Two");
+        let m2 = mk_track("m2", "Manual Two", "art_3", "Artist Three");
+        let c1 = mk_track("c1", "Context One", "art_4", "Artist Four");
+        let c2 = mk_track("c2", "Context Two", "art_5", "Artist Five");
+        store
+            .upsert_tracks(&[cur.clone(), m1.clone(), m2.clone(), c1.clone(), c2.clone()])
+            .unwrap();
+
+        let snap_id = store
+            .save_session_snapshot(&NewSessionSnapshot {
+                label: "Manual Loop Session".to_owned(),
+                device_name: Some("Smoothie".to_owned()),
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_loop")),
+                track: cur.clone(),
+                position_ms: 8_000,
+                queue: vec![
+                    crate::store::PersistedQueueItem {
+                        layer: QueueLayer::Manual,
+                        uri: m1.uri.clone(),
+                    },
+                    crate::store::PersistedQueueItem {
+                        layer: QueueLayer::Manual,
+                        uri: m2.uri.clone(),
+                    },
+                    crate::store::PersistedQueueItem {
+                        layer: QueueLayer::Context,
+                        uri: c1.uri.clone(),
+                    },
+                    crate::store::PersistedQueueItem {
+                        layer: QueueLayer::Context,
+                        uri: c2.uri.clone(),
+                    },
+                ],
+                shuffle: false,
+                repeat: RepeatMode::Off,
+                loop_manual_only: true,
+                saved_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("resume-loop-manual");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let (mut client, _) = connect_and_hello(&endpoint, "resume-loop-client").await;
+
+        assert_eq!(
+            send_cmd(
+                &mut client,
+                1,
+                Command::ResumeSessionSnapshot { id: snap_id },
+            )
+            .await
+            .1,
+            Ok(ResponseData::Ack)
+        );
+
+        let play_calls = net.state.lock().unwrap().play_uris_calls.clone();
+        assert_eq!(play_calls.len(), 1);
+        let sent = &play_calls[0];
+        assert!(
+            sent.len() > 3,
+            "loop_manual_only should unroll repeated manual tracks into play_uris, got len={}",
+            sent.len()
+        );
+        assert_eq!(sent[0], cur.uri);
+        assert_eq!(sent[1], m1.uri);
+        assert_eq!(sent[2], m2.uri);
+        assert_eq!(sent[3], m1.uri);
+        assert!(
+            !sent.contains(&c1.uri) && !sent.contains(&c2.uri),
+            "context tracks must not leak into loop_manual_only play_uris"
+        );
+
+        match send_cmd(&mut client, 2, Command::GetSnapshot)
+            .await
+            .1
+            .unwrap()
+        {
+            ResponseData::Snapshot(snap) => {
+                assert!(snap.queue.loop_manual_only);
+                assert_eq!(snap.queue.manual_len, 2);
+                assert_eq!(snap.queue.context_len, 2);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+        match send_cmd(
+            &mut client,
+            3,
+            Command::GetQueueSlice {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await
+        .1
+        .unwrap()
+        {
+            ResponseData::QueueSlice(slice) => {
+                assert_eq!(slice.entries.len(), 4);
+                assert_eq!(slice.entries[0].layer, QueueLayer::Manual);
+                assert_eq!(slice.entries[0].track.uri, m1.uri);
+                assert_eq!(slice.entries[1].layer, QueueLayer::Manual);
+                assert_eq!(slice.entries[1].track.uri, m2.uri);
+                assert_eq!(slice.entries[2].layer, QueueLayer::Context);
+                assert_eq!(slice.entries[2].track.uri, c1.uri);
+                assert_eq!(slice.entries[3].layer, QueueLayer::Context);
+                assert_eq!(slice.entries[3].track.uri, c2.uri);
+            }
+            other => panic!("expected QueueSlice, got {other:?}"),
+        }
+
+        assert_eq!(
+            send_cmd(&mut client, 4, Command::ShutdownDaemon).await.1,
+            Ok(ResponseData::Ack)
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[cfg(feature = "extras-history")]
     #[tokio::test]
     async fn update_playlist_details_enforces_lock_and_updates_store_with_event() {
         let mut store = Store::open_in_memory().unwrap();

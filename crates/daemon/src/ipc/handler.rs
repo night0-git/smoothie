@@ -10,7 +10,10 @@ use smoothie_protocol::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::builder::{StageManager, plan_naive_replace, track_matches_uri_or_relink};
+use crate::builder::{
+    DIRECT_URI_PLAY_LIMIT, QueueBuilder, StageManager, plan_naive_replace,
+    track_matches_uri_or_relink,
+};
 use crate::ipc::sync_library::{LIKED_TRACKS_DELTA_TTL_MS, LibrarySyncMsg, spawn_library_sync};
 use crate::ipc::{
     DaemonConfig, NetRuntime, map_builder_err, map_net_err, map_store_err, map_sync_err,
@@ -361,8 +364,7 @@ where
         } else if matches!(
             cmd,
             Command::SaveToLibrary { .. } | Command::RemoveFromLibrary { .. }
-        );
-        let (cmd, reply) = if is_library_mutation {
+        ) {
             let (inner_tx, inner_rx) = oneshot::channel();
             match self.extras.try_dispatch(cmd, self.current_seq(), inner_tx) {
                 None => {
@@ -400,6 +402,9 @@ where
             let lagged = self
                 .drain_clear_external_backend_events(backend_rx, backend_open)
                 .await;
+            if lagged || res.is_err() {
+                self.request_backend_state().await;
+            }
             reply_seq = self.current_seq();
         }
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -904,8 +909,9 @@ where
         backend_open: &mut bool,
     ) -> bool {
         if !*backend_open {
-            return;
+            return false;
         }
+        let mut lagged = false;
         loop {
             match backend_rx.try_recv() {
                 Ok(ev) => match ev {
@@ -916,8 +922,7 @@ where
                     | BackendEvent::DeviceChanged { .. } => {
                         self.on_backend_event(ev).await;
                     }
-                    BackendEvent::DeviceChanged { .. }
-                    | BackendEvent::PlaybackState(_)
+                    BackendEvent::PlaybackState(_)
                     | BackendEvent::PlaybackStatusChanged(_)
                     | BackendEvent::TrackChanged(_)
                     | BackendEvent::ContextChanged(_)
@@ -1160,14 +1165,21 @@ where
             } else {
                 self.hydrate_tracks(&context_uris).await
             };
+            let should_mark_dirty = !manual_tracks.is_empty()
+                || resume.loop_manual_only
+                || !saved_ctx_tracks.is_empty();
             let current = self.sync.playback_state().item.clone();
-            let summary = self.sync.queue_mut().restore_checkpoint(
+            let mut summary = self.sync.queue_mut().restore_checkpoint(
                 Some(context_uri),
                 current,
                 manual_tracks,
                 saved_ctx_tracks,
                 resume.loop_manual_only,
             );
+            if should_mark_dirty {
+                self.sync.queue_mut().mark_dirty();
+                summary = self.sync.queue().summary();
+            }
             self.emit_event(Event::QueueChanged(summary));
         }
 
@@ -1210,10 +1222,15 @@ where
         let manual_tracks = self.hydrate_tracks(&manual_uris).await;
         let context_tracks = self.hydrate_tracks(&context_uris).await;
 
-        let mut play_list = Vec::with_capacity(1 + manual_tracks.len() + context_tracks.len());
-        play_list.push(record.summary.track.clone());
-        play_list.extend(manual_tracks.iter().cloned());
-        play_list.extend(context_tracks.iter().cloned());
+        let mut materialize_builder = QueueBuilder::new();
+        materialize_builder.restore_checkpoint(
+            record.summary.context_uri.clone(),
+            Some(record.summary.track.clone()),
+            manual_tracks.clone(),
+            context_tracks.clone(),
+            record.summary.loop_manual_only,
+        );
+        let play_list = materialize_builder.materialized_tracks(DIRECT_URI_PLAY_LIMIT, false);
 
         self.sync
             .play_tracks(play_list, 0, record.summary.position_ms)
