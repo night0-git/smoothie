@@ -1665,4 +1665,81 @@ mod tests {
             "local disconnect/expiry must preserve RemoteActive: after_disconnect=({state_after_disconnect:?}, {dev_after_disconnect:?}), after_expired=({state_after_expired:?}, {dev_after_expired:?})"
         );
     }
+    #[tokio::test]
+    async fn remote_active_propagates_updates_and_transitions_to_detached_on_idle() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("remote-phone"),
+                name: "Phone".to_owned(),
+                device_type: "Smartphone".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(72),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 5_000,
+            timestamp_ms: 0,
+            shuffle: true,
+            repeat: RepeatMode::Context,
+            context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+            item: Some(mk_track("t1")),
+        });
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net, SyncConfig::default(), None, ev_tx);
+
+        engine.reconcile_now().await.unwrap();
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+
+        // Remote advances to t2 and pauses; track/status propagate while remote volume/shuffle/repeat stay intact.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Paused,
+                is_active: false,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+                item: Some(mk_track("t2")),
+                position: Some(PositionAnchor {
+                    position_ms: 1_000,
+                    timestamp_ms: 0,
+                    speed: 0.0,
+                }),
+                volume_pct: 15,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::RemoteActive);
+        assert_eq!(engine.playback_state().status, PlaybackStatus::Paused);
+        assert_eq!(
+            engine
+                .playback_state()
+                .item
+                .as_ref()
+                .map(|t| t.uri.as_str()),
+            Some("spotify:track:t2")
+        );
+        assert_eq!(engine.playback_state().volume_pct, 72);
+        assert!(engine.playback_state().shuffle);
+        assert_eq!(engine.playback_state().repeat, RepeatMode::Context);
+
+        // Remote stops completely (Idle + item: None) -> transitions RemoteActive -> Detached.
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Idle,
+                is_active: false,
+                context_uri: None,
+                item: None,
+                position: None,
+                volume_pct: 15,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert_eq!(engine.sync_state(), SyncState::Detached);
+        assert!(engine.playback_state().active_device.is_none());
+    }
+
 }
