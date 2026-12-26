@@ -43,14 +43,14 @@ pub enum PlaybackError {
     #[error("playback backend websocket error: {0}")]
     WebSocket(String),
 
-    #[error("playback backend protocol error: {0}")]
-    Protocol(String),
-
     #[error("playback backend is disconnected")]
     Disconnected,
 
     #[error("playback backend timed out: {0}")]
     Timeout(String),
+
+    #[error("playback backend protocol error: {0}")]
+    Protocol(String),
 
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -600,6 +600,204 @@ mod tests {
         server.abort();
         let _ = std::fs::remove_dir_all(&builds_dir);
     }
+
+    #[tokio::test]
+    async fn soloist_startup_emits_single_ready_event() {
+        use std::collections::VecDeque;
+        use std::sync::RwLock;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::{Notify, mpsc};
+
+        let deferred: DeferredBackend<SoloistBackend> = DeferredBackend::new();
+        let mut events = deferred.subscribe();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(soloist::SoloistRuntime {
+            data_dir: None,
+            device_id: RwLock::new(None),
+            expires_in_days: RwLock::new(None),
+            connected: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
+            logged_in: AtomicBool::new(false),
+            cmd_tx,
+            event_tx: deferred.event_sender(),
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        });
+
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        writer
+            .write_all(
+                b"05:20:46.184 I [f:128] client expires in 74 days\n\
+                  05:20:46.235 I [main] ready, device_name=Smoothie device_id=syn-dev-1\n",
+            )
+            .await
+            .unwrap();
+        drop(writer);
+
+        soloist::drain_stdio(
+            reader,
+            Arc::clone(&rt),
+            Arc::new(Notify::new()),
+            Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        )
+        .await;
+
+        deferred.attach(SoloistBackend { rt }).await;
+
+        let mut ready_events = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, BackendEvent::Ready { .. }) {
+                ready_events.push(ev);
+            }
+        }
+
+        assert_eq!(
+            ready_events,
+            vec![BackendEvent::Ready {
+                device_id: Some(DeviceId::from("syn-dev-1")),
+                expires_in_days: Some(74),
+            }],
+            "startup should emit a single Ready event carrying both device_id and expires_in_days"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_queue_fails_fast_on_command_failed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let cmd: Value = serde_json::from_str(&text).unwrap();
+                    if cmd["command"].as_str() == Some("get_queue") {
+                        let unrelated = json!({
+                            "type": "command_result",
+                            "command": "seek",
+                            "error": "ignored"
+                        });
+                        ws.send(Message::Text(unrelated.to_string().into()))
+                            .await
+                            .unwrap();
+
+                        let failed = json!({
+                            "type": "command_result",
+                            "command": "get_queue",
+                            "error": "not logged in"
+                        });
+                        ws.send(Message::Text(failed.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let backend = SoloistBackend::connect_existing_ws(
+            &format!("ws://{addr}"),
+            Some(DeviceId::from("syn-dev-1")),
+            Some(30),
+        )
+        .await
+        .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_millis(600), backend.fetch_queue(0))
+            .await
+            .expect("fetch_queue should fail fast on command_result error");
+        let err = res.expect_err("fetch_queue must return Err when get_queue fails");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not logged in"),
+            "expected error mentioning \"not logged in\", got: {msg}"
+        );
+
+        backend.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_close_captures_delayed_soloist_expired_exit_code_10() {
+        use std::process::Stdio;
+        use std::sync::RwLock;
+        use std::sync::atomic::AtomicBool;
+        use tokio::process::Command;
+        use tokio::sync::{Notify, broadcast, mpsc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let close_ws = Arc::new(Notify::new());
+        let close_ws_srv = Arc::clone(&close_ws);
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            close_ws_srv.notified().await;
+            let _ = ws.close(None).await;
+        });
+
+        let (event_tx, mut events) = broadcast::channel(16);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(soloist::SoloistRuntime {
+            data_dir: None,
+            device_id: RwLock::new(Some(DeviceId::from("syn-dev-1"))),
+            expires_in_days: RwLock::new(Some(0)),
+            connected: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
+            logged_in: AtomicBool::new(false),
+            cmd_tx,
+            event_tx,
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        });
+
+        let ws_task = soloist::spawn_ws_loop(&format!("ws://{addr}"), Arc::clone(&rt), cmd_rx)
+            .await
+            .unwrap();
+
+        // Spawn a short-lived child that exits with code 10 shortly after the WS socket closes.
+        #[cfg(unix)]
+        let child = Command::new("sh")
+            .args(["-c", "sleep 0.05; exit 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 2 127.0.0.1 >NUL & exit /B 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        *rt.child.lock().await = Some(child);
+        close_ws.notify_one();
+
+        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("timed out waiting for disconnect or expiry event")
+            .expect("event channel closed unexpectedly");
+
+        let _ = ws_task.await;
+        if let Some(mut c) = rt.child.lock().await.take() {
+            let _ = c.wait().await;
+        }
+        server.abort();
+
+        assert_eq!(
+            event,
+            BackendEvent::Expired,
+            "expected BackendEvent::Expired when Soloist exits with code 10 shortly after WS close"
+        );
+    }
+
     #[test]
     fn parse_ws_event_handles_or_preserves_episode_uris() {
         let episode_item = json!({
@@ -801,121 +999,4 @@ mod tests {
             );
         }
     }
-    #[tokio::test]
-    async fn soloist_startup_emits_single_ready_event() {
-        use std::collections::VecDeque;
-        use std::sync::RwLock;
-        use std::sync::atomic::AtomicBool;
-        use tokio::io::AsyncWriteExt;
-        use tokio::sync::{Notify, mpsc};
-
-        let deferred: DeferredBackend<SoloistBackend> = DeferredBackend::new();
-        let mut events = deferred.subscribe();
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let rt = Arc::new(soloist::SoloistRuntime {
-            data_dir: None,
-            device_id: RwLock::new(None),
-            expires_in_days: RwLock::new(None),
-            connected: AtomicBool::new(false),
-            registered: AtomicBool::new(false),
-            logged_in: AtomicBool::new(false),
-            cmd_tx,
-            event_tx: deferred.event_sender(),
-            child: Mutex::new(None),
-            tasks: Mutex::new(Vec::new()),
-        });
-
-        let (mut writer, reader) = tokio::io::duplex(1024);
-        writer
-            .write_all(
-                b"05:20:46.184 I [f:128] client expires in 74 days\n\
-                  05:20:46.235 I [main] ready, device_name=Smoothie device_id=syn-dev-1\n",
-            )
-            .await
-            .unwrap();
-        drop(writer);
-
-        soloist::drain_stdio(
-            reader,
-            Arc::clone(&rt),
-            Arc::new(Notify::new()),
-            Arc::new(std::sync::Mutex::new(VecDeque::new())),
-        )
-        .await;
-
-        deferred.attach(SoloistBackend { rt }).await;
-
-        let mut ready_events = Vec::new();
-        while let Ok(ev) = events.try_recv() {
-            if matches!(ev, BackendEvent::Ready { .. }) {
-                ready_events.push(ev);
-            }
-        }
-
-        assert_eq!(
-            ready_events,
-            vec![BackendEvent::Ready {
-                device_id: Some(DeviceId::from("syn-dev-1")),
-                expires_in_days: Some(74),
-            }],
-            "startup should emit a single Ready event carrying both device_id and expires_in_days"
-        );
-    }
-
-    #[tokio::test]
-    async fn fetch_queue_fails_fast_on_command_failed() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(tcp).await.unwrap();
-            while let Some(Ok(msg)) = ws.next().await {
-                if let Message::Text(text) = msg {
-                    let cmd: Value = serde_json::from_str(&text).unwrap();
-                    if cmd["command"].as_str() == Some("get_queue") {
-                        let unrelated = json!({
-                            "type": "command_result",
-                            "command": "seek",
-                            "error": "ignored"
-                        });
-                        ws.send(Message::Text(unrelated.to_string().into()))
-                            .await
-                            .unwrap();
-
-                        let failed = json!({
-                            "type": "command_result",
-                            "command": "get_queue",
-                            "error": "not logged in"
-                        });
-                        ws.send(Message::Text(failed.to_string().into()))
-                            .await
-                            .unwrap();
-                    }
-                }
-            }
-        });
-
-        let backend = SoloistBackend::connect_existing_ws(
-            &format!("ws://{addr}"),
-            Some(DeviceId::from("syn-dev-1")),
-            Some(30),
-        )
-        .await
-        .unwrap();
-
-        let res = tokio::time::timeout(Duration::from_millis(600), backend.fetch_queue(0))
-            .await
-            .expect("fetch_queue should fail fast on command_result error");
-        let err = res.expect_err("fetch_queue must return Err when get_queue fails");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("not logged in"),
-            "expected error mentioning \"not logged in\", got: {msg}"
-        );
-
-        backend.shutdown().await;
-        server.abort();
-    }
-
 }

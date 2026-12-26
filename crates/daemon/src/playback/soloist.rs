@@ -43,6 +43,7 @@ const REGISTERED_CONNECTIVITY_LINE: &str =
 const INVALID_API_KEY_MARKER: &str = "make sure the API key is valid";
 const RECENT_STDIO_LINES: usize = 8;
 const STDIO_DRAIN_GRACE: Duration = Duration::from_millis(200);
+const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const FETCH_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Soloist's own internal settings directory layout under `--data-dir` (logged on boot as
@@ -1341,7 +1342,7 @@ pub(crate) async fn drain_stdio<R: AsyncRead + Unpin>(
     }
 }
 
-async fn spawn_ws_loop(
+pub(crate) async fn spawn_ws_loop(
     ws_url: &str,
     rt: Arc<SoloistRuntime>,
     mut cmd_rx: mpsc::UnboundedReceiver<Value>,
@@ -1422,13 +1423,24 @@ async fn spawn_ws_loop(
         rt.registered.store(false, Ordering::Release);
         rt.logged_in.store(false, Ordering::Release);
         // Check whether the child process exited with the expiry code before reporting disconnect.
-        let expired = if let Some(child) = rt.child.lock().await.as_mut() {
-            matches!(
-                child.try_wait().ok().flatten().and_then(|s| s.code()),
-                Some(SOLOIST_EXPIRED_EXIT_CODE)
-            )
-        } else {
-            false
+        let expired = {
+            let mut guard = rt.child.lock().await;
+            if let Some(child) = guard.as_mut() {
+                let exit_status = match child.try_wait() {
+                    Ok(Some(status)) => Some(status),
+                    Ok(None) => tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    Err(_) => None,
+                };
+                matches!(
+                    exit_status.and_then(|s| s.code()),
+                    Some(SOLOIST_EXPIRED_EXIT_CODE)
+                )
+            } else {
+                false
+            }
         };
         if expired {
             tracing::error!(
