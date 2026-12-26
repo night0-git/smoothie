@@ -98,16 +98,14 @@ impl QueueBuilder {
         context_queue: Vec<TrackSummary>,
     ) -> QueueSummary {
         self.push_undo_if_non_empty();
-        self.context_uri = context_uri;
-        self.current = current;
-        self.current_layer = QueueLayer::Context;
-        self.external_queue.clear();
-        self.manual_queue.clear();
-        self.context_queue = context_queue;
-        self.loop_manual_only = false;
-        self.dirty = false;
-        self.bump_revision();
-        self.summary()
+        self.replace_layers(
+            context_uri,
+            current,
+            Vec::new(),
+            Vec::new(),
+            context_queue,
+            false,
+        )
     }
 
     /// Hydrates queue state from a persisted cold-start checkpoint without marking it dirty.
@@ -119,23 +117,20 @@ impl QueueBuilder {
         context_queue: Vec<TrackSummary>,
         loop_manual_only: bool,
     ) -> QueueSummary {
-        self.context_uri = context_uri;
-        self.current = current;
-        self.current_layer = QueueLayer::Context;
-        self.external_queue.clear();
-        self.manual_queue = manual_queue;
-        self.context_queue = context_queue;
-        self.history.clear();
-        self.loop_manual_only = loop_manual_only;
-        self.dirty = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.bump_revision();
-        self.summary()
+        self.replace_layers(
+            context_uri,
+            current,
+            Vec::new(),
+            manual_queue,
+            context_queue,
+            loop_manual_only,
+        )
     }
 
     /// Mirrors remote Connect queue state (preserving pre-existing Spotify `source: "queue"`
-    /// entries in `external_queue`) without creating local dirty edits.
+    /// entries in `external_queue`) without creating local dirty edits or clearing undo history.
     pub fn sync_from_remote(
         &mut self,
         context_uri: Option<ContextUri>,
@@ -143,12 +138,35 @@ impl QueueBuilder {
         external_queue: Vec<TrackSummary>,
         context_queue: Vec<TrackSummary>,
     ) -> QueueSummary {
+        self.replace_layers(
+            context_uri,
+            current,
+            external_queue,
+            Vec::new(),
+            context_queue,
+            false,
+        )
+    }
+
+    /// Replaces active queue layers and resets transient local state (`current_layer`, `history`,
+    /// `dirty`) in one place so reset entry points cannot leave stale local flags behind.
+    fn replace_layers(
+        &mut self,
+        context_uri: Option<ContextUri>,
+        current: Option<TrackSummary>,
+        external_queue: Vec<TrackSummary>,
+        manual_queue: Vec<TrackSummary>,
+        context_queue: Vec<TrackSummary>,
+        loop_manual_only: bool,
+    ) -> QueueSummary {
         self.context_uri = context_uri;
         self.current = current;
         self.current_layer = QueueLayer::Context;
         self.external_queue = external_queue;
-        self.manual_queue.clear();
+        self.manual_queue = manual_queue;
         self.context_queue = context_queue;
+        self.history.clear();
+        self.loop_manual_only = loop_manual_only;
         self.dirty = false;
         self.bump_revision();
         self.summary()

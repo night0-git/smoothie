@@ -952,4 +952,43 @@ mod tests {
         assert!(qb.loop_manual_only());
         assert_eq!(qb.manual_queue().len(), 1);
     }
+
+    #[test]
+    fn queue_builder_sync_from_remote_resets_local_state_and_preserves_undo() {
+        let mut qb = QueueBuilder::new();
+        qb.restore_checkpoint(
+            Some(ContextUri::from("spotify:playlist:p1")),
+            Some(simple("t1", "Artist A")),
+            vec![simple("m1", "Artist M")],
+            vec![simple("t2", "Artist A")],
+            true,
+        );
+        // Advance into the manual layer so history and current_layer are non-default.
+        assert_eq!(
+            qb.advance_next().unwrap().uri,
+            TrackUri::from("spotify:track:m1")
+        );
+        assert_eq!(qb.current_layer(), QueueLayer::Manual);
+        assert!(!qb.history().is_empty());
+        assert!(qb.loop_manual_only());
+
+        let summary = qb.sync_from_remote(
+            Some(ContextUri::from("spotify:playlist:p2")),
+            Some(simple("r1", "Artist R")),
+            vec![simple("ext1", "Artist E")],
+            vec![simple("r2", "Artist R")],
+        );
+        assert!(!summary.loop_manual_only);
+        assert!(!qb.loop_manual_only());
+        assert!(!qb.has_local_layering());
+        assert!(!qb.is_dirty());
+        assert_eq!(qb.current_layer(), QueueLayer::Context);
+        assert!(qb.manual_queue().is_empty());
+        assert!(qb.history().is_empty());
+        assert_eq!(qb.external_queue().len(), 1);
+        assert_eq!(qb.context_queue().len(), 1);
+        // Undo history recorded before mirroring stays intact so accidental load_context
+        // switches remain undoable after Soloist emits QueueChanged.
+        assert!(summary.can_undo);
+    }
 }
