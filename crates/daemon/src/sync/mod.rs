@@ -1862,4 +1862,98 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn dirty_queue_guards_same_uri_failed_flush_and_external_queue_next() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine.queue_mut().load_context(
+            None,
+            Some(mk_track("t0")),
+            vec![mk_track("t1"), mk_track("t2")],
+        );
+        engine
+            .on_backend_event(BackendEvent::TrackChanged(Some(mk_track("t0"))))
+            .await;
+        engine.queue_mut().insert_next(vec![mk_track("m1")]);
+        assert!(engine.queue().is_dirty());
+
+        // 1. Same-URI TrackChanged must NOT flush/restart the current track.
+        engine
+            .on_backend_event(BackendEvent::TrackChanged(Some(mk_track("t0"))))
+            .await;
+        assert!(net.state.lock().unwrap().play_uris_calls.is_empty());
+        assert!(engine.queue().is_dirty());
+
+        // 2. Failed flush_local_queue in next() preserves pre-advance queue state.
+        net.state.lock().unwrap().fail_next_play_uris = true;
+        assert!(engine.next().await.is_err());
+        assert!(engine.queue().is_dirty());
+        assert_eq!(
+            engine.queue().current().map(|t| t.uri.as_str()),
+            Some("spotify:track:t0")
+        );
+        assert_eq!(engine.queue().manual_queue().len(), 1);
+        assert_eq!(
+            engine.queue().manual_queue()[0].uri.as_str(),
+            "spotify:track:m1"
+        );
+
+        // 3. Failed flush_local_queue at track boundary preserves queue state.
+        net.state.lock().unwrap().fail_next_play_uris = true;
+        engine
+            .on_backend_event(BackendEvent::TrackChanged(Some(mk_track("t1"))))
+            .await;
+        assert!(engine.queue().is_dirty());
+        assert_eq!(
+            engine.queue().current().map(|t| t.uri.as_str()),
+            Some("spotify:track:t0")
+        );
+        assert_eq!(engine.queue().manual_queue().len(), 1);
+
+        // 4. Advance cleanly once so history is populated, then fail flush in prev().
+        engine.next().await.unwrap();
+        assert_eq!(
+            engine.queue().current().map(|t| t.uri.as_str()),
+            Some("spotify:track:m1")
+        );
+        engine.queue_mut().insert_next(vec![mk_track("m2")]);
+        net.state.lock().unwrap().fail_next_play_uris = true;
+        assert!(engine.prev().await.is_err());
+        assert!(engine.queue().is_dirty());
+        assert_eq!(
+            engine.queue().current().map(|t| t.uri.as_str()),
+            Some("spotify:track:m1")
+        );
+
+        // 5. Dirty queue with non-empty external_queue routes next() to backend.skip_next().
+        engine.queue_mut().sync_from_remote(
+            None,
+            Some(mk_track("cur")),
+            vec![mk_track("ext1")],
+            vec![mk_track("c1")],
+        );
+        engine.queue_mut().insert_next(vec![mk_track("m3")]);
+        let play_calls_before = net.state.lock().unwrap().play_uris_calls.len();
+        let skips_before = backend.state.lock().unwrap().skip_nexts;
+
+        engine.next().await.unwrap();
+        assert_eq!(
+            net.state.lock().unwrap().play_uris_calls.len(),
+            play_calls_before
+        );
+        assert_eq!(backend.state.lock().unwrap().skip_nexts, skips_before + 1);
+    }
+
 }

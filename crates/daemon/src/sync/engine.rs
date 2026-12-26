@@ -388,11 +388,12 @@ where
                 if self.sync_state == SyncState::LocalActive
                     && let Some(track) = &item
                 {
-                    let from_clean_skip = self
-                        .pending_clean_skip_until
-                        .take()
-                        .is_some_and(|until| Instant::now() <= until);
-                    if self.queue.is_dirty() && !from_clean_skip {
+                    let from_clean_skip = uri_changed
+                        && self
+                            .pending_clean_skip_until
+                            .take()
+                            .is_some_and(|until| Instant::now() <= until);
+                    if uri_changed && self.queue.is_dirty() && !from_clean_skip {
                         tracing::info!(
                             target: "daemon::sync",
                             uri = %track.uri,
@@ -929,11 +930,19 @@ where
     pub async fn next(&mut self) -> Result<(), SyncError> {
         match self.resolve_transport_route()? {
             TransportRoute::Local => {
-                if self.queue.is_dirty() && self.queue.advance_next().is_some() {
-                    self.pending_clean_skip_until = None;
-                    self.flush_local_queue(0).await?;
-                    self.emit_queue_changed();
-                    return Ok(());
+                // When server-side external queue entries remain ahead of local layers, delegate
+                // directly to `skip_next` so Spotify pops `source: "queue"` without double-playing.
+                if self.queue.is_dirty() && self.queue.external_queue().is_empty() {
+                    let prev_queue = self.queue.clone();
+                    if self.queue.advance_next().is_some() {
+                        self.pending_clean_skip_until = None;
+                        if let Err(err) = self.flush_local_queue(0).await {
+                            self.queue = prev_queue;
+                            return Err(err);
+                        }
+                        self.emit_queue_changed();
+                        return Ok(());
+                    }
                 }
                 let was_clean = !self.queue.is_dirty();
                 self.backend.skip_next().await?;
@@ -950,11 +959,17 @@ where
     pub async fn prev(&mut self) -> Result<(), SyncError> {
         match self.resolve_transport_route()? {
             TransportRoute::Local => {
-                if self.queue.is_dirty() && self.queue.step_prev().is_some() {
-                    self.pending_clean_skip_until = None;
-                    self.flush_local_queue(0).await?;
-                    self.emit_queue_changed();
-                    return Ok(());
+                if self.queue.is_dirty() {
+                    let prev_queue = self.queue.clone();
+                    if self.queue.step_prev().is_some() {
+                        self.pending_clean_skip_until = None;
+                        if let Err(err) = self.flush_local_queue(0).await {
+                            self.queue = prev_queue;
+                            return Err(err);
+                        }
+                        self.emit_queue_changed();
+                        return Ok(());
+                    }
                 }
                 let was_clean = !self.queue.is_dirty();
                 self.backend.skip_prev().await?;
@@ -1222,6 +1237,7 @@ where
         &mut self,
         backend_track: &TrackSummary,
     ) -> Result<(), SyncError> {
+        let prev_queue = self.queue.clone();
         // Advance local queue once if we moved past the previous current track.
         let still_on_current = self
             .queue
@@ -1230,7 +1246,10 @@ where
         if !still_on_current {
             let _ = self.queue.advance_next();
         }
-        self.flush_local_queue(0).await?;
+        if let Err(err) = self.flush_local_queue(0).await {
+            self.queue = prev_queue;
+            return Err(err);
+        }
         self.emit_queue_changed();
         Ok(())
     }
