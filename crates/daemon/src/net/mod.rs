@@ -1005,4 +1005,69 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn oauth_bind_supports_ipv6_loopback_and_callback_ignores_noise() {
+        let ipv4_url = url::Url::parse("http://127.0.0.1:0/callback").unwrap();
+        let ipv4_listener = auth::bind_oauth_listener(&ipv4_url).await.unwrap();
+        assert!(ipv4_listener.local_addr().unwrap().is_ipv4());
+
+        let ipv6_url = url::Url::parse("http://[::1]:0/callback").unwrap();
+        match auth::bind_oauth_listener(&ipv6_url).await {
+            Ok(v6_listener) => {
+                let addr = v6_listener.local_addr().unwrap();
+                assert!(addr.is_ipv6());
+                assert_eq!(
+                    addr.ip(),
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                );
+            }
+            Err(NetError::Io(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::PermissionDenied
+                ) => {}
+            Err(err) => panic!("unexpected IPv6 loopback bind error: {err}"),
+        }
+
+        let addr = ipv4_listener.local_addr().unwrap();
+        let cb_task = tokio::spawn(async move {
+            auth::accept_oauth_callback(ipv4_listener, "/callback", "state-synth-1").await
+        });
+
+        // 1. Empty preconnect socket closed without sending bytes.
+        let preconnect = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(preconnect);
+
+        // 2. Unrelated browser request such as /favicon.ico receives 404 and does not abort wait.
+        let mut favicon = tokio::net::TcpStream::connect(addr).await.unwrap();
+        favicon
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut fav_buf = Vec::new();
+        favicon.read_to_end(&mut fav_buf).await.unwrap();
+        let fav_resp = String::from_utf8_lossy(&fav_buf);
+        assert!(fav_resp.starts_with("HTTP/1.1 404 Not Found"));
+
+        // 3. Valid callback request succeeds and returns the authorization code.
+        let mut callback = tokio::net::TcpStream::connect(addr).await.unwrap();
+        callback
+            .write_all(
+                b"GET /callback?code=synth-code-9&state=state-synth-1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut cb_buf = Vec::new();
+        callback.read_to_end(&mut cb_buf).await.unwrap();
+        let cb_resp = String::from_utf8_lossy(&cb_buf);
+        assert!(cb_resp.starts_with("HTTP/1.1 200 OK"));
+
+        let code = tokio::time::timeout(Duration::from_secs(2), cb_task)
+            .await
+            .expect("callback task must complete promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, "synth-code-9");
+    }
+
 }

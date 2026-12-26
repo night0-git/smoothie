@@ -3,9 +3,10 @@
 //! Reference: <https://developer.spotify.com/documentation/web-api/concepts/authorization-code-pkce-flow>.
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,9 +15,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
-use url::Url;
+use url::{Host, Url};
 
 use crate::net::NetError;
 
@@ -25,6 +26,12 @@ const SPOTIFY_TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 
 /// Minimum remaining access-token lifetime before triggering a proactive refresh.
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 120;
+
+/// Overall timeout waiting for the browser OAuth PKCE redirect callback.
+const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Per-connection read timeout when inspecting a single loopback HTTP request.
+const OAUTH_CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Full OAuth scope set required by playback control, history, library sync, and playlist editing.
 pub const WEBAPI_SCOPES: &str = concat!(
@@ -264,12 +271,9 @@ impl AuthManager {
     ) -> Result<(String, tokio::task::JoinHandle<Result<(), NetError>>), NetError> {
         let parsed_redirect = Url::parse(&redirect_uri)
             .map_err(|e| NetError::InvalidConfig(format!("invalid redirect_uri: {e}")))?;
-        let host = parsed_redirect.host_str().unwrap_or("127.0.0.1").to_owned();
-        let port = parsed_redirect.port().ok_or_else(|| {
-            NetError::InvalidConfig("redirect_uri must include a port".to_owned())
-        })?;
-
-        let listener = TcpListener::bind((host.as_str(), port)).await?;
+        let listener = bind_oauth_listener(&parsed_redirect).await?;
+        let local_addr = listener.local_addr()?;
+        let expected_path = parsed_redirect.path().to_owned();
 
         let verifier = random_pkce_verifier();
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -290,12 +294,12 @@ impl AuthManager {
         let manager = self.clone();
         tracing::info!(
             target: "daemon::auth",
-            callback_host = %host,
-            callback_port = port,
+            callback_host = %local_addr.ip(),
+            callback_port = local_addr.port(),
             "started PKCE OAuth login listener"
         );
         let task = tokio::spawn(async move {
-            let code = accept_oauth_callback(listener, &host, port, &state).await?;
+            let code = accept_oauth_callback(listener, &expected_path, &state).await?;
             let resp = http
                 .post(&manager.token_url)
                 .form(&[
@@ -349,58 +353,149 @@ impl AuthManager {
     }
 }
 
-async fn accept_oauth_callback(
+fn token_needs_refresh(stored: &StoredToken) -> bool {
+    stored.expires_at_epoch <= now_epoch_secs().saturating_add(TOKEN_REFRESH_MARGIN_SECS)
+}
+
+/// Binds the OAuth loopback redirect listener, handling IPv4, IPv6 (`[::1]`), and hostnames.
+pub(crate) async fn bind_oauth_listener(parsed_redirect: &Url) -> Result<TcpListener, NetError> {
+    let port = parsed_redirect
+        .port()
+        .ok_or_else(|| NetError::InvalidConfig("redirect_uri must include a port".to_owned()))?;
+    let listener = match parsed_redirect.host() {
+        Some(Host::Ipv4(ip)) => TcpListener::bind(SocketAddr::from((ip, port))).await?,
+        Some(Host::Ipv6(ip)) => TcpListener::bind(SocketAddr::from((ip, port))).await?,
+        Some(Host::Domain(domain)) => TcpListener::bind((domain, port)).await?,
+        None => TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?,
+    };
+    Ok(listener)
+}
+
+pub(crate) async fn accept_oauth_callback(
     listener: TcpListener,
-    host: &str,
-    port: u16,
+    expected_path: &str,
     expected_state: &str,
 ) -> Result<String, NetError> {
-    let (mut stream, _) = listener.accept().await?;
-    let mut reader = BufReader::new(&mut stream);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line).await?;
+    accept_oauth_callback_with_timeout(
+        listener,
+        expected_path,
+        expected_state,
+        OAUTH_CALLBACK_TIMEOUT,
+    )
+    .await
+}
 
-    let target = request_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| NetError::AuthFailed("malformed OAuth callback request".to_owned()))?;
-    let full = Url::parse(&format!("http://{host}:{port}{target}"))
-        .map_err(|e| NetError::AuthFailed(format!("invalid OAuth callback URL: {e}")))?;
-
-    let mut code = None;
-    let mut got_state = None;
-    let mut err = None;
-    for (k, v) in full.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "state" => got_state = Some(v.into_owned()),
-            "error" => err = Some(v.into_owned()),
-            _ => {}
+async fn accept_oauth_callback_with_timeout(
+    listener: TcpListener,
+    expected_path: &str,
+    expected_state: &str,
+    overall_timeout: Duration,
+) -> Result<String, NetError> {
+    let deadline = tokio::time::Instant::now() + overall_timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return Err(NetError::AuthFailed(
+                "timed out waiting for OAuth callback".to_owned(),
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(NetError::AuthFailed(
+                "timed out waiting for OAuth callback".to_owned(),
+            ));
         }
-    }
 
-    let html = if err.is_some() {
-        "<html><body><h3>Authorization failed. You may close this tab.</h3></body></html>"
-    } else {
-        "<html><body><h3>Authorization complete. You may return to Smoothie.</h3></body></html>"
-    };
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        html.len(),
-        html
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.flush().await;
+        let (mut stream, _) = match tokio::time::timeout(remaining, listener.accept()).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => {
+                return Err(NetError::AuthFailed(
+                    "timed out waiting for OAuth callback".to_owned(),
+                ));
+            }
+        };
 
-    if let Some(error) = err {
-        return Err(NetError::AuthFailed(format!(
-            "spotify authorization rejected: {error}"
-        )));
+        let read_budget = remaining.min(OAUTH_CALLBACK_READ_TIMEOUT);
+        let mut request_line = String::new();
+        let read_res = {
+            let mut reader = BufReader::new(&mut stream);
+            tokio::time::timeout(read_budget, reader.read_line(&mut request_line)).await
+        };
+
+        let bytes_read = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => continue,
+        };
+        if bytes_read == 0 {
+            // Browser speculative preconnect closed without sending an HTTP request.
+            continue;
+        }
+
+        let Some(target) = request_line.split_whitespace().nth(1) else {
+            let _ = write_not_found(&mut stream).await;
+            continue;
+        };
+        let parsed = if target.starts_with("http://") || target.starts_with("https://") {
+            Url::parse(target)
+        } else if target.starts_with('/') {
+            Url::parse(&format!("http://localhost{target}"))
+        } else {
+            let _ = write_not_found(&mut stream).await;
+            continue;
+        };
+        let Ok(full) = parsed else {
+            let _ = write_not_found(&mut stream).await;
+            continue;
+        };
+
+        if full.path() != expected_path {
+            let _ = write_not_found(&mut stream).await;
+            continue;
+        }
+
+        let mut code = None;
+        let mut got_state = None;
+        let mut err = None;
+        for (k, v) in full.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => got_state = Some(v.into_owned()),
+                "error" => err = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+
+        let html = if err.is_some() {
+            "<html><body><h3>Authorization failed. You may close this tab.</h3></body></html>"
+        } else {
+            "<html><body><h3>Authorization complete. You may return to Smoothie.</h3></body></html>"
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+
+        if let Some(error) = err {
+            return Err(NetError::AuthFailed(format!(
+                "spotify authorization rejected: {error}"
+            )));
+        }
+        if got_state.as_deref() != Some(expected_state) {
+            return Err(NetError::AuthFailed("OAuth state mismatch".to_owned()));
+        }
+        return code.ok_or_else(|| {
+            NetError::AuthFailed("missing authorization code in callback".to_owned())
+        });
     }
-    if got_state.as_deref() != Some(expected_state) {
-        return Err(NetError::AuthFailed("OAuth state mismatch".to_owned()));
-    }
-    code.ok_or_else(|| NetError::AuthFailed("missing authorization code in callback".to_owned()))
+}
+
+async fn write_not_found(stream: &mut TcpStream) -> std::io::Result<()> {
+    let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
 }
 
 fn save_token_atomic(path: &Path, token: &StoredToken) -> Result<(), NetError> {
@@ -430,8 +525,4 @@ pub(crate) fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn token_needs_refresh(stored: &StoredToken) -> bool {
-    stored.expires_at_epoch <= now_epoch_secs().saturating_add(TOKEN_REFRESH_MARGIN_SECS)
 }
