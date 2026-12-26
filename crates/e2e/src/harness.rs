@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,17 @@ use tokio::process::{Child, Command};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Shared handle linking a test's live daemon log directory with its pre-allocated failure dump
+/// path so structured failures can report the log path inline in one block without a duplicate
+/// drop notice.
+#[derive(Debug, Clone)]
+pub struct FailureLogTarget {
+    pub data_log_dir: PathBuf,
+    pub out_path: PathBuf,
+    pub display_path: String,
+    pub reported: Arc<AtomicBool>,
+}
+
 /// Isolated temporary filesystem workspace for one E2E test.
 pub struct TestEnv {
     pub label: String,
@@ -22,18 +33,20 @@ pub struct TestEnv {
     pub cache_dir: PathBuf,
     pub endpoint: Endpoint,
     pub lockfile: PathBuf,
+    failure_log: FailureLogTarget,
 }
 
 impl TestEnv {
     /// Creates a unique temp directory with isolated `data_dir`, `cache_dir`, and IPC endpoint.
     pub fn new(label: &str) -> Self {
         let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let ts = SystemTime::now()
+        let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
+        let ts_secs = (ts_ms / 1000) as u64;
         let root = std::env::temp_dir().join(format!(
-            "smoothie-e2e-{label}-{}-{seq}-{ts}",
+            "smoothie-e2e-{label}-{}-{seq}-{ts_ms}",
             std::process::id()
         ));
         let data_dir = root.join("data");
@@ -50,6 +63,24 @@ impl TestEnv {
         ));
 
         let lockfile = root.join("smoothied.lock");
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(manifest_dir);
+        let file_name = format!("{label}-{ts_secs}.log");
+        let out_path = workspace_root
+            .join("target")
+            .join("e2e-logs")
+            .join(&file_name);
+        let display_path = format!("target/e2e-logs/{file_name}");
+        let failure_log = FailureLogTarget {
+            data_log_dir: data_dir.join("logs"),
+            out_path,
+            display_path,
+            reported: Arc::new(AtomicBool::new(false)),
+        };
+
         Self {
             label: label.to_owned(),
             root,
@@ -57,7 +88,13 @@ impl TestEnv {
             cache_dir,
             endpoint,
             lockfile,
+            failure_log,
         }
+    }
+
+    /// Returns a handle to this test's pre-allocated failure log path and reporting flag.
+    pub fn failure_log_target(&self) -> FailureLogTarget {
+        self.failure_log.clone()
     }
 
     /// Returns `ConnectOptions` targeting this test's isolated IPC endpoint.
@@ -87,32 +124,23 @@ impl TestEnv {
         if content.trim().is_empty() {
             return None;
         }
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(Path::parent)
-            .unwrap_or(manifest_dir);
-        let out_dir = workspace_root.join("target").join("e2e-logs");
-        fs::create_dir_all(&out_dir).ok()?;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let file_path = out_dir.join(format!("{}-{ts}.log", self.label));
-        fs::write(&file_path, content).ok()?;
-        Some(file_path)
+        if let Some(parent) = self.failure_log.out_path.parent() {
+            fs::create_dir_all(parent).ok()?;
+        }
+        fs::write(&self.failure_log.out_path, content).ok()?;
+        Some(self.failure_log.out_path.clone())
     }
 }
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
         if std::thread::panicking()
-            && let Some(saved) = self.save_failure_logs()
+            && self.save_failure_logs().is_some()
+            && !self.failure_log.reported.load(Ordering::Relaxed)
         {
             eprintln!(
                 "[e2e] saved daemon log for `{}` -> {}",
-                self.label,
-                saved.display()
+                self.label, self.failure_log.display_path
             );
         }
         let _ = fs::remove_dir_all(&self.root);
@@ -353,6 +381,26 @@ pub fn read_logs_in_dir(log_dir: &Path) -> String {
         }
     }
     combined
+}
+
+/// Waits for an auto-spawned daemon to finish exiting and flushing its rotating log guard after
+/// `smoothie-ctl shutdown` returns `Ack`, then returns the concatenated log contents.
+pub async fn wait_for_shutdown_logs(env: &TestEnv, log_dir: &Path, timeout: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let endpoint_gone = match &env.endpoint {
+            Endpoint::UnixSocket(path) => !path.exists(),
+            Endpoint::NamedPipe(_) => true,
+        };
+        let logs = read_logs_in_dir(log_dir);
+        if endpoint_gone && logs.contains("smoothied shutting down") {
+            return logs;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return logs;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// Resolves the workspace `target/{debug,release}` directory containing compiled binaries.

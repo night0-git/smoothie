@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use smoothie_e2e::harness::{
-    DaemonProcess, DaemonSpawnConfig, TestEnv, read_logs_in_dir, run_ctl, smoothie_ctl_bin,
-    smoothied_bin,
+    DaemonProcess, DaemonSpawnConfig, TestEnv, run_ctl, smoothie_ctl_bin, smoothied_bin,
+    wait_for_shutdown_logs,
 };
 use smoothie_protocol::{Command, Endpoint, ResponseData};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -35,24 +35,61 @@ async fn auto_spawn_serializes_concurrent_clients() {
     std::fs::create_dir_all(&xdg_state).unwrap();
     std::fs::create_dir_all(&xdg_run).unwrap();
 
+    #[cfg(unix)]
+    let daemon_bin_s = {
+        use std::os::unix::fs::PermissionsExt;
+
+        let wrapper = env.root.join("spawn-offline-smoothied.sh");
+        let shell_quote = |p: &std::path::Path| p.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "#!/bin/sh\nexec '{}' --no-soloist --no-auto-sync \"$@\"\n",
+            shell_quote(&smoothied_bin()),
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper.to_string_lossy().into_owned()
+    };
+    #[cfg(not(unix))]
+    let daemon_bin_s = {
+        let wrapper = env.root.join("spawn-offline-smoothied.cmd");
+        let script = format!(
+            "@echo off\r\n\"{}\" --no-soloist --no-auto-sync %*\r\n",
+            smoothied_bin().display(),
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        wrapper.to_string_lossy().into_owned()
+    };
+
     let xdg_data_s = xdg_data.to_string_lossy().into_owned();
     let xdg_cache_s = xdg_cache.to_string_lossy().into_owned();
     let xdg_state_s = xdg_state.to_string_lossy().into_owned();
     let xdg_run_s = xdg_run.to_string_lossy().into_owned();
-    // Prevent auto-spawned smoothied from touching the network during offline tests.
-    let shared_env = [
+    // Prevent auto-spawned smoothied from downloading Soloist or touching the network offline.
+    let mut shared_env = vec![
+        ("SMOOTHIE_DAEMON_BIN", daemon_bin_s.as_str()),
+        (
+            "SMOOTHIE_SOLOIST_DOWNLOAD_URL",
+            "http://127.0.0.1:1/disabled",
+        ),
         ("XDG_DATA_HOME", xdg_data_s.as_str()),
         ("XDG_CACHE_HOME", xdg_cache_s.as_str()),
         ("XDG_STATE_HOME", xdg_state_s.as_str()),
         ("XDG_RUNTIME_DIR", xdg_run_s.as_str()),
+        ("LOCALAPPDATA", xdg_data_s.as_str()),
         ("SOLOIST_BIN", ""),
-        ("PATH", ""),
     ];
+    #[cfg(unix)]
+    shared_env.push(("PATH", ""));
 
     let (out1, out2) = tokio::join!(
         run_ctl(&env, &["status", "--json"], &shared_env),
         run_ctl(&env, &["status", "--json"], &shared_env),
     );
+    let out3 = run_ctl(&env, &["--no-spawn", "status", "--json"], &shared_env).await;
+
+    // Shut down any auto-spawned daemon before running assertions so failures never leak a child.
+    let shut = run_ctl(&env, &["--no-spawn", "shutdown"], &shared_env).await;
+
     assert!(out1.success, "ctl #1 failed: {}", out1.stderr);
     assert!(out2.success, "ctl #2 failed: {}", out2.stderr);
 
@@ -65,18 +102,24 @@ async fn auto_spawn_serializes_concurrent_clients() {
         "concurrent auto-spawns must share one daemon PID"
     );
 
-    let out3 = run_ctl(&env, &["--no-spawn", "status", "--json"], &shared_env).await;
     assert!(out3.success, "warm attach failed: {}", out3.stderr);
     let j3: Value = serde_json::from_str(&out3.stdout).expect("json #3");
     assert_eq!(j3["daemon_pid"].as_u64(), Some(pid1));
 
-    let shut = run_ctl(&env, &["--no-spawn", "shutdown"], &shared_env).await;
     assert!(shut.success, "shutdown failed: {}", shut.stderr);
 
-    let logs = read_logs_in_dir(&xdg_state.join("smoothie").join("logs"));
+    #[cfg(unix)]
+    let log_dir = xdg_state.join("smoothie").join("logs");
+    #[cfg(not(unix))]
+    let log_dir = xdg_data.join("smoothie").join("logs");
+    let logs = wait_for_shutdown_logs(&env, &log_dir, Duration::from_secs(5)).await;
     assert!(
         logs.contains("daemon::app"),
-        "auto-spawned daemon must write rotating logs under XDG_STATE_HOME"
+        "auto-spawned daemon must write rotating logs under isolated state dir:\n{logs}"
+    );
+    assert!(
+        !logs.contains("downloading official build"),
+        "offline auto-spawn test unexpectedly attempted to download Soloist:\n{logs}"
     );
 }
 

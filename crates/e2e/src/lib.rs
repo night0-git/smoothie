@@ -3,5 +3,6 @@
 //! Depends strictly on `smoothie-protocol` (never `smoothie-daemon`) so every test exercises the
 //! real compiled daemon and CLI binaries over local IPC.
 
+pub mod coverage;
 pub mod harness;
 pub mod live;
