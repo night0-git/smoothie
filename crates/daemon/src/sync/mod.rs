@@ -1956,4 +1956,96 @@ mod tests {
         assert_eq!(backend.state.lock().unwrap().skip_nexts, skips_before + 1);
     }
 
+    #[tokio::test]
+    async fn pending_context_prefs_apply_on_incremental_playing_and_cancel_on_manual_shuffle() {
+        // 1. Buffering -> PlaybackStatusChanged(Playing) applies deferred prefs.
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+
+        let ctx = ContextUri::from("spotify:playlist:pl_inc");
+        let prefs = ContextPlaybackPrefs {
+            shuffle: true,
+            repeat: RepeatMode::Context,
+            last_track_uri: None,
+            last_position_ms: 0,
+            has_saved_queue: false,
+        };
+        engine
+            .play_context(ctx.clone(), None, 0, Some(prefs.clone()), None)
+            .await
+            .unwrap();
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Buffering,
+                is_active: true,
+                context_uri: Some(ctx.clone()),
+                item: Some(mk_track("t1")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        assert!(backend.state.lock().unwrap().shuffles.is_empty());
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackStatusChanged(PlaybackStatus::Playing))
+            .await;
+        assert_eq!(backend.state.lock().unwrap().shuffles, vec![true]);
+        assert_eq!(
+            backend.state.lock().unwrap().repeats,
+            vec![RepeatMode::Context]
+        );
+
+        // 2. Manual set_shuffle while Buffering cancels pending prefs (even when no-op false -> false).
+        let backend2 = MockBackend::new("local-dev");
+        let net2 = MockNet::new(None);
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let mut engine2 =
+            SyncEngine::new(backend2.clone(), net2, SyncConfig::default(), None, ev_tx2);
+        engine2
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+        engine2
+            .play_context(ctx.clone(), None, 0, Some(prefs), None)
+            .await
+            .unwrap();
+        engine2
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Buffering,
+                is_active: true,
+                context_uri: Some(ctx),
+                item: Some(mk_track("t1")),
+                position: None,
+                volume_pct: 50,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+
+        engine2.set_shuffle(false).await.unwrap();
+        engine2
+            .on_backend_event(BackendEvent::PlaybackStatusChanged(PlaybackStatus::Playing))
+            .await;
+        assert!(backend2.state.lock().unwrap().shuffles.is_empty());
+        assert!(backend2.state.lock().unwrap().repeats.is_empty());
+    }
+
 }

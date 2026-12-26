@@ -272,6 +272,9 @@ where
                 }
                 if is_active {
                     self.apply_local_active_confirmed();
+                    if self.maybe_apply_pending_context_prefs().await {
+                        self.emit_playback_changed();
+                    }
                 }
             }
             BackendEvent::DeviceChanged { is_active } => {
@@ -284,6 +287,9 @@ where
                 );
                 if is_active {
                     self.apply_local_active_confirmed();
+                    if self.maybe_apply_pending_context_prefs().await {
+                        self.emit_playback_changed();
+                    }
                 } else {
                     self.apply_local_deactivated();
                 }
@@ -331,15 +337,7 @@ where
                     if self.sync_state != SyncState::TransferringOut {
                         self.set_sync_state(SyncState::LocalActive);
                     }
-                    if matches!(
-                        self.playback.status,
-                        PlaybackStatus::Playing | PlaybackStatus::Paused
-                    ) && let Some((pending_ctx, _)) = self.pending_context_prefs.as_ref()
-                        && self.playback.context_uri.as_ref() == Some(pending_ctx)
-                        && let Some((_, prefs)) = self.pending_context_prefs.take()
-                    {
-                        self.apply_local_context_prefs(prefs).await;
-                    }
+                    let _ = self.maybe_apply_pending_context_prefs().await;
                 } else {
                     if self.playback.active_device_id() == self.backend.device_id().as_ref() {
                         self.playback.active_device = None;
@@ -365,6 +363,7 @@ where
                 if self.playback.position.is_some() || status == PlaybackStatus::Playing {
                     self.playback.position = Some(self.anchor_now(projected));
                 }
+                let _ = self.maybe_apply_pending_context_prefs().await;
                 self.emit_playback_changed();
             }
             BackendEvent::TrackChanged(item) => {
@@ -413,7 +412,13 @@ where
                 }
             }
             BackendEvent::ContextChanged(context_uri) => {
+                if let Some((pending_ctx, _)) = self.pending_context_prefs.as_ref()
+                    && context_uri.as_ref() != Some(pending_ctx)
+                {
+                    self.pending_context_prefs = None;
+                }
                 self.playback.context_uri = context_uri;
+                let _ = self.maybe_apply_pending_context_prefs().await;
                 self.emit_playback_changed();
             }
             BackendEvent::PositionSync(anchor) => {
@@ -1016,6 +1021,7 @@ where
     /// Toggles shuffle mode.
     pub async fn set_shuffle(&mut self, enabled: bool) -> Result<(), SyncError> {
         self.ensure_not_transferring()?;
+        self.pending_context_prefs = None;
         if self.playback.shuffle == enabled {
             return Ok(());
         }
@@ -1041,6 +1047,7 @@ where
     /// Sets repeat mode (`Off`, `Context`, `Track`).
     pub async fn set_repeat(&mut self, mode: RepeatMode) -> Result<(), SyncError> {
         self.ensure_not_transferring()?;
+        self.pending_context_prefs = None;
         if self.playback.repeat == mode {
             return Ok(());
         }
@@ -1053,6 +1060,22 @@ where
         self.playback.repeat = mode;
         self.emit_playback_changed();
         Ok(())
+    }
+
+    async fn maybe_apply_pending_context_prefs(&mut self) -> bool {
+        if self.sync_state == SyncState::LocalActive
+            && matches!(
+                self.playback.status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
+            && let Some((pending_ctx, _)) = self.pending_context_prefs.as_ref()
+            && self.playback.context_uri.as_ref() == Some(pending_ctx)
+            && let Some((_, prefs)) = self.pending_context_prefs.take()
+        {
+            self.apply_local_context_prefs(prefs).await;
+            return true;
+        }
+        false
     }
 
     async fn apply_local_context_prefs(&mut self, prefs: ContextPlaybackPrefs) {
@@ -1463,6 +1486,52 @@ where
         };
         self.set_sync_state(next);
         self.emit_playback_changed();
+    }
+
+    fn fallback_local_device_id(&self, failed_target: Option<&DeviceId>) -> Option<DeviceId> {
+        if !(self.backend_logged_in && self.backend.is_registered()) {
+            return None;
+        }
+        let local_id = self.backend.device_id()?;
+        if failed_target == Some(&local_id) {
+            return None;
+        }
+        Some(local_id)
+    }
+
+    async fn handle_device_not_found(&mut self, target_dev: Option<&DeviceId>) {
+        let local_id = self.backend.device_id();
+        let targets_local = self.sync_state == SyncState::LocalActive
+            || (target_dev.is_some() && target_dev == local_id.as_ref());
+
+        tracing::warn!(
+            target: "daemon::sync",
+            target_device = ?target_dev.map(DeviceId::as_str),
+            targets_local,
+            sync_state = ?self.sync_state,
+            "player transport returned 404 device not found; resetting stale device state"
+        );
+
+        self.pending_context_prefs = None;
+        self.playback.is_local_active = false;
+        if targets_local {
+            if self
+                .playback
+                .active_device
+                .as_ref()
+                .is_some_and(|d| d.is_local)
+                || self.playback.active_device_id() == local_id.as_ref()
+            {
+                self.playback.active_device = None;
+            }
+            self.set_sync_state(SyncState::Detached);
+            self.emit_playback_changed();
+            let _ = self.backend.request_state().await;
+        } else {
+            self.playback.active_device = None;
+            self.set_sync_state(SyncState::Detached);
+            self.emit_playback_changed();
+        }
     }
 
     fn detach_local_backend(&mut self) {
