@@ -1731,7 +1731,7 @@ mod tests {
     use super::*;
     use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, ClientFrame, ConnectOptions, DeviceId, Endpoint,
-        IpcListener, LibrarySyncState, PROTOCOL_VERSION, PlaybackState, PlaylistId,
+        IpcListener, LibrarySyncState, MediaType, PROTOCOL_VERSION, PlaybackState, PlaylistId,
         PlaylistSummary, QueueSummary, ServerFrame, read_frame, write_frame,
     };
 
@@ -1785,6 +1785,7 @@ mod tests {
     fn synthetic_track() -> TrackSummary {
         TrackSummary {
             uri: TrackUri::from("spotify:track:doc_1"),
+            media_type: MediaType::Track,
             linked_from_uri: None,
             isrc: Some("US0002600009".to_owned()),
             name: "Synthetic Track".to_owned(),

@@ -123,8 +123,8 @@ fn configure_connection(conn: &Connection, enable_wal: bool) -> Result<(), Store
 #[cfg(test)]
 mod tests {
     use smoothie_protocol::{
-        AlbumId, AlbumRef, ArtistId, ArtistRef, ContextPlaybackPrefs, ContextUri, PlaylistId,
-        QueueLayer, RepeatMode, TrackSummary, TrackUri,
+        AlbumId, AlbumRef, ArtistId, ArtistRef, ContextPlaybackPrefs, ContextUri, MediaType,
+        PlaylistId, QueueLayer, RepeatMode, TrackSummary, TrackUri,
     };
 
     use super::*;
@@ -132,6 +132,7 @@ mod tests {
     fn track(uri: &str, name: &str, artists: &[&str], album: &str) -> TrackSummary {
         TrackSummary {
             uri: TrackUri::from(uri),
+            media_type: MediaType::from_uri_and_entity(uri, None),
             linked_from_uri: None,
             isrc: None,
             name: name.to_owned(),

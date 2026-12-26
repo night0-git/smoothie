@@ -5,7 +5,7 @@ use std::future::Future;
 use serde_json::Value;
 use smoothie_protocol::{
     AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistRef, ArtistSummary,
-    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, FollowedArtistsPage, Offset,
+    CatalogSearchResults, ContextUri, DeviceId, DeviceInfo, FollowedArtistsPage, MediaType, Offset,
     PlaylistDetail, PlaylistId, RepeatMode, TrackSummary, TrackUri, UserProfile,
 };
 
@@ -400,8 +400,137 @@ pub(crate) fn parse_track_with_album_fallback(
 
     Some(TrackSummary {
         uri: TrackUri::from(uri),
+        media_type: MediaType::Track,
         linked_from_uri,
         isrc,
+        name,
+        artists,
+        album,
+        duration_ms,
+        explicit,
+        release_year,
+        cover_url,
+    })
+}
+
+/// Parses a playable Spotify Web API item (track, podcast episode, local file, audiobook,
+/// or future `spotify:` entity) from playback and queue responses.
+pub(crate) fn parse_playable_item_value(val: &Value) -> Option<TrackSummary> {
+    if let Some(track) = parse_track_value(val) {
+        return Some(track);
+    }
+
+    let obj = val.as_object()?;
+    let uri = obj.get("uri")?.as_str()?;
+    if uri.is_empty() || !uri.starts_with("spotify:") {
+        return None;
+    }
+
+    let entity_type = obj.get("type").and_then(Value::as_str);
+    let media_type = MediaType::from_uri_and_entity(uri, entity_type);
+
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let show_obj = obj.get("show").and_then(Value::as_object);
+    let audiobook_obj = obj.get("audiobook").and_then(Value::as_object);
+    let mut artists: Vec<ArtistRef> = obj
+        .get("artists")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let aname = a.get("name")?.as_str()?.to_owned();
+                    let id = a
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ArtistId::from);
+                    Some(ArtistRef { id, name: aname })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if artists.is_empty() {
+        let publisher = show_obj
+            .and_then(|s| s.get("publisher"))
+            .or_else(|| audiobook_obj.and_then(|ab| ab.get("publisher")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(pub_name) = publisher {
+            artists.push(ArtistRef {
+                id: None,
+                name: pub_name.to_owned(),
+            });
+        }
+    }
+
+    let album_obj = obj.get("album").and_then(Value::as_object);
+    let album = if let Some(a) = album_obj {
+        AlbumRef {
+            id: a
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(AlbumId::from),
+            name: a
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }
+    } else if let Some(parent) = show_obj.or(audiobook_obj) {
+        AlbumRef {
+            id: None,
+            name: parent
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }
+    } else {
+        AlbumRef {
+            id: None,
+            name: String::new(),
+        }
+    };
+
+    let release_year = obj
+        .get("release_date")
+        .or_else(|| album_obj.and_then(|a| a.get("release_date")))
+        .and_then(Value::as_str)
+        .and_then(|d| d.get(..4))
+        .and_then(|y| y.parse::<u16>().ok());
+
+    let first_image_url = |container: Option<&serde_json::Map<String, Value>>| {
+        container
+            .and_then(|m| m.get("images"))
+            .and_then(Value::as_array)
+            .and_then(|imgs| imgs.first())
+            .and_then(|img| img.get("url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let cover_url = first_image_url(Some(obj))
+        .or_else(|| first_image_url(album_obj))
+        .or_else(|| first_image_url(show_obj))
+        .or_else(|| first_image_url(audiobook_obj));
+
+    let duration_ms = obj.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
+    let explicit = obj
+        .get("explicit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Some(TrackSummary {
+        uri: TrackUri::from(uri),
+        media_type,
+        linked_from_uri: None,
+        isrc: None,
         name,
         artists,
         album,
@@ -524,7 +653,7 @@ pub(crate) fn parse_remote_playback(val: &Value) -> RemotePlayback {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ContextUri::from);
-    let item = val.get("item").and_then(parse_track_value);
+    let item = val.get("item").and_then(parse_playable_item_value);
 
     RemotePlayback {
         is_playing: val
@@ -545,11 +674,13 @@ pub(crate) fn parse_remote_playback(val: &Value) -> RemotePlayback {
 }
 
 pub(crate) fn parse_remote_queue(val: &Value) -> RemoteQueue {
-    let currently_playing = val.get("currently_playing").and_then(parse_track_value);
+    let currently_playing = val
+        .get("currently_playing")
+        .and_then(parse_playable_item_value);
     let queue = val
         .get("queue")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_track_value).collect())
+        .map(|arr| arr.iter().filter_map(parse_playable_item_value).collect())
         .unwrap_or_default();
     RemoteQueue {
         currently_playing,

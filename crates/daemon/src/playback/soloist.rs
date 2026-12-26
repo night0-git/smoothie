@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use smoothie_protocol::{
-    AlbumId, AlbumRef, ArtistId, ArtistRef, AudioQuality, ContextUri, DeviceId, PlaybackSettings,
-    PlaybackStatus, PositionAnchor, RepeatMode, TrackSummary, TrackUri,
+    AlbumId, AlbumRef, ArtistId, ArtistRef, AudioQuality, ContextUri, DeviceId, MediaType,
+    PlaybackSettings, PlaybackStatus, PositionAnchor, RepeatMode, TrackSummary, TrackUri,
 };
 use tar::Archive;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -1786,17 +1786,38 @@ fn parse_queue_snapshot(payload: &Value) -> BackendQueueSnapshot {
 
 fn parse_soloist_item(item: &Value) -> Option<TrackSummary> {
     let uri = item.get("uri")?.as_str()?;
-    if !uri.starts_with("spotify:track:") {
+    if uri.is_empty() {
         return None;
+    }
+    if !uri.starts_with("spotify:") {
+        tracing::debug!(
+            target: "daemon::ws",
+            uri,
+            "ignoring non-spotify Soloist item URI"
+        );
+        return None;
+    }
+
+    let entity_type = item.get("entity_type").and_then(Value::as_str);
+    let media_type = MediaType::from_uri_and_entity(uri, entity_type);
+    if media_type == MediaType::Unknown {
+        tracing::debug!(
+            target: "daemon::ws",
+            uri,
+            entity_type = ?entity_type,
+            "parsed unknown Spotify media type"
+        );
     }
 
     let name = item
         .pointer("/decorations/identity/name")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| item.get("name").and_then(Value::as_str))
         .unwrap_or_default()
         .to_owned();
 
-    let artists = item
+    let mut artists: Vec<ArtistRef> = item
         .pointer("/decorations/creators")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -1821,8 +1842,35 @@ fn parse_soloist_item(item: &Value) -> Option<TrackSummary> {
                 .collect()
         })
         .unwrap_or_default();
+    if artists.is_empty()
+        && let Some(fallback_creator) = item
+            .pointer("/show/publisher")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.pointer("/decorations/identity/subtitle")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+    {
+        artists.push(ArtistRef {
+            id: None,
+            name: fallback_creator.to_owned(),
+        });
+    }
 
     let parent_entity = item.pointer("/decorations/parent/entity");
+    let album_name = parent_entity
+        .and_then(|e| e.pointer("/decorations/identity/name"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.pointer("/show/name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+        .to_owned();
     let album = AlbumRef {
         id: parent_entity
             .and_then(|e| e.get("uri"))
@@ -1830,16 +1878,13 @@ fn parse_soloist_item(item: &Value) -> Option<TrackSummary> {
             .and_then(|u| u.strip_prefix("spotify:album:"))
             .filter(|s| !s.is_empty())
             .map(AlbumId::from),
-        name: parent_entity
-            .and_then(|e| e.pointer("/decorations/identity/name"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
+        name: album_name,
     };
 
     let duration_ms = item
         .pointer("/decorations/playback/duration_ms")
         .and_then(Value::as_u64)
+        .or_else(|| item.get("duration_ms").and_then(Value::as_u64))
         .unwrap_or(0);
 
     let explicit = item
@@ -1849,8 +1894,21 @@ fn parse_soloist_item(item: &Value) -> Option<TrackSummary> {
             arr.iter()
                 .filter_map(Value::as_str)
                 .any(|r| r.eq_ignore_ascii_case("explicit"))
-        });
+        })
+        || item
+            .get("explicit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
+    let first_image_url = |pointer: &str| {
+        item.pointer(pointer)
+            .and_then(Value::as_array)
+            .and_then(|imgs| imgs.first())
+            .and_then(|img| img.get("url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     let cover_url = item
         .pointer("/decorations/visual_identity/cover")
         .and_then(Value::as_array)
@@ -1861,11 +1919,15 @@ fn parse_soloist_item(item: &Value) -> Option<TrackSummary> {
                 .or_else(|| covers.first())
                 .and_then(|c| c.get("url"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-        });
+        })
+        .or_else(|| first_image_url("/images"))
+        .or_else(|| first_image_url("/show/images"));
 
     Some(TrackSummary {
         uri: TrackUri::from(uri),
+        media_type,
         linked_from_uri: None,
         isrc: None,
         name,

@@ -160,9 +160,9 @@ mod tests {
     use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, ClientFrame, Command,
         ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Endpoint, Event, IpcError,
-        IpcListener, IpcStream, LibrarySyncPhase, PROTOCOL_VERSION, PlaybackStatus, PlaylistId,
-        PositionAnchor, QueueLayer, RepeatMode, ResponseData, ServerFrame, TrackSummary, TrackUri,
-        read_frame, write_frame,
+        IpcListener, IpcStream, LibrarySyncPhase, MediaType, PROTOCOL_VERSION, PlaybackStatus,
+        PlaylistId, PositionAnchor, QueueLayer, RepeatMode, ResponseData, ServerFrame,
+        TrackSummary, TrackUri, read_frame, write_frame,
     };
     use tokio::sync::{broadcast, watch};
 
@@ -189,6 +189,7 @@ mod tests {
     fn mk_track(id: &str, name: &str, artist_id: &str, artist_name: &str) -> TrackSummary {
         TrackSummary {
             uri: TrackUri::from(format!("spotify:track:{id}")),
+            media_type: MediaType::Track,
             linked_from_uri: None,
             isrc: None,
             name: name.to_owned(),

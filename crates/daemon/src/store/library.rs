@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use smoothie_protocol::{
-    AlbumId, AlbumRef, ArtistRef, ContextPlaybackPrefs, PlaylistId, PlaylistSummary, RepeatMode,
-    TrackSummary, TrackUri,
+    AlbumId, AlbumRef, ArtistRef, ContextPlaybackPrefs, MediaType, PlaylistId, PlaylistSummary,
+    RepeatMode, TrackSummary, TrackUri,
 };
 
 use crate::store::{Store, StoreError};
@@ -557,20 +557,24 @@ fn decode_track_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<TrackSum
 
     Ok(serde_json::from_str::<Vec<ArtistRef>>(&artists_json)
         .map_err(StoreError::from)
-        .map(|artists| TrackSummary {
-            uri: TrackUri::from(uri),
-            linked_from_uri: linked_from_uri.map(TrackUri::from),
-            isrc,
-            name,
-            artists,
-            album: AlbumRef {
-                id: album_id.map(AlbumId::from),
-                name: album_name,
-            },
-            duration_ms: duration_ms.max(0) as u64,
-            explicit: explicit != 0,
-            release_year: release_year.and_then(|y| u16::try_from(y).ok()),
-            cover_url,
+        .map(|artists| {
+            let media_type = MediaType::from_uri_and_entity(&uri, None);
+            TrackSummary {
+                uri: TrackUri::from(uri),
+                media_type,
+                linked_from_uri: linked_from_uri.map(TrackUri::from),
+                isrc,
+                name,
+                artists,
+                album: AlbumRef {
+                    id: album_id.map(AlbumId::from),
+                    name: album_name,
+                },
+                duration_ms: duration_ms.max(0) as u64,
+                explicit: explicit != 0,
+                release_year: release_year.and_then(|y| u16::try_from(y).ok()),
+                cover_url,
+            }
         }))
 }
 

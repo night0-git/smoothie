@@ -44,10 +44,55 @@ impl AlbumRef {
     }
 }
 
+/// Category of playable Spotify media item, leaving room for tracks, podcast episodes,
+/// local files, audiobooks, and future Spotify entity types.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MediaType {
+    #[default]
+    Track,
+    Episode,
+    Local,
+    Audiobook,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MediaType {
+    /// Classifies a Spotify URI and optional entity type hint into a `MediaType`.
+    pub fn from_uri_and_entity(uri: &str, entity_type: Option<&str>) -> Self {
+        if uri.starts_with("spotify:track:") {
+            return Self::Track;
+        }
+        if uri.starts_with("spotify:episode:") {
+            return Self::Episode;
+        }
+        if uri.starts_with("spotify:local:") {
+            return Self::Local;
+        }
+        if uri.starts_with("spotify:audiobook:") || uri.starts_with("spotify:chapter:") {
+            return Self::Audiobook;
+        }
+
+        match entity_type
+            .map(|et| et.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("track") => Self::Track,
+            Some("episode") => Self::Episode,
+            Some("local") => Self::Local,
+            Some("audiobook" | "chapter") => Self::Audiobook,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Compact track representation used across playback, queue, library, and search views.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackSummary {
     pub uri: TrackUri,
+    /// Media category distinguishing tracks, podcast episodes, local files, audiobooks, and future types.
+    #[serde(default)]
+    pub media_type: MediaType,
     /// Original track URI before Spotify market relinking, when present.
     #[serde(default)]
     pub linked_from_uri: Option<TrackUri>,

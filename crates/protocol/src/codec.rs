@@ -122,14 +122,15 @@ mod tests {
     use crate::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, ClientFrame, Command,
         ContextPlaybackPrefs, ContextUri, DaemonSnapshot, DeviceId, Event, HealthTelemetry,
-        IpcError, LibrarySyncPhase, LibrarySyncState, NoticeCode, NoticeLevel, PROTOCOL_VERSION,
-        PlaybackState, PlaybackStatus, PositionAnchor, QueueSummary, RepeatMode, ResponseData,
-        ServerFrame, SortField, SyncState, TrackSummary, TrackUri,
+        IpcError, LibrarySyncPhase, LibrarySyncState, MediaType, NoticeCode, NoticeLevel,
+        PROTOCOL_VERSION, PlaybackState, PlaybackStatus, PositionAnchor, QueueSummary, RepeatMode,
+        ResponseData, ServerFrame, SortField, SyncState, TrackSummary, TrackUri,
     };
 
     fn sample_track() -> TrackSummary {
         TrackSummary {
             uri: TrackUri::from("spotify:track:test_track_1"),
+            media_type: MediaType::Track,
             linked_from_uri: Some(TrackUri::from("spotify:track:test_track_origin_1")),
             isrc: Some("US0002400001".to_owned()),
             name: "Sample Track".to_owned(),
@@ -1308,5 +1309,98 @@ mod tests {
         // Corrupt MessagePack bytes fail with CodecError::Decode.
         let bad = decode_payload::<ClientFrame>(&[0xFF, 0x00, 0xAB]).unwrap_err();
         assert!(matches!(bad, CodecError::Decode(_)));
+    }
+
+    #[test]
+    fn media_type_classification_round_trip_and_schema_compat() {
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:track:t1", None),
+            MediaType::Track
+        );
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:episode:ep1", None),
+            MediaType::Episode
+        );
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:local:artist:album:title:120", Some("track")),
+            MediaType::Local
+        );
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:audiobook:ab1", None),
+            MediaType::Audiobook
+        );
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:chapter:ch1", None),
+            MediaType::Audiobook
+        );
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:custom:1", Some("episode")),
+            MediaType::Episode
+        );
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:custom:2", Some("chapter")),
+            MediaType::Audiobook
+        );
+        assert_eq!(
+            MediaType::from_uri_and_entity("spotify:future:1", Some("future_kind")),
+            MediaType::Unknown
+        );
+
+        for variant in [
+            MediaType::Track,
+            MediaType::Episode,
+            MediaType::Local,
+            MediaType::Audiobook,
+            MediaType::Unknown,
+        ] {
+            let _ = match variant {
+                MediaType::Track => "Track",
+                MediaType::Episode => "Episode",
+                MediaType::Local => "Local",
+                MediaType::Audiobook => "Audiobook",
+                MediaType::Unknown => "Unknown",
+            };
+            round_trip_frame(&variant);
+
+            let mut item = sample_track();
+            item.media_type = variant;
+            let decoded = round_trip_frame(&item);
+            assert_eq!(decoded.media_type, variant);
+        }
+
+        // Legacy TrackSummary wire payloads omitting `media_type` default to `MediaType::Track`.
+        #[derive(Serialize)]
+        struct LegacyTrackSummary {
+            uri: TrackUri,
+            name: String,
+            artists: Vec<ArtistRef>,
+            album: AlbumRef,
+            duration_ms: u64,
+        }
+
+        let legacy_wire = encode_frame(&LegacyTrackSummary {
+            uri: TrackUri::from("spotify:track:legacy_1"),
+            name: "Legacy Track".to_owned(),
+            artists: Vec::new(),
+            album: AlbumRef {
+                id: None,
+                name: "Legacy Album".to_owned(),
+            },
+            duration_ms: 120_000,
+        })
+        .unwrap();
+        let decoded_legacy: TrackSummary =
+            decode_payload(&legacy_wire[FRAME_HEADER_BYTES..]).unwrap();
+        assert_eq!(decoded_legacy.media_type, MediaType::Track);
+
+        // Future enum variants decode cleanly as `MediaType::Unknown` via `#[serde(other)]`.
+        #[derive(Serialize)]
+        enum FutureMediaType {
+            LiveEvent,
+        }
+
+        let future_wire = encode_frame(&FutureMediaType::LiveEvent).unwrap();
+        let decoded_future: MediaType = decode_payload(&future_wire[FRAME_HEADER_BYTES..]).unwrap();
+        assert_eq!(decoded_future, MediaType::Unknown);
     }
 }

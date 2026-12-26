@@ -60,7 +60,7 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{Value, json};
-    use smoothie_protocol::{DeviceId, PlaybackStatus, RepeatMode};
+    use smoothie_protocol::{DeviceId, MediaType, PlaybackStatus, RepeatMode};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
     use tokio_tungstenite::accept_async;
@@ -596,5 +596,206 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&builds_dir);
+    }
+    #[test]
+    fn parse_ws_event_handles_or_preserves_episode_uris() {
+        let episode_item = json!({
+            "uri": "spotify:episode:ep_syn1",
+            "entity_type": "episode",
+            "decorations": {
+                "identity": { "name": "Synthetic Episode" },
+                "playback": { "duration_ms": 1800000 }
+            },
+            "show": {
+                "name": "Synthetic Podcast",
+                "publisher": "Synthetic Studio",
+                "images": [{ "url": "https://example.invalid/show.jpg" }]
+            }
+        });
+        let local_item = json!({
+            "uri": "spotify:local:Artist:Album:Local+Demo:145",
+            "name": "Local Demo",
+            "duration_ms": 145000,
+            "decorations": {
+                "identity": { "subtitle": "Local Performer" }
+            }
+        });
+        let audiobook_item = json!({
+            "uri": "spotify:audiobook:ab_syn1",
+            "entity_type": "audiobook",
+            "decorations": {
+                "identity": {
+                    "name": "Synthetic Chapter One",
+                    "subtitle": "Synthetic Narrator"
+                },
+                "parent": {
+                    "entity": {
+                        "uri": "spotify:audiobook:ab_parent",
+                        "decorations": { "identity": { "name": "Synthetic Book" } }
+                    }
+                },
+                "playback": { "duration_ms": 2400000 }
+            },
+            "images": [{ "url": "https://example.invalid/book.jpg" }]
+        });
+        let future_item = json!({
+            "uri": "spotify:future:1",
+            "entity_type": "future_entity",
+            "decorations": {
+                "identity": {
+                    "name": "Synthetic Future Media",
+                    "subtitle": "Future Host"
+                },
+                "playback": { "duration_ms": 320000 }
+            }
+        });
+        let track_item = json!({
+            "uri": "spotify:track:tr_syn1",
+            "decorations": {
+                "identity": { "name": "Synthetic Track" },
+                "playback": { "duration_ms": 200000 }
+            }
+        });
+
+        // Verify playback_state preserves episode, local, audiobook, and unknown future items.
+        for (item_json, expected_uri, expected_type, expected_name) in [
+            (
+                &episode_item,
+                "spotify:episode:ep_syn1",
+                MediaType::Episode,
+                "Synthetic Episode",
+            ),
+            (
+                &local_item,
+                "spotify:local:Artist:Album:Local+Demo:145",
+                MediaType::Local,
+                "Local Demo",
+            ),
+            (
+                &audiobook_item,
+                "spotify:audiobook:ab_syn1",
+                MediaType::Audiobook,
+                "Synthetic Chapter One",
+            ),
+            (
+                &future_item,
+                "spotify:future:1",
+                MediaType::Unknown,
+                "Synthetic Future Media",
+            ),
+        ] {
+            let state_frame = json!({
+                "type": "playback_state",
+                "is_active": true,
+                "status": "playing",
+                "volume": 50,
+                "item": item_json,
+            });
+            let Some(BackendEvent::PlaybackState(snap)) = soloist::parse_ws_event(&state_frame)
+            else {
+                panic!("expected BackendEvent::PlaybackState");
+            };
+            let parsed = snap
+                .item
+                .expect("playback_state must preserve non-track Spotify media URIs");
+            assert_eq!(parsed.uri.as_str(), expected_uri);
+            assert_eq!(parsed.media_type, expected_type);
+            assert_eq!(parsed.name, expected_name);
+
+            let track_frame = json!({
+                "type": "track_changed",
+                "item": item_json,
+            });
+            let Some(BackendEvent::TrackChanged(changed)) = soloist::parse_ws_event(&track_frame)
+            else {
+                panic!("expected BackendEvent::TrackChanged");
+            };
+            let changed = changed.expect("track_changed must preserve non-track Spotify URIs");
+            assert_eq!(changed.uri.as_str(), expected_uri);
+            assert_eq!(changed.media_type, expected_type);
+            assert_eq!(changed.name, expected_name);
+        }
+
+        // Verify episode, local, and audiobook fallback metadata extraction.
+        let Some(BackendEvent::TrackChanged(Some(ep))) = soloist::parse_ws_event(&json!({
+            "type": "track_changed",
+            "item": episode_item,
+        })) else {
+            panic!("expected episode TrackChanged");
+        };
+        assert_eq!(ep.media_type, MediaType::Episode);
+        assert_eq!(ep.artists.len(), 1);
+        assert_eq!(ep.artists[0].name, "Synthetic Studio");
+        assert_eq!(ep.album.name, "Synthetic Podcast");
+        assert_eq!(
+            ep.cover_url.as_deref(),
+            Some("https://example.invalid/show.jpg")
+        );
+        assert_eq!(ep.duration_ms, 1_800_000);
+
+        let Some(BackendEvent::TrackChanged(Some(local))) = soloist::parse_ws_event(&json!({
+            "type": "track_changed",
+            "item": local_item,
+        })) else {
+            panic!("expected local TrackChanged");
+        };
+        assert_eq!(local.media_type, MediaType::Local);
+        assert_eq!(local.artists[0].name, "Local Performer");
+        assert_eq!(local.duration_ms, 145_000);
+
+        let Some(BackendEvent::TrackChanged(Some(book))) = soloist::parse_ws_event(&json!({
+            "type": "track_changed",
+            "item": audiobook_item,
+        })) else {
+            panic!("expected audiobook TrackChanged");
+        };
+        assert_eq!(book.media_type, MediaType::Audiobook);
+        assert_eq!(book.artists[0].name, "Synthetic Narrator");
+        assert_eq!(book.album.name, "Synthetic Book");
+        assert_eq!(
+            book.cover_url.as_deref(),
+            Some("https://example.invalid/book.jpg")
+        );
+
+        // Verify mixed media types inside queue_changed are preserved in order.
+        let queue_frame = json!({
+            "type": "queue_changed",
+            "previous": [],
+            "upcoming": [
+                { "uid": "q1", "source": "queue", "item": track_item },
+                { "uid": "q2", "source": "context", "item": episode_item },
+                { "uid": "q3", "source": "context", "item": local_item },
+                { "uid": "q4", "source": "context", "item": audiobook_item },
+                { "uid": "q5", "source": "context", "item": future_item }
+            ]
+        });
+        let Some(BackendEvent::QueueChanged(queue)) = soloist::parse_ws_event(&queue_frame) else {
+            panic!("expected BackendEvent::QueueChanged");
+        };
+        let types: Vec<MediaType> = queue.upcoming.iter().map(|e| e.track.media_type).collect();
+        assert_eq!(
+            types,
+            vec![
+                MediaType::Track,
+                MediaType::Episode,
+                MediaType::Local,
+                MediaType::Audiobook,
+                MediaType::Unknown,
+            ]
+        );
+
+        // Empty and non-spotify URIs must return None.
+        for ignored_uri in ["", "https://example.invalid/not-spotify"] {
+            let Some(BackendEvent::TrackChanged(none_item)) = soloist::parse_ws_event(&json!({
+                "type": "track_changed",
+                "item": { "uri": ignored_uri }
+            })) else {
+                panic!("expected BackendEvent::TrackChanged");
+            };
+            assert!(
+                none_item.is_none(),
+                "expected None for non-spotify/empty URI {ignored_uri:?}"
+            );
+        }
     }
 }

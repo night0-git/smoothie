@@ -3,9 +3,9 @@
 use std::time::Instant;
 
 use smoothie_protocol::{
-    ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, NoticeCode, NoticeLevel, Offset,
-    PlaybackState, PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer, RepeatMode, SyncState,
-    TrackSummary, TrackUri,
+    ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, MediaType, NoticeCode,
+    NoticeLevel, Offset, PlaybackState, PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer,
+    RepeatMode, SyncState, TrackSummary, TrackUri,
 };
 use tokio::sync::mpsc;
 
@@ -1430,6 +1430,9 @@ where
         };
 
         if let Some(src) = source {
+            if next.media_type == MediaType::Unknown && src.media_type != MediaType::Unknown {
+                next.media_type = src.media_type;
+            }
             if next.name.is_empty() && !src.name.is_empty() {
                 next.name = src.name.clone();
             }

@@ -391,7 +391,7 @@ mod tests {
 
     use smoothie_protocol::{
         AlbumId, AlbumRef, AlbumSummary, ArtistId, ArtistRef, ArtistSummary, ContextUri, DeviceId,
-        DeviceInfo, Offset, PlaylistId, RepeatMode, TrackSummary, TrackUri, UserProfile,
+        DeviceInfo, MediaType, Offset, PlaylistId, RepeatMode, TrackSummary, TrackUri, UserProfile,
     };
 
     use crate::builder::WritePlan;
@@ -410,6 +410,7 @@ mod tests {
     fn synthetic_track(id: &str) -> TrackSummary {
         TrackSummary {
             uri: TrackUri::from(format!("spotify:track:{id}")),
+            media_type: MediaType::Track,
             linked_from_uri: None,
             isrc: None,
             name: format!("Synthetic Track {id}"),

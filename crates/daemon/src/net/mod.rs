@@ -60,7 +60,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use smoothie_protocol::{DeviceId, PlaylistId, RepeatMode, TrackUri};
+    use smoothie_protocol::{DeviceId, MediaType, PlaylistId, RepeatMode, TrackUri};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -672,5 +672,87 @@ mod tests {
         assert_eq!(interactive_hits.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn remote_playback_and_queue_preserve_non_track_spotify_media() {
+        let episode_payload = json!({
+            "is_playing": true,
+            "progress_ms": 42000,
+            "timestamp": 1700000000000i64,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "item": {
+                "uri": "spotify:episode:ep_web_1",
+                "type": "episode",
+                "name": "Synthetic Web Episode",
+                "duration_ms": 900000,
+                "explicit": true,
+                "release_date": "2026-04-01",
+                "show": {
+                    "name": "Synthetic Show",
+                    "publisher": "Synthetic Network",
+                    "images": [{ "url": "https://example.invalid/ep_show.jpg" }]
+                }
+            }
+        });
+        let playback = api::parse_remote_playback(&episode_payload);
+        let ep = playback
+            .item
+            .expect("GET /me/player must preserve episode items");
+        assert_eq!(ep.uri.as_str(), "spotify:episode:ep_web_1");
+        assert_eq!(ep.media_type, MediaType::Episode);
+        assert_eq!(ep.name, "Synthetic Web Episode");
+        assert_eq!(ep.artists.len(), 1);
+        assert_eq!(ep.artists[0].name, "Synthetic Network");
+        assert_eq!(ep.album.name, "Synthetic Show");
+        assert_eq!(ep.release_year, Some(2026));
+        assert_eq!(
+            ep.cover_url.as_deref(),
+            Some("https://example.invalid/ep_show.jpg")
+        );
+
+        let local_payload = json!({
+            "is_playing": false,
+            "progress_ms": 0,
+            "timestamp": 1700000000001i64,
+            "shuffle_state": false,
+            "repeat_state": "off",
+            "item": {
+                "uri": "spotify:local:Artist:Album:Local+Track:180",
+                "type": "track",
+                "name": "Local Track",
+                "duration_ms": 180000,
+                "artists": [{ "name": "Local Artist" }],
+                "album": { "name": "Local Album" }
+            }
+        });
+        let local_pb = api::parse_remote_playback(&local_payload);
+        let local = local_pb
+            .item
+            .expect("GET /me/player must preserve local file items");
+        assert_eq!(local.media_type, MediaType::Local);
+        assert_eq!(local.artists[0].name, "Local Artist");
+        assert_eq!(local.album.name, "Local Album");
+
+        let queue_payload = json!({
+            "currently_playing": episode_payload["item"],
+            "queue": [
+                local_payload["item"],
+                {
+                    "uri": "spotify:future:42",
+                    "name": "Future Media",
+                    "duration_ms": 60000
+                }
+            ]
+        });
+        let rq = api::parse_remote_queue(&queue_payload);
+        assert_eq!(
+            rq.currently_playing.as_ref().map(|t| t.media_type),
+            Some(MediaType::Episode)
+        );
+        assert_eq!(rq.queue.len(), 2);
+        assert_eq!(rq.queue[0].media_type, MediaType::Local);
+        assert_eq!(rq.queue[1].media_type, MediaType::Unknown);
     }
 }

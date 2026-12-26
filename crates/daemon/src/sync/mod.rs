@@ -20,8 +20,8 @@ mod tests {
 
     use smoothie_protocol::{
         AlbumId, AlbumRef, ArtistId, ArtistRef, ContextPlaybackPrefs, ContextUri, DeviceId,
-        DeviceInfo, Event, NoticeCode, PlaybackStatus, PlaylistId, PositionAnchor, RepeatMode,
-        SyncState, TrackSummary, TrackUri,
+        DeviceInfo, Event, MediaType, NoticeCode, PlaybackStatus, PlaylistId, PositionAnchor,
+        RepeatMode, SyncState, TrackSummary, TrackUri,
     };
     use tokio::sync::{broadcast, mpsc};
 
@@ -39,6 +39,7 @@ mod tests {
     fn mk_track(id: &str) -> TrackSummary {
         TrackSummary {
             uri: TrackUri::from(format!("spotify:track:{id}")),
+            media_type: MediaType::Track,
             linked_from_uri: None,
             isrc: None,
             name: format!("Track {id}"),
@@ -1057,6 +1058,7 @@ mod tests {
         // Simulate Soloist pushing a sparse remote PlaybackState for the same URI.
         let sparse = TrackSummary {
             uri: hydrated.uri.clone(),
+            media_type: MediaType::Track,
             linked_from_uri: None,
             isrc: None,
             name: String::new(),

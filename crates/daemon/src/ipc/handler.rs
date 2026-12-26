@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use smoothie_protocol::{
     AlbumRef, Command, ContextUri, DaemonSnapshot, Event, HealthTelemetry, IpcError,
-    LibrarySyncPhase, LibrarySyncState, NoticeCode, NoticeLevel, PlaylistId, PlaylistSummary,
-    QueueLayer, ResponseData, TrackSummary, TrackUri,
+    LibrarySyncPhase, LibrarySyncState, MediaType, NoticeCode, NoticeLevel, PlaylistId,
+    PlaylistSummary, QueueLayer, ResponseData, TrackSummary, TrackUri,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -1369,6 +1369,7 @@ fn parse_playlist_context_id(ctx: &ContextUri) -> Option<PlaylistId> {
 fn placeholder_track(uri: &TrackUri) -> TrackSummary {
     TrackSummary {
         uri: uri.clone(),
+        media_type: MediaType::from_uri_and_entity(uri.as_str(), None),
         linked_from_uri: None,
         isrc: None,
         name: uri.as_str().to_owned(),

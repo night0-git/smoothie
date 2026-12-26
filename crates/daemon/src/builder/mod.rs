@@ -48,8 +48,8 @@ pub enum BuilderError {
 #[cfg(test)]
 mod tests {
     use smoothie_protocol::{
-        AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, ContextUri, PlaylistId, PlaylistSetOp,
-        QueueLayer, SortField, TrackSummary, TrackUri,
+        AlbumId, AlbumRef, ArtistId, ArtistRef, BuilderOp, ContextUri, MediaType, PlaylistId,
+        PlaylistSetOp, QueueLayer, SortField, TrackSummary, TrackUri,
     };
 
     use super::*;
@@ -79,6 +79,7 @@ mod tests {
     ) -> TrackSummary {
         TrackSummary {
             uri: TrackUri::from(format!("spotify:track:{id}")),
+            media_type: MediaType::Track,
             linked_from_uri: None,
             isrc: None,
             name: name.to_owned(),
