@@ -205,6 +205,8 @@ mod tests {
         pauses: Vec<Option<DeviceId>>,
         resumes: Vec<Option<DeviceId>>,
         volumes: Vec<(Option<DeviceId>, u8)>,
+        shuffles: Vec<(Option<DeviceId>, bool)>,
+        repeats: Vec<(Option<DeviceId>, RepeatMode)>,
         created_playlists: usize,
         write_plans: usize,
         fail_next_play_uris: bool,
@@ -357,17 +359,27 @@ mod tests {
 
         async fn set_shuffle(
             &self,
-            _device_id: Option<&DeviceId>,
-            _enabled: bool,
+            device_id: Option<&DeviceId>,
+            enabled: bool,
         ) -> Result<(), NetError> {
+            self.state
+                .lock()
+                .unwrap()
+                .shuffles
+                .push((device_id.cloned(), enabled));
             Ok(())
         }
 
         async fn set_repeat(
             &self,
-            _device_id: Option<&DeviceId>,
-            _mode: RepeatMode,
+            device_id: Option<&DeviceId>,
+            mode: RepeatMode,
         ) -> Result<(), NetError> {
+            self.state
+                .lock()
+                .unwrap()
+                .repeats
+                .push((device_id.cloned(), mode));
             Ok(())
         }
 
@@ -1495,6 +1507,103 @@ mod tests {
         assert!(
             pause_count == 1 && resume_count == 1 && pb_vol == 40 && dev_vol == Some(40),
             "expected 1 pause, 1 resume, volume=40; got pauses={pause_count}, resumes={resume_count}, playback.volume_pct={pb_vol}, active_device.volume_pct={dev_vol:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn noop_shuffle_repeat_and_matching_prefs_skip_redundant_commands() {
+        // 1. LocalActive no-op set_shuffle / set_repeat must skip redundant backend commands.
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut local_engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx,
+        );
+        local_engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_local")),
+                item: Some(mk_track("t1")),
+                position: None,
+                volume_pct: 50,
+                shuffle: true,
+                repeat: RepeatMode::Context,
+            }))
+            .await;
+
+        local_engine.set_shuffle(true).await.unwrap();
+        local_engine.set_repeat(RepeatMode::Context).await.unwrap();
+        let local_noop_shuffles = backend.state.lock().unwrap().shuffles.len();
+        let local_noop_repeats = backend.state.lock().unwrap().repeats.len();
+
+        // 2. RemoteActive no-op set_shuffle / set_repeat and matching play_context prefs must skip
+        //    redundant Web API calls.
+        let remote_backend = MockBackend::new("local-dev");
+        let remote_net = MockNet::new(None);
+        remote_net.state.lock().unwrap().remote_playback = Some(RemotePlayback {
+            device: Some(DeviceInfo {
+                id: DeviceId::from("remote-phone"),
+                name: "Phone".to_owned(),
+                device_type: "Smartphone".to_owned(),
+                is_active: true,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(50),
+                supports_volume: Some(true),
+            }),
+            is_playing: true,
+            progress_ms: 0,
+            timestamp_ms: 0,
+            shuffle: true,
+            repeat: RepeatMode::Context,
+            context_uri: Some(ContextUri::from("spotify:playlist:pl_remote")),
+            item: Some(mk_track("t1")),
+        });
+        let (ev_tx2, _ev_rx2) = mpsc::unbounded_channel();
+        let mut remote_engine = SyncEngine::new(
+            remote_backend,
+            remote_net.clone(),
+            SyncConfig::default(),
+            None,
+            ev_tx2,
+        );
+        remote_engine.reconcile_now().await.unwrap();
+        assert_eq!(remote_engine.sync_state(), SyncState::RemoteActive);
+
+        remote_engine.set_shuffle(true).await.unwrap();
+        remote_engine.set_repeat(RepeatMode::Context).await.unwrap();
+        remote_engine
+            .play_context(
+                ContextUri::from("spotify:playlist:pl_same_prefs"),
+                None,
+                0,
+                Some(ContextPlaybackPrefs {
+                    shuffle: true,
+                    repeat: RepeatMode::Context,
+                    last_track_uri: None,
+                    last_position_ms: 0,
+                    has_saved_queue: false,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (remote_shuffles, remote_repeats) = {
+            let st = remote_net.state.lock().unwrap();
+            (st.shuffles.len(), st.repeats.len())
+        };
+        assert!(
+            local_noop_shuffles == 0
+                && local_noop_repeats == 0
+                && remote_shuffles == 0
+                && remote_repeats == 0,
+            "redundant shuffle/repeat commands were sent: local=({local_noop_shuffles}, {local_noop_repeats}), remote=({remote_shuffles}, {remote_repeats})"
         );
     }
 

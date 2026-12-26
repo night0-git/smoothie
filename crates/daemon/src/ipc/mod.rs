@@ -173,7 +173,7 @@ mod tests {
         BackendEvent, BackendPlaybackSnapshot, BackendQueueItem, BackendQueueSnapshot,
         BackendQueueSource, DeferredBackend, PlaybackBackend,
     };
-    use crate::store::{PlaylistWriteMeta, Store, StoredPlaylistTrack};
+    use crate::store::{NewSessionSnapshot, PlaylistWriteMeta, Store, StoredPlaylistTrack};
 
     static TEST_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -213,6 +213,8 @@ mod tests {
         emit_volume_events: bool,
         queue_snapshot: BackendQueueSnapshot,
         skip_tracks: Vec<TrackSummary>,
+        shuffles: Vec<bool>,
+        repeats: Vec<RepeatMode>,
     }
 
     #[derive(Clone)]
@@ -300,11 +302,13 @@ mod tests {
             Ok(())
         }
 
-        async fn set_shuffle(&self, _enabled: bool) -> Result<(), PlaybackError> {
+        async fn set_shuffle(&self, enabled: bool) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().shuffles.push(enabled);
             Ok(())
         }
 
-        async fn set_repeat(&self, _mode: RepeatMode) -> Result<(), PlaybackError> {
+        async fn set_repeat(&self, mode: RepeatMode) -> Result<(), PlaybackError> {
+            self.state.lock().unwrap().repeats.push(mode);
             Ok(())
         }
 
@@ -330,6 +334,8 @@ mod tests {
         play_uris_attempts: usize,
         fail_next_play_uris: bool,
         play_context_calls: Vec<(ContextUri, Option<smoothie_protocol::Offset>, u64)>,
+        shuffles: Vec<(Option<DeviceId>, bool)>,
+        repeats: Vec<(Option<DeviceId>, RepeatMode)>,
         remote_playback: Option<RemotePlayback>,
         volume_disallowed: bool,
     }
@@ -497,17 +503,27 @@ mod tests {
 
         async fn set_shuffle(
             &self,
-            _device_id: Option<&DeviceId>,
-            _enabled: bool,
+            device_id: Option<&DeviceId>,
+            enabled: bool,
         ) -> Result<(), NetError> {
+            self.state
+                .lock()
+                .unwrap()
+                .shuffles
+                .push((device_id.cloned(), enabled));
             Ok(())
         }
 
         async fn set_repeat(
             &self,
-            _device_id: Option<&DeviceId>,
-            _mode: RepeatMode,
+            device_id: Option<&DeviceId>,
+            mode: RepeatMode,
         ) -> Result<(), NetError> {
+            self.state
+                .lock()
+                .unwrap()
+                .repeats
+                .push((device_id.cloned(), mode));
             Ok(())
         }
 
@@ -2169,6 +2185,7 @@ mod tests {
             .unwrap();
         cleanup_endpoint(&endpoint);
     }
+
     #[tokio::test]
     async fn queue_save_with_loop_manual_saves_each_track_once() {
         let store = Store::open_in_memory().unwrap();
@@ -2485,6 +2502,121 @@ mod tests {
         assert!(
             transient_zero_vol == 0 && transient_ext_track == 0 && extra_flushes == 0,
             "QueueClearExternal leaked transients or flushed dirty queue on failure: transient_zero_vol={transient_zero_vol}, transient_ext_track={transient_ext_track}, extra_flushes={extra_flushes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn noop_shuffle_repeat_and_matching_prefs_skip_redundant_commands() {
+        let mut store = Store::open_in_memory().unwrap();
+        let snap_id = store
+            .save_session_snapshot(&NewSessionSnapshot {
+                label: "Saved Session".to_owned(),
+                device_name: Some("Smoothie".to_owned()),
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_snap")),
+                track: mk_track("snap1", "Snap Track", "art_1", "Artist One"),
+                position_ms: 15_000,
+                queue: Vec::new(),
+                shuffle: true,
+                repeat: RepeatMode::Context,
+                loop_manual_only: false,
+                saved_at_ms: 1_700_000_000_000,
+            })
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("noop-prefs");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend.clone(),
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let (mut client, _) = connect_and_hello(&endpoint, "noop-prefs-client").await;
+
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_snap")),
+                item: Some(mk_track("snap1", "Snap Track", "art_1", "Artist One")),
+                position: None,
+                volume_pct: 50,
+                shuffle: true,
+                repeat: RepeatMode::Context,
+            }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut req_id = 1u64;
+            loop {
+                if let Ok(ResponseData::Snapshot(s)) =
+                    send_cmd(&mut client, req_id, Command::GetSnapshot).await.1
+                    && s.sync_state == smoothie_protocol::SyncState::LocalActive
+                    && s.playback.shuffle
+                    && s.playback.repeat == RepeatMode::Context
+                {
+                    break;
+                }
+                req_id += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("daemon should settle into LocalActive with shuffle=true and repeat=Context");
+
+        send_cmd(
+            &mut client,
+            100,
+            Command::ResumeSessionSnapshot { id: snap_id },
+        )
+        .await
+        .1
+        .unwrap();
+        send_cmd(&mut client, 101, Command::SetShuffle { enabled: true })
+            .await
+            .1
+            .unwrap();
+        send_cmd(
+            &mut client,
+            102,
+            Command::SetRepeat {
+                mode: RepeatMode::Context,
+            },
+        )
+        .await
+        .1
+        .unwrap();
+
+        let (backend_shuffles, backend_repeats) = {
+            let st = backend.state.lock().unwrap();
+            (st.shuffles.len(), st.repeats.len())
+        };
+        let (net_shuffles, net_repeats) = {
+            let st = net.state.lock().unwrap();
+            (st.shuffles.len(), st.repeats.len())
+        };
+
+        let (_, shut_res) = send_cmd(&mut client, 103, Command::ShutdownDaemon).await;
+        assert_eq!(shut_res, Ok(ResponseData::Ack));
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+
+        assert!(
+            backend_shuffles == 0 && backend_repeats == 0 && net_shuffles == 0 && net_repeats == 0,
+            "ResumeSessionSnapshot and no-op option commands forwarded redundant calls: backend=({backend_shuffles}, {backend_repeats}), net=({net_shuffles}, {net_repeats})"
         );
     }
 

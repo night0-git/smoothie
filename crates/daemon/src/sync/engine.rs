@@ -1019,6 +1019,10 @@ where
 
     /// Toggles shuffle mode.
     pub async fn set_shuffle(&mut self, enabled: bool) -> Result<(), SyncError> {
+        self.ensure_not_transferring()?;
+        if self.playback.shuffle == enabled {
+            return Ok(());
+        }
         let route = self.resolve_transport_route()?;
         tracing::debug!(
             target: "daemon::sync",
@@ -1040,6 +1044,10 @@ where
 
     /// Sets repeat mode (`Off`, `Context`, `Track`).
     pub async fn set_repeat(&mut self, mode: RepeatMode) -> Result<(), SyncError> {
+        self.ensure_not_transferring()?;
+        if self.playback.repeat == mode {
+            return Ok(());
+        }
         match self.resolve_transport_route()? {
             TransportRoute::Local => self.backend.set_repeat(mode).await?,
             TransportRoute::Remote(target) => {
