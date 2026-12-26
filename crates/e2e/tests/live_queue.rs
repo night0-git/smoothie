@@ -38,36 +38,76 @@ async fn local_queue_edits_stay_zero_http_until_flush() {
             let ext = snap.queue.external_len;
             let http_before = session.http_requests_total().await;
 
-            let resp = session
+            let ResponseData::QueueSummary(s_ins) = session
                 .req(Command::QueueInsertNext {
                     uris: vec![TrackUri::from(tracks[4].clone())],
                 })
-                .await;
-            assert!(matches!(resp, ResponseData::QueueSummary(s) if s.dirty && s.manual_len == 1));
+                .await
+            else {
+                panic!("expected QueueSummary from QueueInsertNext");
+            };
+            assert!(s_ins.dirty && s_ins.manual_len == 1 && s_ins.can_undo);
 
-            let resp = session
+            let ResponseData::QueueSummary(s_app) = session
                 .req(Command::QueueAppend {
                     uris: vec![TrackUri::from(tracks[3].clone())],
                 })
-                .await;
-            assert!(matches!(resp, ResponseData::QueueSummary(s) if s.manual_len == 2));
+                .await
+            else {
+                panic!("expected QueueSummary from QueueAppend");
+            };
+            assert!(s_app.dirty && s_app.manual_len == 2 && s_app.revision > s_ins.revision);
 
             // Manual layer is [t4, t3]; move t3 before t4 -> [t3, t4].
-            let resp = session
+            let ResponseData::QueueSummary(s_move) = session
                 .req(Command::QueueMove {
                     from: ext + 1,
                     to: ext,
                 })
-                .await;
-            assert!(matches!(resp, ResponseData::QueueSummary(_)));
+                .await
+            else {
+                panic!("expected QueueSummary from QueueMove");
+            };
+            assert!(
+                s_move.dirty
+                    && s_move.manual_len == 2
+                    && s_move.can_undo
+                    && s_move.revision > s_app.revision
+            );
+            let ResponseData::QueueSlice(moved_slice) = session
+                .req(Command::GetQueueSlice {
+                    offset: ext,
+                    limit: 2,
+                })
+                .await
+            else {
+                panic!("expected QueueSlice after QueueMove");
+            };
+            assert_eq!(moved_slice.entries.len(), 2);
+            assert_eq!(
+                moved_slice.entries[0].track.uri.as_str(),
+                tracks[3].as_str()
+            );
+            assert_eq!(
+                moved_slice.entries[1].track.uri.as_str(),
+                tracks[4].as_str()
+            );
 
             // Reverse manual + context -> manual becomes [t4, t3].
-            let resp = session
+            let ResponseData::QueueSummary(s_rev) = session
                 .req(Command::QueueTransform {
                     ops: vec![BuilderOp::Reverse],
                 })
-                .await;
-            assert!(matches!(resp, ResponseData::QueueSummary(_)));
+                .await
+            else {
+                panic!("expected QueueSummary from QueueTransform");
+            };
+            assert!(
+                s_rev.dirty
+                    && s_rev.manual_len == 2
+                    && s_rev.can_undo
+                    && s_rev.revision > s_move.revision
+            );
 
             // Remove second manual item (t3), then undo/redo/undo back to [t4, t3].
             let resp = session
@@ -182,6 +222,11 @@ async fn loop_manual_repeats_manual_layer_without_context() {
             let t2_isrc = session.truth.get_track_isrc(&tracks[2]).await;
             let t3_isrc = session.truth.get_track_isrc(&tracks[3]).await;
             session.req_ack(Command::Next).await;
+
+            let snap_after_next = session.snapshot().await;
+            assert_eq!(snap_after_next.queue.manual_len, 2);
+            assert_eq!(snap_after_next.queue.manual_cursor, Some(0));
+            assert!(snap_after_next.queue.loop_manual_only);
 
             let local_id = session.local_device_id.as_str().to_owned();
             session
@@ -406,7 +451,9 @@ async fn save_queue_as_playlist_creates_real_playlist() {
                     uris: vec![TrackUri::from(tracks[2].clone())],
                 })
                 .await;
-            assert!(matches!(resp, ResponseData::QueueSummary(_)));
+            assert!(
+                matches!(resp, ResponseData::QueueSummary(s) if s.dirty && s.manual_len == 1 && s.can_undo)
+            );
 
             // Capture expected_uris before enabling loop_manual_only so saving is checked against
             // a single pass of [current, manual, context] rather than an unrolled manual loop.

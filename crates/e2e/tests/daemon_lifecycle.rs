@@ -247,7 +247,11 @@ async fn rotating_log_flushes_on_shutdown() {
         .request(Command::GetHealthAndTelemetry)
         .await
         .unwrap();
-    assert!(matches!(resp, ResponseData::Health(_)));
+    assert!(matches!(
+        resp,
+        ResponseData::Health(h)
+            if !h.soloist_connected && h.http_requests_total == 0 && h.http_429_count == 0
+    ));
 
     let (_, _) = handle.request(Command::ShutdownDaemon).await.unwrap();
     assert!(daemon.wait_exit(Duration::from_secs(5)).await.success());

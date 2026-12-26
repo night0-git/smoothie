@@ -203,12 +203,15 @@ async fn locked_playlist_rejects_stage_commit_locally() {
             };
             assert!(stage.locked);
 
-            let _ = session
+            let resp = session
                 .req(Command::StageTransform {
                     stage_id: stage.stage_id,
                     ops: vec![BuilderOp::Reverse],
                 })
                 .await;
+            assert!(
+                matches!(resp, ResponseData::Stage(s) if s.track_count == 3 && s.dirty && s.can_undo)
+            );
 
             let http_before_commit = session.http_requests_total().await;
             let commit_err = session
@@ -289,12 +292,15 @@ async fn stage_transform_undo_redo_preview_and_commit() {
             assert!(!stage.dirty);
 
             // Reverse [t0, t1, t2, t3] -> [t3, t2, t1, t0], then slice first 3 -> [t3, t2, t1].
-            let _ = session
+            let resp = session
                 .req(Command::StageTransform {
                     stage_id: stage.stage_id,
                     ops: vec![BuilderOp::Reverse],
                 })
                 .await;
+            assert!(
+                matches!(resp, ResponseData::Stage(s) if s.track_count == 4 && s.dirty && s.can_undo)
+            );
             let resp = session
                 .req(Command::StageTransform {
                     stage_id: stage.stage_id,
@@ -611,11 +617,12 @@ async fn stage_set_op_merge_intersect_subtract_and_commit() {
             );
 
             // Undo back to [t0, t1, t2] and Merge again so StageCommit appends t3 cleanly.
-            let _ = session
+            let resp = session
                 .req(Command::StageUndo {
                     stage_id: stage.stage_id,
                 })
                 .await;
+            assert!(matches!(resp, ResponseData::Stage(s) if s.track_count == 3 && s.can_redo));
             let resp = session
                 .req(Command::StageSetOp {
                     stage_id: stage.stage_id,
