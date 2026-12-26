@@ -120,6 +120,7 @@ pub(crate) fn map_net_err(err: NetError) -> IpcError {
             status: 404,
             message,
         } => IpcError::NotFound { detail: message },
+        NetError::PartialWritePlan { cause, .. } => map_net_err(*cause),
         other => IpcError::BackendUnavailable {
             detail: other.to_string(),
         },
@@ -331,6 +332,8 @@ mod tests {
         fetch_items_calls: usize,
         fetch_liked_calls: usize,
         write_plan_calls: usize,
+        write_plans: Vec<WritePlan>,
+        fail_next_write_plan_after: Option<usize>,
         play_uris_attempts: usize,
         fail_next_play_uris: bool,
         play_context_calls: Vec<(ContextUri, Option<smoothie_protocol::Offset>, u64)>,
@@ -606,9 +609,23 @@ mod tests {
             &self,
             _playlist_id: &PlaylistId,
             _initial_snapshot_id: Option<&str>,
-            _plan: &WritePlan,
+            plan: &WritePlan,
         ) -> Result<String, NetError> {
-            self.state.lock().unwrap().write_plan_calls += 1;
+            let partial_fail = {
+                let mut st = self.state.lock().unwrap();
+                st.write_plan_calls += 1;
+                st.write_plans.push(plan.clone());
+                st.fail_next_write_plan_after.take()
+            };
+            if let Some(completed_ops) = partial_fail {
+                return Err(NetError::PartialWritePlan {
+                    completed_ops,
+                    last_snapshot_id: Some("snap-partial".to_owned()),
+                    cause: Box::new(NetError::RateLimited {
+                        retry_after_secs: 5,
+                    }),
+                });
+            }
             let n = self.write_seq.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(format!("snap-commit-{n}"))
         }
@@ -2764,4 +2781,201 @@ mod tests {
             .unwrap();
         cleanup_endpoint(&endpoint);
     }
+    #[tokio::test]
+    async fn stage_commit_partial_write_plan_advances_stage_clears_snapshot_and_retries_only_remaining_ops()
+     {
+        let mut store = Store::open_in_memory().unwrap();
+        let pid_a = PlaylistId::from("pl_partial_a");
+        let pid_b = PlaylistId::from("pl_partial_b");
+        let t1 = mk_track("t1", "Alpha One", "art_a", "Artist Alpha");
+        let t2 = mk_track("t2", "Beta Two", "art_b", "Artist Beta");
+        let t3 = mk_track("t3", "Gamma Three", "art_c", "Artist Gamma");
+
+        store
+            .upsert_playlist_with_items(
+                &PlaylistWriteMeta {
+                    id: pid_a.clone(),
+                    name: "Partial A".to_owned(),
+                    owner_name: "synthetic_user".to_owned(),
+                    snapshot_id: "snap-orig".to_owned(),
+                    public: Some(false),
+                    collaborative: false,
+                    cover_url: None,
+                },
+                &[
+                    StoredPlaylistTrack {
+                        track: t1.clone(),
+                        added_at: None,
+                    },
+                    StoredPlaylistTrack {
+                        track: t2.clone(),
+                        added_at: None,
+                    },
+                ],
+                1_000,
+            )
+            .unwrap();
+        store
+            .upsert_playlist_with_items(
+                &PlaylistWriteMeta {
+                    id: pid_b.clone(),
+                    name: "Partial B".to_owned(),
+                    owner_name: "synthetic_user".to_owned(),
+                    snapshot_id: "snap-b".to_owned(),
+                    public: Some(false),
+                    collaborative: false,
+                    cover_url: None,
+                },
+                &[StoredPlaylistTrack {
+                    track: t3.clone(),
+                    added_at: None,
+                }],
+                1_000,
+            )
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("partial-stage-commit");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let (mut client, _) = connect_and_hello(&endpoint, "partial-commit-client").await;
+
+        let stage_id = match send_cmd(
+            &mut client,
+            1,
+            Command::StageOpen {
+                playlist_id: pid_a.clone(),
+            },
+        )
+        .await
+        .1
+        .unwrap()
+        {
+            ResponseData::Stage(s) => s.stage_id,
+            other => panic!("expected Stage, got {other:?}"),
+        };
+
+        // Remove t2 and append t3 -> 2-op MinimalDiff (Remove t2, then Add t3 at position 1).
+        send_cmd(
+            &mut client,
+            2,
+            Command::StageTransform {
+                stage_id,
+                ops: vec![BuilderOp::DropArtist {
+                    artist: ArtistRef {
+                        id: Some(ArtistId::from("art_b")),
+                        name: "Artist Beta".to_owned(),
+                    },
+                }],
+            },
+        )
+        .await
+        .1
+        .unwrap();
+        send_cmd(
+            &mut client,
+            3,
+            Command::StageSetOp {
+                stage_id,
+                op: smoothie_protocol::PlaylistSetOp::Merge,
+                other_playlist_id: pid_b,
+            },
+        )
+        .await
+        .1
+        .unwrap();
+
+        // Fail first commit after op 0 completes.
+        net.state.lock().unwrap().fail_next_write_plan_after = Some(1);
+        let first_err = send_cmd(&mut client, 4, Command::StageCommit { stage_id })
+            .await
+            .1
+            .unwrap_err();
+        assert_eq!(
+            first_err,
+            IpcError::RateLimited {
+                retry_after_secs: 5
+            }
+        );
+
+        // Stored snapshot_id for pl_partial_a must be cleared so a delta sync would refetch it.
+        match send_cmd(&mut client, 5, Command::ListPlaylists)
+            .await
+            .1
+            .unwrap()
+        {
+            ResponseData::Playlists(pls) => {
+                let pl = pls.iter().find(|p| p.id == pid_a).unwrap();
+                assert_eq!(pl.snapshot_id, "");
+            }
+            other => panic!("expected Playlists, got {other:?}"),
+        }
+
+        // Retry StageCommit -> must execute ONLY op 1 (Add t3), never replaying op 0 (Remove t2).
+        assert_eq!(
+            send_cmd(&mut client, 6, Command::StageCommit { stage_id })
+                .await
+                .1,
+            Ok(ResponseData::Ack)
+        );
+
+        let plans = net.state.lock().unwrap().write_plans.clone();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].ops.len(), 2);
+        assert!(matches!(
+            &plans[0].ops[0],
+            crate::builder::PlaylistWriteOp::Remove { uris } if uris.as_slice() == std::slice::from_ref(&t2.uri)
+        ));
+        assert!(matches!(
+            &plans[0].ops[1],
+            crate::builder::PlaylistWriteOp::Add { uris, position: 1 } if uris.as_slice() == std::slice::from_ref(&t3.uri)
+        ));
+        assert_eq!(plans[1].ops.len(), 1);
+        assert!(matches!(
+            &plans[1].ops[0],
+            crate::builder::PlaylistWriteOp::Add { uris, position: 1 } if uris.as_slice() == std::slice::from_ref(&t3.uri)
+        ));
+
+        match send_cmd(
+            &mut client,
+            7,
+            Command::GetPlaylistTracks { playlist_id: pid_a },
+        )
+        .await
+        .1
+        .unwrap()
+        {
+            ResponseData::Tracks(tracks) => {
+                let uris: Vec<&str> = tracks.iter().map(|t| t.uri.as_str()).collect();
+                assert_eq!(uris, vec!["spotify:track:t1", "spotify:track:t3"]);
+            }
+            other => panic!("expected Tracks, got {other:?}"),
+        }
+
+        assert_eq!(
+            send_cmd(&mut client, 8, Command::ShutdownDaemon).await.1,
+            Ok(ResponseData::Ack)
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
 }

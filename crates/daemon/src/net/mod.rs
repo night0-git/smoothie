@@ -39,6 +39,14 @@ pub enum NetError {
     #[error("coalesced request failed: {0}")]
     CoalescedFailure(String),
 
+    #[error("playlist write plan failed after {completed_ops} op(s): {cause}")]
+    PartialWritePlan {
+        completed_ops: usize,
+        last_snapshot_id: Option<String>,
+        #[source]
+        cause: Box<NetError>,
+    },
+
     #[error("network scheduler closed")]
     Closed,
 
@@ -755,6 +763,7 @@ mod tests {
         assert_eq!(rq.queue[0].media_type, MediaType::Local);
         assert_eq!(rq.queue[1].media_type, MediaType::Unknown);
     }
+
     #[tokio::test]
     async fn coalescer_partitions_interactive_and_background_lanes() {
         let (base, recorded, server) = spawn_mock_server(|_| {
@@ -1070,4 +1079,68 @@ mod tests {
         assert_eq!(code, "synth-code-9");
     }
 
+    #[tokio::test]
+    async fn apply_playlist_write_plan_reports_partial_write_after_completed_ops() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_c = Arc::clone(&step);
+        let (base, _recorded, server) = spawn_mock_server(move |_| {
+            let n = step_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                MockResponse::ok_json(json!({ "snapshot_id": "snap-after-op0" }))
+            } else {
+                MockResponse {
+                    status: 500,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: r#"{"error":{"status":500,"message":"upstream failure"}}"#.to_owned(),
+                    delay: Duration::ZERO,
+                }
+            }
+        })
+        .await;
+
+        let auth = AuthManager::in_memory(Some(valid_token()), None);
+        let client = SpotifyNetClient::with_base_and_concurrency(auth, base, 4).unwrap();
+        let plan = WritePlan {
+            strategy: WriteStrategy::MinimalDiff,
+            ops: vec![
+                PlaylistWriteOp::Remove {
+                    uris: vec![TrackUri::from("spotify:track:synth_drop_1")],
+                },
+                PlaylistWriteOp::Add {
+                    uris: vec![TrackUri::from("spotify:track:synth_add_1")],
+                    position: 0,
+                },
+            ],
+            remove_calls: 1,
+            reorder_calls: 0,
+            add_calls: 1,
+            replace_calls: 0,
+        };
+
+        let err = client
+            .apply_playlist_write_plan(&PlaylistId::from("pl_partial"), Some("snap-0"), &plan)
+            .await
+            .unwrap_err();
+        match err {
+            NetError::PartialWritePlan {
+                completed_ops,
+                last_snapshot_id,
+                cause,
+            } => {
+                assert_eq!(completed_ops, 1);
+                assert_eq!(last_snapshot_id.as_deref(), Some("snap-after-op0"));
+                assert!(matches!(cause.as_ref(), NetError::Api { status: 500, .. }));
+            }
+            other => panic!("expected NetError::PartialWritePlan, got {other:?}"),
+        }
+
+        // When op 0 itself fails (completed_ops == 0), surface the underlying error unchanged.
+        let err0 = client
+            .apply_playlist_write_plan(&PlaylistId::from("pl_partial"), Some("snap-0"), &plan)
+            .await
+            .unwrap_err();
+        assert!(matches!(err0, NetError::Api { status: 500, .. }));
+
+        server.abort();
+    }
 }

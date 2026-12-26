@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use smoothie_protocol::{
-    BuilderOp, PlaylistDiffPreview, PlaylistId, PlaylistSetOp, StageId, StageSummary, TrackSummary,
-    TrackUri,
+    AlbumRef, BuilderOp, MediaType, PlaylistDiffPreview, PlaylistId, PlaylistSetOp, StageId,
+    StageSummary, TrackSummary, TrackUri,
 };
 
 use crate::builder::BuilderError;
@@ -470,6 +470,69 @@ impl PlaylistStage {
         Ok(self.plan_write())
     }
 
+    /// Advances `original` by a prefix of already-executed write operations so retrying
+    /// `prepare_commit()` after partial Spotify execution only plans the remaining diff.
+    pub fn advance_original_by_ops(&mut self, ops: &[PlaylistWriteOp]) {
+        for op in ops {
+            match op {
+                PlaylistWriteOp::Remove { uris } => {
+                    let drop_set: HashSet<&str> = uris.iter().map(TrackUri::as_str).collect();
+                    self.original.retain(|t| !drop_set.contains(t.uri.as_str()));
+                }
+                PlaylistWriteOp::Reorder {
+                    range_start,
+                    insert_before,
+                    range_length,
+                } => {
+                    apply_reorder(
+                        &mut self.original,
+                        *range_start,
+                        *insert_before,
+                        *range_length,
+                    );
+                }
+                PlaylistWriteOp::Add { uris, position } => {
+                    let pos = (*position).min(self.original.len());
+                    let resolved: Vec<TrackSummary> =
+                        uris.iter().map(|u| self.resolve_track_for_uri(u)).collect();
+                    for (offset, track) in resolved.into_iter().enumerate() {
+                        self.original.insert(pos + offset, track);
+                    }
+                }
+                PlaylistWriteOp::Replace { uris } => {
+                    self.original = uris.iter().map(|u| self.resolve_track_for_uri(u)).collect();
+                }
+            }
+        }
+    }
+
+    fn resolve_track_for_uri(&self, uri: &TrackUri) -> TrackSummary {
+        if let Some(track) = self
+            .current
+            .iter()
+            .chain(self.original.iter())
+            .find(|t| &t.uri == uri)
+        {
+            return track.clone();
+        }
+        TrackSummary {
+            uri: uri.clone(),
+            media_type: MediaType::from_uri_and_entity(uri.as_str(), None),
+            linked_from_uri: None,
+            isrc: None,
+            name: String::new(),
+            artists: Vec::new(),
+            album: AlbumRef {
+                id: None,
+                name: String::new(),
+            },
+            duration_ms: 0,
+            explicit: false,
+            release_year: None,
+            cover_url: None,
+        }
+    }
+
     fn commit_staged_change(&mut self, next: Vec<TrackSummary>) {
         if next == self.current {
             return;
@@ -558,6 +621,16 @@ impl StageManager {
         }
     }
 
+    /// Advances an open stage's `original` snapshot by already-executed write operations.
+    pub fn advance_original_by_ops(
+        &mut self,
+        stage_id: StageId,
+        ops: &[PlaylistWriteOp],
+    ) -> Result<(), BuilderError> {
+        self.get_mut(stage_id)?.advance_original_by_ops(ops);
+        Ok(())
+    }
+
     /// Returns the number of currently open staging buffers.
     pub fn len(&self) -> usize {
         self.stages.len()
@@ -640,15 +713,13 @@ fn compute_diff_counts(original: &[TrackUri], desired: &[TrackUri]) -> (usize, u
     (added, removed, moved)
 }
 
-fn apply_reorder(
-    arr: &mut Vec<TrackUri>,
-    range_start: usize,
-    insert_before: usize,
-    range_len: usize,
-) {
-    let moved: Vec<TrackUri> = arr.drain(range_start..range_start + range_len).collect();
-    let dst = if insert_before > range_start {
-        insert_before.saturating_sub(range_len)
+fn apply_reorder<T>(arr: &mut Vec<T>, range_start: usize, insert_before: usize, range_len: usize) {
+    let start = range_start.min(arr.len());
+    let end = start.saturating_add(range_len).min(arr.len());
+    let actual_len = end - start;
+    let moved: Vec<T> = arr.drain(start..end).collect();
+    let dst = if insert_before > start {
+        insert_before.saturating_sub(actual_len)
     } else {
         insert_before
     };

@@ -810,4 +810,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stage_advance_original_by_ops_supports_partial_commit_retries() {
+        let pid = PlaylistId::from("pl_retry");
+        let t1 = simple("t1", "Artist A");
+        let t2 = simple("t2", "Artist B");
+        let t3 = simple("t3", "Artist C");
+        let t4 = simple("t4", "Artist D");
+        let t5 = simple("t5", "Artist E");
+
+        let mut mgr = StageManager::new();
+        let summary = mgr.open(pid, vec![t1.clone(), t2.clone(), t3.clone()], false);
+        let sid = summary.stage_id;
+
+        // Desired: remove t2, reorder [t3, t1], add t4.
+        let stage = mgr.get_mut(sid).unwrap();
+        stage.apply_ops(&[BuilderOp::DropArtist {
+            artist: artist("art_artist b", "Artist B"),
+        }]);
+        stage.apply_set_op(PlaylistSetOp::Merge, std::slice::from_ref(&t4));
+        stage.apply_ops(&[BuilderOp::Reverse]);
+        // current is now [t4, t3, t1].
+        let full_plan = stage.prepare_commit().unwrap();
+        assert_eq!(full_plan.strategy, WriteStrategy::MinimalDiff);
+        assert!(full_plan.ops.len() >= 2);
+
+        // Simulate executing only the Remove op, then re-planning.
+        mgr.advance_original_by_ops(sid, &full_plan.ops[..1])
+            .unwrap();
+        let remaining_plan = mgr.get(sid).unwrap().prepare_commit().unwrap();
+        assert_eq!(remaining_plan.remove_calls, 0);
+        let orig_after_rem: Vec<TrackUri> = mgr
+            .get(sid)
+            .unwrap()
+            .original_tracks()
+            .iter()
+            .map(|t| t.uri.clone())
+            .collect();
+        let desired_uris: Vec<TrackUri> = mgr
+            .get(sid)
+            .unwrap()
+            .current_tracks()
+            .iter()
+            .map(|t| t.uri.clone())
+            .collect();
+        assert_eq!(
+            simulate_ops(&orig_after_rem, &remaining_plan.ops),
+            desired_uris
+        );
+
+        // Apply remaining ops (Reorder + Add) -> plan becomes NoOp.
+        mgr.advance_original_by_ops(sid, &remaining_plan.ops)
+            .unwrap();
+        let noop_plan = mgr.get(sid).unwrap().prepare_commit().unwrap();
+        assert_eq!(noop_plan.strategy, WriteStrategy::NoOp);
+        assert_eq!(noop_plan.total_calls(), 0);
+
+        // Directly verify Replace and unknown-URI fallback resolution.
+        let stage = mgr.get_mut(sid).unwrap();
+        let unknown_ep = TrackUri::from("spotify:episode:ep_unknown");
+        stage.advance_original_by_ops(&[
+            PlaylistWriteOp::Replace {
+                uris: vec![t1.uri.clone(), t5.uri.clone()],
+            },
+            PlaylistWriteOp::Add {
+                uris: vec![unknown_ep.clone()],
+                position: 1,
+            },
+        ]);
+        let replaced = stage.original_tracks();
+        assert_eq!(replaced.len(), 3);
+        assert_eq!(replaced[0].uri, t1.uri);
+        assert_eq!(replaced[0].name, t1.name);
+        assert_eq!(replaced[1].uri, unknown_ep);
+        assert_eq!(replaced[1].media_type, MediaType::Episode);
+        assert_eq!(replaced[2].uri, t5.uri);
+    }
 }

@@ -291,6 +291,7 @@ fn map_net_err(err: NetError) -> IpcError {
             status: 404,
             message,
         } => IpcError::NotFound { detail: message },
+        NetError::PartialWritePlan { cause, .. } => map_net_err(*cause),
         other => IpcError::BackendUnavailable {
             detail: other.to_string(),
         },

@@ -1245,11 +1245,28 @@ where
             // older `snapshot_id` as a silent HTTP 200 no-op if the item did not exist at that
             // older snapshot. Subsequent ops in the plan still chain the authoritative
             // `snapshot_id` returned by each write response.
-            let new_snap = self
+            let new_snap = match self
                 .net
                 .apply_playlist_write_plan(&playlist_id, None, &plan)
                 .await
-                .map_err(map_net_err)?;
+            {
+                Ok(snap) => snap,
+                Err(NetError::PartialWritePlan {
+                    completed_ops,
+                    cause,
+                    ..
+                }) => {
+                    if completed_ops > 0 {
+                        let applied = completed_ops.min(plan.ops.len());
+                        let _ = self
+                            .stages
+                            .advance_original_by_ops(stage_id, &plan.ops[..applied]);
+                        let _ = self.store.clear_playlist_snapshot_id(&playlist_id);
+                    }
+                    return Err(map_net_err(*cause));
+                }
+                Err(err) => return Err(map_net_err(err)),
+            };
 
             let stored_items: Vec<StoredPlaylistTrack> = final_tracks
                 .into_iter()

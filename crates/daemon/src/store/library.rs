@@ -253,6 +253,15 @@ impl Store {
         Ok(())
     }
 
+    /// Clears a playlist's stored `snapshot_id` so the next delta sync refetches its items.
+    pub fn clear_playlist_snapshot_id(&self, playlist_id: &PlaylistId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE playlists SET snapshot_id = '' WHERE id = ?1",
+            params![playlist_id.as_str()],
+        )?;
+        Ok(())
+    }
+
     /// Returns whether a playlist currently has the local safety lock enabled.
     pub fn is_playlist_locked(&self, playlist_id: &PlaylistId) -> Result<bool, StoreError> {
         let locked: Option<i64> = self

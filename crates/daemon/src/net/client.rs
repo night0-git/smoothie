@@ -115,19 +115,49 @@ impl SpotifyNetClient {
         let mut token = self.auth.valid_access_token(&self.http).await?;
         let url = self.resolve_url(path_or_url);
         let log_target = crate::log::format_http_target(&url);
-        let started = Instant::now();
+        let mut auth_retried = false;
 
-        let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
-        if let Some(payload) = body {
-            req = req.json(payload);
-        } else if matches!(method, Method::PUT | Method::POST | Method::PATCH) {
-            // Spotify's edge proxy rejects bodyless write calls with HTTP 411 without an explicit length.
-            req = req.header(header::CONTENT_LENGTH, "0");
-        }
+        loop {
+            let started = Instant::now();
+            let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
+            if let Some(payload) = body {
+                req = req.json(payload);
+            } else if matches!(method, Method::PUT | Method::POST | Method::PATCH) {
+                // Spotify's edge proxy rejects bodyless write calls with HTTP 411 without an explicit length.
+                req = req.header(header::CONTENT_LENGTH, "0");
+            }
 
-        let resp = match req.send().await {
-            Ok(resp) => resp,
-            Err(err) => {
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "daemon::http",
+                        lane = ?lane,
+                        method = %method,
+                        path = %log_target,
+                        attempt,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        "spotify http transport error"
+                    );
+                    return Err(err.into());
+                }
+            };
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let text = resp.text().await?;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            self.scheduler.record_response(status, text.len());
+
+            if status == 429 {
+                let secs = self
+                    .scheduler
+                    .note_rate_limited(retry_after.unwrap_or(2))
+                    .await;
                 tracing::warn!(
                     target: "daemon::http",
                     lane = ?lane,
@@ -136,11 +166,12 @@ impl SpotifyNetClient {
                     status,
                     retry_after_secs = secs,
                     attempt,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    error = %err,
-                    "spotify http transport error"
+                    elapsed_ms,
+                    "spotify http rate limited"
                 );
-                return Err(err.into());
+                return Err(NetError::RateLimited {
+                    retry_after_secs: secs,
+                });
             }
             if status == 401 {
                 if !auth_retried {
@@ -197,24 +228,9 @@ impl SpotifyNetClient {
                 bytes_rx = text.len(),
                 "spotify http ok"
             );
-            return Err(NetError::Api {
-                status,
-                message: truncated,
-            });
+
+            return Ok((status, text));
         }
-
-        tracing::debug!(
-            target: "daemon::http",
-            lane = ?lane,
-            method = %method,
-            path = %log_target,
-            status,
-            elapsed_ms,
-            bytes_rx = text.len(),
-            "spotify http ok"
-        );
-
-        Ok((status, text))
     }
 
     /// Executes a request, retrying automatically on HTTP 429 (and once on transient 502/503/504
@@ -1130,6 +1146,7 @@ impl NetClient for SpotifyNetClient {
         }
 
         let path = format!("/playlists/{}/items", playlist_id.as_str());
+        let mut completed_ops: usize = 0;
         for op in &plan.ops {
             let (method, body) = match op {
                 PlaylistWriteOp::Remove { uris } => {
@@ -1172,16 +1189,32 @@ impl NetClient for SpotifyNetClient {
                 }
             };
 
-            let (_, text) = self
-                .send_with_policy(PriorityLane::Interactive, method, &path, Some(&body))
-                .await?;
-            if !text.trim().is_empty() {
-                let val: Value = serde_json::from_str(&text)?;
-                if let Some(next_snap) = val.get("snapshot_id").and_then(Value::as_str)
-                    && !next_snap.is_empty()
-                {
-                    current_snapshot = Some(next_snap.to_owned());
+            let op_result: Result<(), NetError> = async {
+                let (_, text) = self
+                    .send_with_policy(PriorityLane::Interactive, method, &path, Some(&body))
+                    .await?;
+                if !text.trim().is_empty() {
+                    let val: Value = serde_json::from_str(&text)?;
+                    if let Some(next_snap) = val.get("snapshot_id").and_then(Value::as_str)
+                        && !next_snap.is_empty()
+                    {
+                        current_snapshot = Some(next_snap.to_owned());
+                    }
                 }
+                Ok(())
+            }
+            .await;
+
+            match op_result {
+                Ok(()) => completed_ops += 1,
+                Err(err) if completed_ops > 0 => {
+                    return Err(NetError::PartialWritePlan {
+                        completed_ops,
+                        last_snapshot_id: current_snapshot,
+                        cause: Box::new(err),
+                    });
+                }
+                Err(err) => return Err(err),
             }
         }
 
