@@ -31,6 +31,15 @@ const CLEAN_SKIP_GRACE: Duration = Duration::from_secs(3);
 /// after draining external queue entries.
 const RESTORE_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Deferred local per-context preferences queued by `play_context` until Soloist confirms both
+/// the target context and a ready (`Playing` / `Paused`) playback status.
+struct PendingContextPrefs {
+    context_uri: ContextUri,
+    prefs: ContextPlaybackPrefs,
+    context_confirmed: bool,
+    status_confirmed: bool,
+}
+
 /// Deterministic Connect sync engine coordinating `PlaybackBackend`, `NetClient`, and `QueueBuilder`.
 pub struct SyncEngine<B, N> {
     backend: B,
@@ -45,7 +54,7 @@ pub struct SyncEngine<B, N> {
     backend_logged_in: bool,
     /// Saved shuffle/repeat preferences queued by `play_context` for local playback so they are
     /// applied via Soloist WS after the new context finishes loading rather than racing `PUT /play`.
-    pending_context_prefs: Option<(ContextUri, ContextPlaybackPrefs)>,
+    pending_context_prefs: Option<PendingContextPrefs>,
     /// Deadline until which an incoming `TrackChanged` is treated as the delayed result of a
     /// clean local `next`/`prev` skip rather than a boundary flush trigger.
     pending_clean_skip_until: Option<Instant>,
@@ -345,6 +354,15 @@ where
                     if self.sync_state != SyncState::TransferringOut {
                         self.set_sync_state(SyncState::LocalActive);
                     }
+                    if let Some(pending) = self.pending_context_prefs.as_mut()
+                        && self.playback.context_uri.as_ref() == Some(&pending.context_uri)
+                    {
+                        pending.context_confirmed = true;
+                        pending.status_confirmed = matches!(
+                            self.playback.status,
+                            PlaybackStatus::Playing | PlaybackStatus::Paused
+                        );
+                    }
                     let _ = self.maybe_apply_pending_context_prefs().await;
                 } else {
                     if self.playback.active_device_id() == self.backend.device_id().as_ref() {
@@ -370,6 +388,10 @@ where
                 self.playback.status = status;
                 if self.playback.position.is_some() || status == PlaybackStatus::Playing {
                     self.playback.position = Some(self.anchor_now(projected));
+                }
+                if let Some(pending) = self.pending_context_prefs.as_mut() {
+                    pending.status_confirmed =
+                        matches!(status, PlaybackStatus::Playing | PlaybackStatus::Paused);
                 }
                 let _ = self.maybe_apply_pending_context_prefs().await;
                 self.emit_playback_changed();
@@ -420,10 +442,12 @@ where
                 }
             }
             BackendEvent::ContextChanged(context_uri) => {
-                if let Some((pending_ctx, _)) = self.pending_context_prefs.as_ref()
-                    && context_uri.as_ref() != Some(pending_ctx)
-                {
-                    self.pending_context_prefs = None;
+                if let Some(pending) = self.pending_context_prefs.as_mut() {
+                    if context_uri.as_ref() == Some(&pending.context_uri) {
+                        pending.context_confirmed = true;
+                    } else {
+                        self.pending_context_prefs = None;
+                    }
                 }
                 self.playback.context_uri = context_uri;
                 let _ = self.maybe_apply_pending_context_prefs().await;
@@ -969,9 +993,14 @@ where
                 && effective_target.is_some()
                 && effective_target == self.backend.device_id();
             if targets_local {
-                // Defer shuffle/repeat until Soloist reports the new context as Playing/Paused so
-                // context initialization never overwrites an early Web API shuffle toggle.
-                self.pending_context_prefs = Some((context_uri.clone(), prefs));
+                // Defer shuffle/repeat until Soloist confirms the new context and ready playback
+                // status so context initialization never overwrites an early toggle.
+                self.pending_context_prefs = Some(PendingContextPrefs {
+                    context_uri: context_uri.clone(),
+                    prefs,
+                    context_confirmed: false,
+                    status_confirmed: false,
+                });
             } else {
                 let _ = self.set_shuffle(prefs.shuffle).await;
                 let _ = self.set_repeat(prefs.repeat).await;
@@ -1229,11 +1258,13 @@ where
                 self.playback.status,
                 PlaybackStatus::Playing | PlaybackStatus::Paused
             )
-            && let Some((pending_ctx, _)) = self.pending_context_prefs.as_ref()
-            && self.playback.context_uri.as_ref() == Some(pending_ctx)
-            && let Some((_, prefs)) = self.pending_context_prefs.take()
+            && let Some(pending) = self.pending_context_prefs.as_ref()
+            && pending.context_confirmed
+            && pending.status_confirmed
+            && self.playback.context_uri.as_ref() == Some(&pending.context_uri)
+            && let Some(pending) = self.pending_context_prefs.take()
         {
-            self.apply_local_context_prefs(prefs).await;
+            self.apply_local_context_prefs(pending.prefs).await;
             return true;
         }
         false

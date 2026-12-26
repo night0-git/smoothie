@@ -2907,4 +2907,72 @@ mod tests {
             vec!["spotify:track:alb_t2"]
         );
     }
+
+    #[tokio::test]
+    async fn pending_context_prefs_waits_past_early_device_changed_until_context_and_playing_confirm()
+     {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend.clone(), net, SyncConfig::default(), None, ev_tx);
+        engine
+            .on_backend_event(BackendEvent::AuthState {
+                logged_in: true,
+                is_active: false,
+            })
+            .await;
+
+        let ctx = ContextUri::from("spotify:playlist:p_prefs_order");
+        let prefs = ContextPlaybackPrefs {
+            shuffle: true,
+            repeat: RepeatMode::Context,
+            last_track_uri: None,
+            last_position_ms: 0,
+            has_saved_queue: false,
+        };
+        engine
+            .play_context(
+                ctx.clone(),
+                None,
+                0,
+                Some(prefs),
+                Some(vec![mk_track("t1"), mk_track("t2")]),
+            )
+            .await
+            .unwrap();
+
+        // Early DeviceChanged(true) arrives before Soloist loads the playlist context.
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        assert!(
+            backend.state.lock().unwrap().shuffles.is_empty(),
+            "pending_context_prefs must not fire on DeviceChanged before Soloist confirms context"
+        );
+
+        // Soloist begins loading the context (Buffering + ContextChanged + OptionsChanged reset).
+        engine
+            .on_backend_event(BackendEvent::PlaybackStatusChanged(
+                PlaybackStatus::Buffering,
+            ))
+            .await;
+        engine
+            .on_backend_event(BackendEvent::ContextChanged(Some(ctx.clone())))
+            .await;
+        engine
+            .on_backend_event(BackendEvent::OptionsChanged {
+                shuffle: false,
+                repeat: RepeatMode::Context,
+            })
+            .await;
+        assert!(backend.state.lock().unwrap().shuffles.is_empty());
+
+        // Once Soloist reports Playing, deferred shuffle/repeat prefs apply cleanly.
+        engine
+            .on_backend_event(BackendEvent::PlaybackStatusChanged(PlaybackStatus::Playing))
+            .await;
+        assert_eq!(backend.state.lock().unwrap().shuffles, vec![true]);
+        assert!(engine.playback_state().shuffle);
+        assert_eq!(engine.playback_state().repeat, RepeatMode::Context);
+    }
 }
