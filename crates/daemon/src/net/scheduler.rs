@@ -164,6 +164,8 @@ impl Scheduler {
                     // Yield until no interactive or reconcile requests are active.
                     while self.inner.urgent_active.load(Ordering::SeqCst) > 0 {
                         let notified = self.inner.urgent_idle.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         if self.inner.urgent_active.load(Ordering::SeqCst) == 0 {
                             break;
                         }
@@ -390,4 +392,50 @@ impl InflightCoalescer<String, String> {
         }
         result
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_acquire_wakes_promptly_when_urgent_permit_drops() {
+        let scheduler = Scheduler::new(2);
+        let urgent = scheduler.acquire(PriorityLane::Interactive).await.unwrap();
+
+        let sched_bg = scheduler.clone();
+        let bg_task =
+            tokio::spawn(async move { sched_bg.acquire(PriorityLane::Background).await.unwrap() });
+
+        tokio::task::yield_now().await;
+        assert!(!bg_task.is_finished());
+
+        drop(urgent);
+        let _bg_permit = tokio::time::timeout(Duration::from_millis(250), bg_task)
+            .await
+            .expect("background acquire must wake promptly after urgent permit drop")
+            .unwrap();
+
+        // Exercise repeated concurrent urgent drops to catch any lost-wakeup window.
+        for _ in 0..100 {
+            let urgent_permit = scheduler.acquire(PriorityLane::Interactive).await.unwrap();
+            let sched_waiter = scheduler.clone();
+            let waiter = tokio::spawn(async move {
+                sched_waiter
+                    .acquire(PriorityLane::Background)
+                    .await
+                    .unwrap()
+            });
+            let dropper = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                drop(urgent_permit);
+            });
+            dropper.await.unwrap();
+            let _permit = tokio::time::timeout(Duration::from_millis(250), waiter)
+                .await
+                .expect("background acquire must not stall on urgent release race")
+                .unwrap();
+        }
+    }
+
 }
