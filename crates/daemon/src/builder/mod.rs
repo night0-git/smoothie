@@ -922,4 +922,34 @@ mod tests {
         assert_eq!(replaced[1].media_type, MediaType::Episode);
         assert_eq!(replaced[2].uri, t5.uri);
     }
+
+    #[test]
+    fn queue_builder_load_context_resets_loop_manual_only() {
+        let mut qb = QueueBuilder::new();
+        qb.load_context(
+            Some(ContextUri::from("spotify:playlist:p1")),
+            Some(simple("t1", "Artist A")),
+            vec![simple("t2", "Artist A")],
+        );
+        qb.insert_next(vec![simple("m1", "Artist M")]);
+        qb.set_loop_manual_only(true);
+        assert!(qb.loop_manual_only());
+        assert!(qb.has_local_layering());
+
+        let summary = qb.load_context(
+            Some(ContextUri::from("spotify:playlist:p2")),
+            Some(simple("n1", "Artist B")),
+            vec![simple("n2", "Artist B")],
+        );
+        assert!(!summary.loop_manual_only);
+        assert!(!qb.loop_manual_only());
+        assert!(!qb.has_local_layering());
+        assert!(!qb.is_dirty());
+        assert!(qb.manual_queue().is_empty());
+
+        // Undo restores the previous loop_manual_only setting.
+        qb.undo().unwrap();
+        assert!(qb.loop_manual_only());
+        assert_eq!(qb.manual_queue().len(), 1);
+    }
 }

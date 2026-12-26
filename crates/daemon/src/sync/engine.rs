@@ -996,6 +996,11 @@ where
                 .load_context(Some(context_uri.clone()), Some(current.clone()), upcoming);
             self.playback.item = Some(current);
             self.emit_queue_changed();
+        } else {
+            self.queue
+                .load_context(Some(context_uri.clone()), None, Vec::new());
+            self.playback.item = None;
+            self.emit_queue_changed();
         }
         self.playback.context_uri = Some(context_uri);
         self.playback.status = PlaybackStatus::Playing;

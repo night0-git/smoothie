@@ -2835,4 +2835,76 @@ mod tests {
             vec!["spotify:track:ext_1"]
         );
     }
+
+    #[tokio::test]
+    async fn play_context_without_cached_tracks_clears_prior_dirty_queue_and_loop_mode() {
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::new(None);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net.clone(), SyncConfig::default(), None, ev_tx);
+
+        engine
+            .on_backend_event(BackendEvent::DeviceChanged { is_active: true })
+            .await;
+        engine
+            .play_context(
+                ContextUri::from("spotify:playlist:p_old"),
+                None,
+                0,
+                None,
+                Some(vec![mk_track("old1"), mk_track("old2")]),
+            )
+            .await
+            .unwrap();
+        engine.queue_mut().insert_next(vec![mk_track("m1")]);
+        engine.queue_mut().set_loop_manual_only(true);
+        assert!(engine.queue().is_dirty());
+        assert!(engine.queue().loop_manual_only());
+
+        // Starting an album with no cached context_tracks must clear the prior dirty queue
+        // and loop_manual_only so TrackChanged and QueueChanged for the album work normally.
+        engine
+            .play_context(
+                ContextUri::from("spotify:album:alb_new"),
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!engine.queue().is_dirty());
+        assert!(!engine.queue().loop_manual_only());
+        assert!(!engine.queue().has_local_layering());
+        assert!(engine.playback_state().item.is_none());
+        let _ = drain_events(&mut ev_rx);
+
+        let alb1 = mk_track("alb_t1");
+        let alb2 = mk_track("alb_t2");
+        engine
+            .on_backend_event(BackendEvent::TrackChanged(Some(alb1.clone())))
+            .await;
+        // Must NOT hijack the new album with a play_uris flush of the old dirty queue.
+        assert!(net.state.lock().unwrap().play_uris_calls.is_empty());
+
+        engine
+            .on_backend_event(BackendEvent::QueueChanged(BackendQueueSnapshot {
+                previous: Vec::new(),
+                upcoming: vec![BackendQueueItem {
+                    uid: "u_alb2".to_owned(),
+                    source: BackendQueueSource::Context,
+                    track: alb2.clone(),
+                }],
+            }))
+            .await;
+        assert_eq!(
+            engine
+                .queue()
+                .context_queue()
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+            vec!["spotify:track:alb_t2"]
+        );
+    }
 }

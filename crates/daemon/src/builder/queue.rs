@@ -104,6 +104,7 @@ impl QueueBuilder {
         self.external_queue.clear();
         self.manual_queue.clear();
         self.context_queue = context_queue;
+        self.loop_manual_only = false;
         self.dirty = false;
         self.bump_revision();
         self.summary()
