@@ -548,6 +548,9 @@ pub struct LibrarySyncState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthTelemetry {
     pub soloist_connected: bool,
+    /// True once Soloist is registered with Spotify Connect and targetable by Web API commands.
+    #[serde(default)]
+    pub soloist_registered: bool,
     #[serde(default)]
     pub soloist_device_id: Option<DeviceId>,
     #[serde(default)]

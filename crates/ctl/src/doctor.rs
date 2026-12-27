@@ -1771,6 +1771,7 @@ mod tests {
             },
             health: HealthTelemetry {
                 soloist_connected: true,
+                soloist_registered: true,
                 soloist_device_id: Some(DeviceId::from("local-dev")),
                 soloist_expires_in_days: Some(60),
                 oauth_authenticated: oauth_ok,

@@ -569,6 +569,7 @@ mod tests {
             },
             health: HealthTelemetry {
                 soloist_connected: false,
+                soloist_registered: false,
                 soloist_device_id: None,
                 soloist_expires_in_days: None,
                 oauth_authenticated: false,
@@ -738,6 +739,7 @@ mod tests {
             },
             health: HealthTelemetry {
                 soloist_connected: false,
+                soloist_registered: false,
                 soloist_device_id: None,
                 soloist_expires_in_days: None,
                 oauth_authenticated: false,
@@ -901,6 +903,7 @@ mod tests {
             },
             health: HealthTelemetry {
                 soloist_connected: false,
+                soloist_registered: false,
                 soloist_device_id: None,
                 soloist_expires_in_days: None,
                 oauth_authenticated: false,

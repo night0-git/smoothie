@@ -77,6 +77,7 @@ mod tests {
         queue_snapshot: BackendQueueSnapshot,
         skip_tracks: Vec<TrackSummary>,
         skip_events: VecDeque<BackendEvent>,
+        recovery_signals: Vec<crate::playback::RecoverySignal>,
     }
 
     #[derive(Clone)]
@@ -125,6 +126,14 @@ mod tests {
         fn is_registered(&self) -> bool {
             let st = self.state.lock().unwrap();
             st.connected && st.registered
+        }
+
+        fn mark_unregistered(&self) {
+            self.state.lock().unwrap().registered = false;
+        }
+
+        fn report_recovery_signal(&self, signal: crate::playback::RecoverySignal) {
+            self.state.lock().unwrap().recovery_signals.push(signal);
         }
 
         fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
@@ -1849,7 +1858,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_not_found_404_demotes_stale_local_active_and_requests_state() {
+    async fn device_not_found_404_demotes_stale_local_active_and_signals_supervisor() {
         let backend = MockBackend::new("local-dev");
         let net = MockNet::new(None);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -1877,7 +1886,16 @@ mod tests {
         assert_eq!(engine.sync_state(), SyncState::Detached);
         assert!(!engine.playback_state().is_local_active);
         assert!(engine.playback_state().active_device.is_none());
-        assert_eq!(backend.state.lock().unwrap().request_states, 1);
+        assert!(!backend.is_registered());
+        assert_eq!(
+            backend.state.lock().unwrap().request_states,
+            0,
+            "local 404 must not query get_state on an evicted Soloist that may still report is_active=true"
+        );
+        assert_eq!(
+            backend.state.lock().unwrap().recovery_signals,
+            vec![crate::playback::RecoverySignal::WebApiDeviceNotFound]
+        );
         // Must NOT retry against the same local-dev that just returned 404.
         assert_eq!(net.state.lock().unwrap().play_uris_calls.len(), 1);
         assert!(

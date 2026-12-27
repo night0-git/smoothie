@@ -14,7 +14,7 @@ use crate::builder::{
     tracks_match_isrc, tracks_match_relink,
 };
 use crate::net::{NetClient, NetError, PriorityLane};
-use crate::playback::{BackendEvent, BackendQueueSource, PlaybackBackend};
+use crate::playback::{BackendEvent, BackendQueueSource, PlaybackBackend, RecoverySignal};
 use crate::store::{ContextResumeWrite, NewSessionSnapshot, PersistedQueueItem};
 use crate::sync::state::{
     SyncConfig, SyncError, is_synthetic_webapi_context, now_epoch_ms, project_anchor_ms,
@@ -290,6 +290,19 @@ where
                     if self.maybe_apply_pending_context_prefs().await {
                         self.emit_playback_changed();
                     }
+                }
+            }
+            BackendEvent::RegistrationChanged { registered } => {
+                tracing::debug!(
+                    target: "daemon::sync",
+                    registered,
+                    connected = self.backend.is_connected(),
+                    sync_state = ?self.sync_state,
+                    "backend registration state changed"
+                );
+                if !registered && !self.backend.is_connected() {
+                    // Supervisor detached the local backend for a clean recovery restart.
+                    self.detach_local_backend();
                 }
             }
             BackendEvent::DeviceChanged { is_active } => {
@@ -1837,6 +1850,9 @@ where
         self.pending_context_prefs = None;
         self.playback.is_local_active = false;
         if targets_local {
+            // Do not call `backend.request_state()` after a local 404: an evicted Soloist can
+            // still reply `is_active: true` over local WS and bounce the FSM back into a broken
+            // `LocalActive` loop. Clear registration and let the supervisor restart it cleanly.
             if self
                 .playback
                 .active_device
@@ -1846,9 +1862,11 @@ where
             {
                 self.playback.active_device = None;
             }
+            self.backend.mark_unregistered();
             self.set_sync_state(SyncState::Detached);
             self.emit_playback_changed();
-            let _ = self.backend.request_state().await;
+            self.backend
+                .report_recovery_signal(RecoverySignal::WebApiDeviceNotFound);
         } else {
             self.playback.active_device = None;
             self.set_sync_state(SyncState::Detached);

@@ -172,7 +172,7 @@ mod tests {
     use crate::net::{PriorityLane, RemotePlayback, RemotePlaylistMeta, RemoteQueue};
     use crate::playback::{
         BackendEvent, BackendPlaybackSnapshot, BackendQueueItem, BackendQueueSnapshot,
-        BackendQueueSource, DeferredBackend, PlaybackBackend,
+        BackendQueueSource, PlaybackBackend, RecoverySignal, Supervisor,
     };
     use crate::store::{NewSessionSnapshot, PlaylistWriteMeta, Store, StoredPlaylistTrack};
 
@@ -214,6 +214,8 @@ mod tests {
         emit_volume_events: bool,
         on_restore_volume_event: Option<BackendEvent>,
         request_state_calls: usize,
+        unregistered: bool,
+        recovery_signals: Vec<RecoverySignal>,
         queue_snapshot: BackendQueueSnapshot,
         skip_tracks: Vec<TrackSummary>,
         shuffles: Vec<bool>,
@@ -253,6 +255,14 @@ mod tests {
 
         fn is_connected(&self) -> bool {
             true
+        }
+
+        fn is_registered(&self) -> bool {
+            !self.state.lock().unwrap().unregistered
+        }
+
+        fn report_recovery_signal(&self, signal: RecoverySignal) {
+            self.state.lock().unwrap().recovery_signals.push(signal);
         }
 
         fn subscribe(&self) -> broadcast::Receiver<BackendEvent> {
@@ -366,6 +376,7 @@ mod tests {
         shuffles: Vec<(Option<DeviceId>, bool)>,
         repeats: Vec<(Option<DeviceId>, RepeatMode)>,
         remote_playback: Option<RemotePlayback>,
+        devices_override: Option<Vec<DeviceInfo>>,
         volume_disallowed: bool,
     }
 
@@ -389,6 +400,9 @@ mod tests {
     impl NetClient for MockNet {
         async fn list_devices(&self) -> Result<Vec<DeviceInfo>, NetError> {
             self.req_count.fetch_add(1, Ordering::Relaxed);
+            if let Some(devices) = self.state.lock().unwrap().devices_override.clone() {
+                return Ok(devices);
+            }
             Ok(vec![
                 DeviceInfo {
                     id: DeviceId::from("local-dev"),
@@ -1264,7 +1278,7 @@ mod tests {
         let endpoint = temp_endpoint("deferred");
         let listener = IpcListener::bind(&endpoint).unwrap();
         let store = Store::open_in_memory().unwrap();
-        let deferred = DeferredBackend::<MockBackend>::new();
+        let supervisor = Supervisor::<MockBackend>::new();
         let net = MockNet::default();
         let cfg = DaemonConfig {
             auto_sync_on_start: false,
@@ -1275,7 +1289,7 @@ mod tests {
         let server = tokio::spawn(run_daemon_server(
             listener,
             store,
-            deferred.clone(),
+            supervisor.clone(),
             net,
             cfg,
             shutdown_tx.clone(),
@@ -1289,13 +1303,16 @@ mod tests {
             .1
             .unwrap()
         {
-            ResponseData::Health(h) => assert!(!h.soloist_connected),
+            ResponseData::Health(h) => {
+                assert!(!h.soloist_connected);
+                assert!(!h.soloist_registered);
+            }
             other => panic!("expected Health, got {other:?}"),
         }
 
         // 2. Attach real backend dynamically using the shared event sender and emit a playback snapshot.
-        let real = MockBackend::with_sender("late-dev", deferred.event_sender());
-        deferred.attach(real.clone()).await;
+        let real = MockBackend::with_sender("late-dev", supervisor.event_sender());
+        supervisor.attach(real.clone()).await;
         let _ = real
             .event_tx
             .send(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
@@ -4254,6 +4271,104 @@ mod tests {
             client.request(Command::ShutdownDaemon).await.unwrap().1,
             ResponseData::Ack
         );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn registration_change_broadcasts_health_and_list_devices_reports_missing_local_device() {
+        let endpoint = temp_endpoint("reg-health-list-devices");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev-1");
+        let net = MockNet::default();
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend.clone(),
+            net.clone(),
+            cfg,
+            shutdown_tx.clone(),
+        ));
+
+        let (mut client, _) = connect_and_hello(&endpoint, "reg-health").await;
+
+        // 1. RegistrationChanged flips soloist_registered in broadcast Event::HealthChanged.
+        backend.state.lock().unwrap().unregistered = true;
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::RegistrationChanged { registered: false });
+
+        let saw_unregistered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame: ServerFrame = read_frame(&mut client).await.unwrap().unwrap();
+                if let ServerFrame::Event {
+                    event: Event::HealthChanged(h),
+                    ..
+                } = frame
+                {
+                    return !h.soloist_registered && h.soloist_connected;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_unregistered);
+
+        // 2. ListDevices omitting local-dev-1 reports WebApiMissingFromDeviceList.
+        net.state.lock().unwrap().devices_override = Some(vec![DeviceInfo {
+            id: DeviceId::from("remote-phone"),
+            name: "Phone".to_owned(),
+            device_type: "Smartphone".to_owned(),
+            is_active: false,
+            is_local: false,
+            is_restricted: false,
+            volume_pct: Some(50),
+            supports_volume: Some(true),
+        }]);
+        let _ = send_cmd(&mut client, 10, Command::ListDevices)
+            .await
+            .1
+            .unwrap();
+        assert_eq!(
+            backend.state.lock().unwrap().recovery_signals,
+            vec![RecoverySignal::WebApiMissingFromDevices]
+        );
+
+        // 3. ListDevices including local-dev-1 does not emit another drift signal.
+        backend.state.lock().unwrap().recovery_signals.clear();
+        net.state
+            .lock()
+            .unwrap()
+            .devices_override
+            .as_mut()
+            .unwrap()
+            .push(DeviceInfo {
+                id: DeviceId::from("local-dev-1"),
+                name: "Smoothie".to_owned(),
+                device_type: "Computer".to_owned(),
+                is_active: false,
+                is_local: false,
+                is_restricted: false,
+                volume_pct: Some(50),
+                supports_volume: Some(true),
+            });
+        let _ = send_cmd(&mut client, 11, Command::ListDevices)
+            .await
+            .1
+            .unwrap();
+        assert!(backend.state.lock().unwrap().recovery_signals.is_empty());
+
+        let _ = send_cmd(&mut client, 99, Command::ShutdownDaemon).await;
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()

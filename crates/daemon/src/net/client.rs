@@ -1,5 +1,7 @@
 //! Concrete single-egress Spotify Web API HTTP/2 client implementing `NetClient`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::{Client, Method, header};
@@ -52,6 +54,8 @@ pub struct SpotifyNetClient {
     auth: AuthManager,
     scheduler: Scheduler,
     coalescer: InflightCoalescer,
+    saw_transport_error: Arc<AtomicBool>,
+    on_transport_recovered: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SpotifyNetClient {
@@ -78,7 +82,33 @@ impl SpotifyNetClient {
             auth,
             scheduler: Scheduler::new(background_concurrency),
             coalescer: InflightCoalescer::default(),
+            saw_transport_error: Arc::new(AtomicBool::new(false)),
+            on_transport_recovered: None,
         })
+    }
+
+    /// Registers a callback invoked once whenever a Spotify HTTP call succeeds after one or more
+    /// transport-level failures (used to wake the local playback supervisor on network return).
+    pub fn with_transport_recovery_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.on_transport_recovered = Some(Arc::new(hook));
+        self
+    }
+
+    fn note_transport_error(&self) {
+        self.saw_transport_error.store(true, Ordering::Release);
+    }
+
+    fn note_transport_ok(&self) {
+        // Transitioning from an HTTP transport error back to a live Spotify response proves
+        // network connectivity returned; notify the local playback supervisor.
+        if self.saw_transport_error.swap(false, Ordering::AcqRel)
+            && let Some(hook) = &self.on_transport_recovered
+        {
+            hook();
+        }
     }
 
     /// Returns a reference to the shared OAuth manager.
@@ -102,8 +132,31 @@ impl SpotifyNetClient {
         self.scheduler.telemetry_snapshot()
     }
 
-    /// Executes an authenticated HTTP request through the priority scheduler.
+    /// Executes an authenticated HTTP request through the priority scheduler, updating transport
+    /// recovery state once at the request boundary.
     async fn send_once(
+        &self,
+        lane: PriorityLane,
+        method: Method,
+        path_or_url: &str,
+        body: Option<&Value>,
+        attempt: usize,
+    ) -> Result<(u16, String), NetError> {
+        let res = self
+            .send_once_inner(lane, method, path_or_url, body, attempt)
+            .await;
+        match &res {
+            Err(NetError::Http(_)) => self.note_transport_error(),
+            Ok(_)
+            | Err(NetError::Api { .. } | NetError::RateLimited { .. } | NetError::AuthFailed(_)) => {
+                self.note_transport_ok()
+            }
+            Err(_) => {}
+        }
+        res
+    }
+
+    async fn send_once_inner(
         &self,
         lane: PriorityLane,
         method: Method,

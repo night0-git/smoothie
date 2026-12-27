@@ -19,7 +19,7 @@ use crate::ipc::{
     DaemonConfig, NetRuntime, map_builder_err, map_net_err, map_store_err, map_sync_err,
 };
 use crate::net::{NetError, PriorityLane};
-use crate::playback::{BackendEvent, PlaybackBackend};
+use crate::playback::{BackendEvent, PlaybackBackend, RecoverySignal};
 use crate::store::{PersistedQueueState, Store, StoredPlaylistTrack};
 use crate::sync::{SyncEngine, is_synthetic_webapi_context, now_epoch_ms};
 
@@ -203,6 +203,9 @@ where
                     logged_in,
                     is_active,
                 } => format!("AuthState(logged_in={logged_in}, is_active={is_active})"),
+                BackendEvent::RegistrationChanged { registered } => {
+                    format!("RegistrationChanged(registered={registered})")
+                }
                 BackendEvent::DeviceChanged { is_active } => {
                     format!("DeviceChanged(is_active={is_active})")
                 }
@@ -249,11 +252,15 @@ where
             };
             tracing::debug!(target: "daemon::ipc", event = %summary, "backend event received");
         }
-        // These lifecycle events change local backend availability or device metadata in
-        // `HealthTelemetry`; push `Event::HealthChanged` so clients update without probing.
+        // These lifecycle events change local backend availability, Connect registration, or
+        // device metadata in `HealthTelemetry`; push `Event::HealthChanged` so clients update
+        // without probing.
         let broadcast_health = matches!(
             event,
-            BackendEvent::Ready { .. } | BackendEvent::Expired | BackendEvent::Disconnected { .. }
+            BackendEvent::Ready { .. }
+                | BackendEvent::RegistrationChanged { .. }
+                | BackendEvent::Expired
+                | BackendEvent::Disconnected { .. }
         );
         let prev_context = self.sync.playback_state().context_uri.clone();
         if let BackendEvent::ContextChanged(next_ctx) = &event
@@ -618,12 +625,19 @@ where
 
             // --- Sync & Devices ---
             Command::ListDevices => self.handle_list_devices().await,
-            Command::ClaimLocal => self
-                .sync
-                .claim_local()
-                .await
-                .map(|()| ResponseData::Ack)
-                .map_err(map_sync_err),
+            Command::ClaimLocal => match self.sync.claim_local().await {
+                Ok(()) => Ok(ResponseData::Ack),
+                Err(err) => {
+                    if matches!(err, crate::sync::SyncError::LocalDeviceUnavailable) {
+                        self.sync.backend().report_recovery_signal(
+                            RecoverySignal::RetryIfUnregistered {
+                                source: "claim_local",
+                            },
+                        );
+                    }
+                    Err(map_sync_err(err))
+                }
+            },
             Command::TransferTo {
                 device_id,
                 handoff_queue,
@@ -640,12 +654,20 @@ where
                     Err(err) => Err(map_sync_err(err)),
                 }
             }
-            Command::ReconcileNow => self
-                .sync
-                .reconcile_now()
-                .await
-                .map(|()| ResponseData::Ack)
-                .map_err(map_sync_err),
+            Command::ReconcileNow => {
+                if !self.sync.backend().is_registered() {
+                    self.sync.backend().report_recovery_signal(
+                        RecoverySignal::RetryIfUnregistered {
+                            source: "reconcile",
+                        },
+                    );
+                }
+                self.sync
+                    .reconcile_now()
+                    .await
+                    .map(|()| ResponseData::Ack)
+                    .map_err(map_sync_err)
+            }
             Command::ListSessionSnapshots => self
                 .store
                 .list_session_snapshots(MAX_SESSION_SNAPSHOTS_KEPT)
@@ -919,6 +941,7 @@ where
                     BackendEvent::Expired
                     | BackendEvent::Disconnected { .. }
                     | BackendEvent::AuthState { .. }
+                    | BackendEvent::RegistrationChanged { .. }
                     | BackendEvent::Ready { .. }
                     | BackendEvent::DeviceChanged { .. } => {
                         self.on_backend_event(ev).await;
@@ -1029,6 +1052,7 @@ where
         let backend = self.sync.backend();
         HealthTelemetry {
             soloist_connected: backend.is_connected(),
+            soloist_registered: backend.is_registered(),
             soloist_device_id: backend.device_id(),
             soloist_expires_in_days: backend.expires_in_days(),
             oauth_authenticated: self.net.is_authenticated().await,
@@ -1200,8 +1224,20 @@ where
     async fn handle_list_devices(&mut self) -> Result<ResponseData, IpcError> {
         let mut devices = self.net.list_devices().await.map_err(map_net_err)?;
         let local_id = self.sync.backend().device_id();
+        let mut local_present = false;
         for dev in &mut devices {
-            dev.is_local = local_id.as_ref() == Some(&dev.id);
+            let is_local = local_id.as_ref() == Some(&dev.id);
+            dev.is_local = is_local;
+            if is_local {
+                local_present = true;
+            }
+        }
+        // `GET /me/player/devices` succeeded yet omitted our local Soloist device ID; let the
+        // supervisor wake from backoff or restart a drifted Soloist once past grace and cooldown.
+        if !local_present {
+            self.sync
+                .backend()
+                .report_recovery_signal(RecoverySignal::WebApiMissingFromDevices);
         }
         Ok(ResponseData::Devices(devices))
     }

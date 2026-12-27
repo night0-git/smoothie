@@ -12,7 +12,8 @@ use smoothie_daemon::ipc::{DEFAULT_OAUTH_REDIRECT_URI, DaemonConfig, run_daemon_
 use smoothie_daemon::log::{LOG_DIR_ENV_VAR, LogConfig};
 use smoothie_daemon::net::{AuthManager, SpotifyNetClient};
 use smoothie_daemon::playback::{
-    DeferredBackend, PlaybackBackend, SoloistBackend, SoloistConfig, download_soloist, pair_soloist,
+    PlaybackBackend, RecoverySignal, SoloistBackend, SoloistConfig, Supervisor, download_soloist,
+    pair_soloist,
 };
 use smoothie_daemon::store::Store;
 use smoothie_protocol::{Endpoint, IpcListener, default_endpoint};
@@ -306,9 +307,19 @@ async fn run(cli: CliArgs) -> Result<(), String> {
     let playback_settings = store.get_playback_settings().unwrap_or_default();
     let soloist_data_dir = cli.data_dir.join("soloist-data");
 
-    // 3. Bring up Soloist asynchronously in parallel while the IPC server is already live.
-    let backend = DeferredBackend::<SoloistBackend>::new();
-    let soloist_boot = if cli.enable_soloist {
+    // 3. Supervise Soloist asynchronously in parallel while the IPC server is already live.
+    let backend = Supervisor::<SoloistBackend>::new();
+    // Wake the Soloist supervisor immediately when Spotify Web API transitions from transport
+    // errors back to a live response after network recovery.
+    let net = {
+        let backend_hook = backend.clone();
+        net.with_transport_recovery_hook(move || {
+            backend_hook.report_recovery_signal(RecoverySignal::RetryIfUnregistered {
+                source: "web_api_transport_recovered",
+            });
+        })
+    };
+    let soloist_supervisor = if cli.enable_soloist {
         let mut soloist_cfg = SoloistConfig::with_dirs(
             soloist_data_dir.clone(),
             cli.cache_dir.join("soloist-cache"),
@@ -319,39 +330,7 @@ async fn run(cli: CliArgs) -> Result<(), String> {
         soloist_cfg.api_key = cli.soloist_api_key;
         soloist_cfg.device_name = cli.device_name;
 
-        let backend_c = backend.clone();
-        let event_tx = backend.event_sender();
-        let mut boot_shutdown = shutdown_rx.clone();
-        Some(tokio::spawn(async move {
-            tokio::select! {
-                _ = wait_shutdown(&mut boot_shutdown) => {}
-                res = SoloistBackend::start(soloist_cfg, event_tx) => {
-                    match res {
-                        Ok(soloist) => {
-                            if *boot_shutdown.borrow() {
-                                soloist.shutdown().await;
-                            } else {
-                                tracing::info!(
-                                    target: "daemon::app",
-                                    device_id = ?soloist.device_id(),
-                                    expires_in_days = ?soloist.expires_in_days(),
-                                    "local playback backend attached"
-                                );
-                                backend_c.attach(soloist).await;
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "daemon::app",
-                                error = %err,
-                                "local playback backend unavailable"
-                            );
-                            backend_c.emit_startup_failure(&err);
-                        }
-                    }
-                }
-            }
-        }))
+        Some(backend.spawn_soloist(soloist_cfg, shutdown_rx.clone()))
     } else {
         None
     };
@@ -377,9 +356,9 @@ async fn run(cli: CliArgs) -> Result<(), String> {
     run_daemon_server(listener, store, backend, net, daemon_cfg, shutdown_tx).await;
     tracing::info!(target: "daemon::app", "smoothied shutting down");
 
-    if let Some(boot) = soloist_boot {
-        boot.abort();
-        let _ = boot.await;
+    if let Some(supervisor_task) = soloist_supervisor {
+        supervisor_task.abort();
+        let _ = supervisor_task.await;
     }
 
     Ok(())
@@ -414,17 +393,6 @@ fn spawn_signal_watcher(shutdown_tx: watch::Sender<bool>) {
         let _ = shutdown_tx.send(true);
         tracing::info!(target: "daemon::app", "received termination signal");
     });
-}
-
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow() {
-            return;
-        }
-    }
 }
 
 fn default_data_dir() -> PathBuf {

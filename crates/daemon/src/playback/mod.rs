@@ -4,20 +4,20 @@
 //! persistent multiplexed WebSocket while exposing remote and local playback pushes.
 
 pub mod backend;
-pub mod deferred;
 pub mod soloist;
+pub mod supervisor;
 
 use thiserror::Error;
 
 pub use backend::{
     BackendEvent, BackendPlaybackSnapshot, BackendQueueItem, BackendQueueSnapshot,
-    BackendQueueSource, PlaybackBackend,
+    BackendQueueSource, PlaybackBackend, RecoverySignal,
 };
-pub use deferred::DeferredBackend;
 pub use soloist::{
     SOLOIST_EXPIRED_EXIT_CODE, SoloistBackend, SoloistConfig, download_soloist, pair_soloist,
     resolve_soloist_bin,
 };
+pub use supervisor::{StartAttempt, Supervisor, SupervisorPolicy};
 
 /// Errors produced when starting, controlling, or communicating with a playback backend.
 #[derive(Debug, Error)]
@@ -71,8 +71,8 @@ mod tests {
 
     use super::*;
     use crate::playback::soloist::{
-        is_connect_registered_line, is_invalid_api_key_line, parse_expires_in_days,
-        parse_ready_device_id,
+        is_connect_disconnected_line, is_connect_registered_line, is_invalid_api_key_line,
+        is_logged_out_line, parse_expires_in_days, parse_ready_device_id,
     };
 
     #[test]
@@ -110,6 +110,30 @@ mod tests {
             "ConnectConnectivityListener: received new_connection_id synthetic-conn - starting"
         ));
         assert!(!is_connect_registered_line("unrelated log line"));
+
+        assert!(is_connect_disconnected_line(
+            "10:04:40.950 I [f:383] SpeakerAuth: Login state changed: LOGGING_IN -> LOGGED_OUT"
+        ));
+        assert!(is_logged_out_line(
+            "10:04:40.950 I [f:383] SpeakerAuth: Login state changed: LOGGING_IN -> LOGGED_OUT"
+        ));
+        assert!(is_connect_disconnected_line(
+            "10:04:40.950 W [f:628] login failed while API key is configured (action_id=1)"
+        ));
+        assert!(is_logged_out_line(
+            "10:04:40.950 W [f:628] login failed while API key is configured (action_id=1)"
+        ));
+        assert!(is_connect_disconnected_line(
+            "ConnectConnectivityListener: received empty connection_id"
+        ));
+        assert!(is_connect_disconnected_line("websocket: disconnecting"));
+        assert!(is_connect_disconnected_line(
+            "websocket: failed to receive access token due to error: timeout"
+        ));
+        assert!(!is_connect_disconnected_line(
+            "SpeakerAuth: Login state changed: LOGGED_OUT -> LOGGING_IN"
+        ));
+        assert!(!is_logged_out_line("websocket: disconnecting"));
     }
 
     #[tokio::test]
@@ -609,8 +633,8 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         use tokio::sync::{Notify, mpsc};
 
-        let deferred: DeferredBackend<SoloistBackend> = DeferredBackend::new();
-        let mut events = deferred.subscribe();
+        let supervisor: Supervisor<SoloistBackend> = Supervisor::new();
+        let mut events = supervisor.subscribe();
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let rt = Arc::new(soloist::SoloistRuntime {
             data_dir: None,
@@ -619,8 +643,9 @@ mod tests {
             connected: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             logged_in: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             cmd_tx,
-            event_tx: deferred.event_sender(),
+            event_tx: supervisor.event_sender(),
             child: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         });
@@ -643,7 +668,7 @@ mod tests {
         )
         .await;
 
-        deferred.attach(SoloistBackend { rt }).await;
+        supervisor.attach(SoloistBackend { rt }).await;
 
         let mut ready_events = Vec::new();
         while let Ok(ev) = events.try_recv() {
@@ -747,6 +772,7 @@ mod tests {
             connected: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             logged_in: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),
@@ -1010,6 +1036,115 @@ mod tests {
             ev,
             Some(BackendEvent::CommandFailed { command, message })
                 if command == "unknown" && message == "command requires authentication"
+        ));
+    }
+
+    #[tokio::test]
+    async fn drain_stdio_tracks_registration_transitions_and_paired_api_key_downgrade() {
+        use std::collections::VecDeque;
+        use std::sync::RwLock;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::{Notify, broadcast, mpsc};
+
+        let paired_dir = std::env::temp_dir().join(format!(
+            "smoothie-soloist-paired-stdio-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&paired_dir);
+        std::fs::create_dir_all(paired_dir.join("settings").join("Users").join("syn_user"))
+            .unwrap();
+
+        let (event_tx, mut events) = broadcast::channel(16);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let rt = Arc::new(soloist::SoloistRuntime {
+            data_dir: Some(paired_dir.clone()),
+            device_id: RwLock::new(Some(DeviceId::from("syn-dev-paired"))),
+            expires_in_days: RwLock::new(Some(60)),
+            connected: AtomicBool::new(true),
+            registered: AtomicBool::new(false),
+            logged_in: AtomicBool::new(true),
+            shutting_down: AtomicBool::new(false),
+            cmd_tx,
+            event_tx,
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        });
+
+        let (mut writer, reader) = tokio::io::duplex(2048);
+        writer
+            .write_all(
+                b"ConnectConnectivityListener: received new_connection_id syn-conn - starting\n\
+                  websocket: disconnecting\n\
+                  hm://connect-state/v1/cluster\n\
+                  SpeakerAuth: Login state changed: LOGGING_IN -> LOGGED_OUT\n\
+                  login failed: make sure the API key is valid\n",
+            )
+            .await
+            .unwrap();
+        drop(writer);
+
+        soloist::drain_stdio(
+            reader,
+            Arc::clone(&rt),
+            Arc::new(Notify::new()),
+            Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        )
+        .await;
+
+        let mut observed = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            observed.push(ev);
+        }
+
+        assert_eq!(
+            observed,
+            vec![
+                BackendEvent::RegistrationChanged { registered: true },
+                BackendEvent::RegistrationChanged { registered: false },
+                BackendEvent::RegistrationChanged { registered: true },
+                BackendEvent::RegistrationChanged { registered: false },
+            ],
+            "paired Soloist must emit registration flips and downgrade offline API-key warnings without CommandFailed"
+        );
+        assert!(!rt.registered.load(Ordering::Acquire));
+        assert!(!rt.logged_in.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&paired_dir);
+
+        // Unpaired Soloist must still surface `make sure the API key is valid` as CommandFailed.
+        let (unpaired_tx, mut unpaired_events) = broadcast::channel(8);
+        let (unpaired_cmd_tx, _unpaired_cmd_rx) = mpsc::unbounded_channel();
+        let unpaired_rt = Arc::new(soloist::SoloistRuntime {
+            data_dir: None,
+            device_id: RwLock::new(Some(DeviceId::from("syn-dev-unpaired"))),
+            expires_in_days: RwLock::new(Some(60)),
+            connected: AtomicBool::new(true),
+            registered: AtomicBool::new(false),
+            logged_in: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            cmd_tx: unpaired_cmd_tx,
+            event_tx: unpaired_tx,
+            child: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+        });
+        let (mut w2, r2) = tokio::io::duplex(512);
+        w2.write_all(b"login failed: make sure the API key is valid\n")
+            .await
+            .unwrap();
+        drop(w2);
+        soloist::drain_stdio(
+            r2,
+            Arc::clone(&unpaired_rt),
+            Arc::new(Notify::new()),
+            Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        )
+        .await;
+        let ev = unpaired_events
+            .try_recv()
+            .expect("unpaired API key rejection must emit CommandFailed");
+        assert!(matches!(
+            ev,
+            BackendEvent::CommandFailed { command, .. } if command == "auth"
         ));
     }
 }

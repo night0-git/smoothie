@@ -76,6 +76,8 @@ pub enum BackendEvent {
     },
     /// Authentication state update from the backend.
     AuthState { logged_in: bool, is_active: bool },
+    /// Spotify Connect cluster registration state changed while the local transport is connected.
+    RegistrationChanged { registered: bool },
     /// Connect active-device ownership changed (`is_active == true` means local playback owns it).
     DeviceChanged { is_active: bool },
     /// Full playback state snapshot (pushed both while local and while mirroring remote playback).
@@ -102,6 +104,34 @@ pub enum BackendEvent {
     Disconnected { reason: String },
 }
 
+/// Recovery trigger delivered to the local playback supervisor.
+///
+/// Web API-derived drift triggers are distinct variants from generic retry nudges so upstream
+/// Soloist workarounds remain explicit in the type contract and easy to revise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverySignal {
+    /// Spotify Web API returned HTTP 404 (`Device not found`) for the local Soloist device ID,
+    /// proving Spotify evicted the device even when Soloist still reports `is_active: true`.
+    WebApiDeviceNotFound,
+    /// Spotify Web API `GET /me/player/devices` succeeded while omitting the local Soloist device
+    /// ID, indicating silent Spotify Connect registration drift.
+    WebApiMissingFromDevices,
+    /// Network connectivity returned or a client requested sync/claim while the local backend is
+    /// disconnected or unregistered.
+    RetryIfUnregistered { source: &'static str },
+}
+
+impl RecoverySignal {
+    /// Returns a stable log label identifying the trigger.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebApiDeviceNotFound => "web_api_device_not_found",
+            Self::WebApiMissingFromDevices => "web_api_missing_from_devices",
+            Self::RetryIfUnregistered { source } => source,
+        }
+    }
+}
+
 /// Narrow async contract implemented by local playback transports (`SoloistBackend` or test mocks).
 pub trait PlaybackBackend: Send + Sync {
     /// Returns the backend's Spotify Connect device ID once discovered.
@@ -119,12 +149,23 @@ pub trait PlaybackBackend: Send + Sync {
         self.is_connected()
     }
 
+    /// Returns true when the backend reports an active authenticated Spotify session.
+    fn is_logged_in(&self) -> bool {
+        self.is_registered()
+    }
+
     /// Returns true when the backend already has persisted pairing/login credentials on disk.
     ///
     /// Used to distinguish an in-progress cold-start login from a genuinely unpaired backend.
     fn has_saved_credentials(&self) -> bool {
         false
     }
+
+    /// Clears cached Connect registration when external evidence proves the device was evicted.
+    fn mark_unregistered(&self) {}
+
+    /// Signals the backend supervisor that recovery or an immediate retry may be needed.
+    fn report_recovery_signal(&self, _signal: RecoverySignal) {}
 
     /// Projects persisted `PlaybackSettings` onto any backend-specific runtime or prefs files.
     fn apply_settings(&self, _settings: &smoothie_protocol::PlaybackSettings) {}

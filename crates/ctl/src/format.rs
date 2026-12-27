@@ -278,8 +278,8 @@ pub fn print_event(seq: u64, event: &Event, as_json: bool) {
         }
         Event::HealthChanged(h) => {
             println!(
-                "[seq {seq}] health: soloist_connected={} oauth_authenticated={}",
-                h.soloist_connected, h.oauth_authenticated
+                "[seq {seq}] health: soloist_connected={} soloist_registered={} oauth_authenticated={}",
+                h.soloist_connected, h.soloist_registered, h.oauth_authenticated
             );
         }
         Event::UserProfileUpdated(p) => {
@@ -343,8 +343,9 @@ fn print_snapshot(_seq: u64, snap: &DaemonSnapshot) {
         snap.library_sync.total_playlists
     );
     println!(
-        "health:   soloist={} oauth={} http_reqs={} 429s={}",
+        "health:   soloist={} registered={} oauth={} http_reqs={} 429s={}",
         snap.health.soloist_connected,
+        snap.health.soloist_registered,
         snap.health.oauth_authenticated,
         snap.health.http_requests_total,
         snap.health.http_429_count
@@ -353,6 +354,7 @@ fn print_snapshot(_seq: u64, snap: &DaemonSnapshot) {
 
 fn print_health(h: &HealthTelemetry) {
     println!("soloist_connected:     {}", h.soloist_connected);
+    println!("soloist_registered:    {}", h.soloist_registered);
     println!(
         "soloist_device_id:     {}",
         h.soloist_device_id

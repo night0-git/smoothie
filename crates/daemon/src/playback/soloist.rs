@@ -40,6 +40,15 @@ const LISTENING_LINE: &str = "websocket server listening on ";
 const REGISTERED_CLUSTER_LINE: &str = "hm://connect-state/v1/cluster";
 const REGISTERED_CONNECTIVITY_LINE: &str =
     "ConnectConnectivityListener: received new_connection_id";
+const DISCONNECTED_EMPTY_CONN_ID_LINE: &str =
+    "ConnectConnectivityListener: received empty connection_id";
+const DISCONNECTED_CONN_LOST_LINE: &str = "ConnectConnectivityListener: connection lost because connectivity_manager->connectionType() == connectivity::kConnectionTypeNone";
+const DISCONNECTED_WS_LINE: &str = "websocket: disconnecting";
+const DISCONNECTED_WS_TOKEN_ERR_LINE: &str =
+    "websocket: failed to receive access token due to error:";
+const LOGGED_OUT_STATE_PREFIX: &str = "SpeakerAuth: Login state changed:";
+const LOGGED_OUT_STATE_SUFFIX: &str = "-> LOGGED_OUT";
+const LOGIN_FAILED_API_KEY_CONFIGURED_LINE: &str = "login failed while API key is configured";
 const INVALID_API_KEY_MARKER: &str = "make sure the API key is valid";
 const RECENT_STDIO_LINES: usize = 8;
 const STDIO_DRAIN_GRACE: Duration = Duration::from_millis(200);
@@ -196,6 +205,9 @@ pub(crate) struct SoloistRuntime {
     /// True once Soloist's WS `auth_state` reports an authenticated Spotify session
     /// (occurs before Connect registration finishes).
     pub(crate) logged_in: AtomicBool,
+    /// True once `shutdown()` has been initiated so deliberate teardown suppresses spurious
+    /// `Disconnected` / `Expired` events from the closing child socket.
+    pub(crate) shutting_down: AtomicBool,
     pub(crate) cmd_tx: mpsc::UnboundedSender<Value>,
     pub(crate) event_tx: broadcast::Sender<BackendEvent>,
     pub(crate) child: Mutex<Option<Child>>,
@@ -203,6 +215,22 @@ pub(crate) struct SoloistRuntime {
 }
 
 impl SoloistRuntime {
+    /// Updates Spotify Connect registration status and emits `RegistrationChanged` on transitions
+    /// while the local WS transport is connected and not shutting down.
+    pub(crate) fn set_registered(&self, next: bool) -> bool {
+        let prev = self.registered.swap(next, Ordering::AcqRel);
+        let changed = prev != next;
+        if changed
+            && self.connected.load(Ordering::Acquire)
+            && !self.shutting_down.load(Ordering::Acquire)
+        {
+            let _ = self
+                .event_tx
+                .send(BackendEvent::RegistrationChanged { registered: next });
+        }
+        changed
+    }
+
     /// Updates auth/registration flags from an incoming Soloist WS event and fetches
     /// `get_state` once Soloist transitions into a logged-in session.
     fn observe_ws_event(&self, event: &BackendEvent) {
@@ -213,7 +241,7 @@ impl SoloistRuntime {
         {
             let now_logged_in = *logged_in || *is_active;
             if !now_logged_in {
-                self.registered.store(false, Ordering::Release);
+                self.set_registered(false);
             }
             let just_logged_in =
                 !self.logged_in.swap(now_logged_in, Ordering::AcqRel) && now_logged_in;
@@ -233,7 +261,7 @@ impl SoloistRuntime {
                     ..
                 })
         ) {
-            self.registered.store(true, Ordering::Release);
+            self.set_registered(true);
         }
     }
 }
@@ -352,6 +380,7 @@ impl SoloistBackend {
             connected: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             logged_in: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),
@@ -445,6 +474,7 @@ impl SoloistBackend {
             connected: AtomicBool::new(false),
             registered: AtomicBool::new(true),
             logged_in: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),
@@ -487,11 +517,19 @@ impl PlaybackBackend for SoloistBackend {
         self.rt.connected.load(Ordering::Acquire) && self.rt.registered.load(Ordering::Acquire)
     }
 
+    fn is_logged_in(&self) -> bool {
+        self.rt.connected.load(Ordering::Acquire) && self.rt.logged_in.load(Ordering::Acquire)
+    }
+
     fn has_saved_credentials(&self) -> bool {
         self.rt
             .data_dir
             .as_deref()
             .is_some_and(has_soloist_user_dir)
+    }
+
+    fn mark_unregistered(&self) {
+        self.rt.set_registered(false);
     }
 
     fn apply_settings(&self, settings: &PlaybackSettings) {
@@ -600,14 +638,17 @@ impl PlaybackBackend for SoloistBackend {
     }
 
     async fn shutdown(&self) {
+        self.rt.shutting_down.store(true, Ordering::Release);
         self.rt.connected.store(false, Ordering::Release);
-        if let Some(mut child) = self.rt.child.lock().await.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
+        self.rt.registered.store(false, Ordering::Release);
+        self.rt.logged_in.store(false, Ordering::Release);
         let tasks = std::mem::take(&mut *self.rt.tasks.lock().await);
         for task in tasks {
             task.abort();
+        }
+        if let Some(mut child) = self.rt.child.lock().await.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 }
@@ -1288,23 +1329,46 @@ pub(crate) async fn drain_stdio<R: AsyncRead + Unpin>(
             tracing::debug!(target: "daemon::soloist", "soloist websocket listener ready");
             listening.notify_waiters();
         }
-        if is_connect_registered_line(&line) && !rt.registered.swap(true, Ordering::AcqRel) {
+        if is_connect_registered_line(&line) && rt.set_registered(true) {
             tracing::info!(
                 target: "daemon::soloist",
                 device_id = ?rt.device_id.read().ok().and_then(|g| g.clone()),
                 "soloist registered with Spotify Connect cluster"
             );
         }
-        if is_invalid_api_key_line(&line) {
-            tracing::error!(
+        if is_connect_disconnected_line(&line) {
+            tracing::warn!(
                 target: "daemon::soloist",
-                "Soloist API key rejected by Spotify"
+                line = %cleaned,
+                "soloist reported Spotify Connect disconnect or login failure"
             );
-            rt.registered.store(false, Ordering::Release);
-            let _ = rt.event_tx.send(BackendEvent::CommandFailed {
-                command: "auth".to_owned(),
-                message: "Soloist API key was rejected by Spotify; re-run `smoothied --pair-soloist` with a valid key".to_owned(),
-            });
+            if is_logged_out_line(&line) {
+                rt.logged_in.store(false, Ordering::Release);
+            }
+            rt.set_registered(false);
+        }
+        if is_invalid_api_key_line(&line) {
+            let paired = rt.data_dir.as_deref().is_some_and(has_soloist_user_dir);
+            rt.logged_in.store(false, Ordering::Release);
+            rt.set_registered(false);
+            if paired {
+                // Soloist logs this message even on offline CURL/DNS failures while paired.
+                // Downgrade to a warning so the supervisor retries when connectivity returns.
+                tracing::warn!(
+                    target: "daemon::soloist",
+                    line = %cleaned,
+                    "Soloist login failed with API-key warning while paired; treating as transient"
+                );
+            } else {
+                tracing::error!(
+                    target: "daemon::soloist",
+                    "Soloist API key rejected by Spotify"
+                );
+                let _ = rt.event_tx.send(BackendEvent::CommandFailed {
+                    command: "auth".to_owned(),
+                    message: "Soloist API key was rejected by Spotify; re-run `smoothied --pair-soloist` with a valid key".to_owned(),
+                });
+            }
         }
         let mut ready_updated = false;
         if let Some(days) = parse_expires_in_days(&line)
@@ -1422,9 +1486,13 @@ pub(crate) async fn spawn_ws_loop(
             }
         };
 
+        let shutting_down = rt.shutting_down.load(Ordering::Acquire);
         rt.connected.store(false, Ordering::Release);
         rt.registered.store(false, Ordering::Release);
         rt.logged_in.store(false, Ordering::Release);
+        if shutting_down {
+            return;
+        }
         // Check whether the child process exited with the expiry code before reporting disconnect.
         let expired = {
             let mut guard = rt.child.lock().await;
@@ -1586,6 +1654,23 @@ fn strip_ansi(input: &str) -> String {
 pub(crate) fn is_connect_registered_line(line: &str) -> bool {
     let clean = strip_ansi(line);
     clean.contains(REGISTERED_CLUSTER_LINE) || clean.contains(REGISTERED_CONNECTIVITY_LINE)
+}
+
+/// Returns true when a Soloist log line indicates Spotify Connect dropped or login failed.
+pub(crate) fn is_connect_disconnected_line(line: &str) -> bool {
+    let clean = strip_ansi(line);
+    clean.contains(DISCONNECTED_EMPTY_CONN_ID_LINE)
+        || clean.contains(DISCONNECTED_CONN_LOST_LINE)
+        || clean.contains(DISCONNECTED_WS_LINE)
+        || clean.contains(DISCONNECTED_WS_TOKEN_ERR_LINE)
+        || is_logged_out_line(&clean)
+}
+
+/// Returns true when a Soloist log line reports a transition out of an authenticated session.
+pub(crate) fn is_logged_out_line(line: &str) -> bool {
+    let clean = strip_ansi(line);
+    (clean.contains(LOGGED_OUT_STATE_PREFIX) && clean.contains(LOGGED_OUT_STATE_SUFFIX))
+        || clean.contains(LOGIN_FAILED_API_KEY_CONFIGURED_LINE)
 }
 
 /// Returns true when a Soloist log line indicates Spotify rejected the Soloist API key.
@@ -1998,6 +2083,7 @@ mod tests {
             connected: AtomicBool::new(true),
             registered: AtomicBool::new(true),
             logged_in: AtomicBool::new(true),
+            shutting_down: AtomicBool::new(false),
             cmd_tx,
             event_tx,
             child: Mutex::new(None),

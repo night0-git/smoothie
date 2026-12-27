@@ -1143,4 +1143,56 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn transport_recovery_hook_fires_once_after_transport_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let base = format!("http://{addr}/v1");
+        let auth = AuthManager::in_memory(Some(valid_token()), None);
+        let recoveries = Arc::new(AtomicUsize::new(0));
+        let recoveries_c = Arc::clone(&recoveries);
+        let client = SpotifyNetClient::with_base_and_concurrency(auth, base, 4)
+            .unwrap()
+            .with_transport_recovery_hook(move || {
+                recoveries_c.fetch_add(1, Ordering::AcqRel);
+            });
+
+        // 1. Connection refused produces NetError::Http without firing recovery hook.
+        let err = client.list_devices().await.unwrap_err();
+        assert!(matches!(err, NetError::Http(_)));
+        assert_eq!(recoveries.load(Ordering::Acquire), 0);
+
+        // 2. Bind server on the same port and issue two successful requests; hook fires once.
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"devices":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        assert!(client.list_devices().await.unwrap().is_empty());
+        assert_eq!(recoveries.load(Ordering::Acquire), 1);
+        assert!(client.list_devices().await.unwrap().is_empty());
+        assert_eq!(
+            recoveries.load(Ordering::Acquire),
+            1,
+            "consecutive successful calls must not re-fire the recovery hook"
+        );
+
+        server.abort();
+    }
 }
