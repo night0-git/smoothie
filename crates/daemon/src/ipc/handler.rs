@@ -1148,11 +1148,15 @@ where
             && let Some(resume) = &saved_resume
             && let Some(last_uri) = &resume.prefs.last_track_uri
             && let Some(tracks) = &context_tracks
-            && let Some(idx) = tracks
+            && let Some(track) = tracks
                 .iter()
-                .position(|t| track_matches_uri_or_relink(t, last_uri))
+                .find(|t| track_matches_uri_or_relink(t, last_uri))
         {
-            eff_offset = Some(smoothie_protocol::Offset::Position(idx));
+            let uri = track
+                .linked_from_uri
+                .clone()
+                .unwrap_or_else(|| track.uri.clone());
+            eff_offset = Some(smoothie_protocol::Offset::Uri(uri));
             eff_pos = resume.prefs.last_position_ms;
         }
 

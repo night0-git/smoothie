@@ -749,7 +749,12 @@ where
                     })
                     .unwrap_or(0);
                 let ctx_uri = ContextUri::from(format!("spotify:playlist:{}", scratch_id.as_str()));
-                let anchor_off = Offset::Position(anchor_offset);
+                let anchor_off = tracks
+                    .get(anchor_offset)
+                    .map(|t| {
+                        Offset::Uri(t.linked_from_uri.clone().unwrap_or_else(|| t.uri.clone()))
+                    })
+                    .unwrap_or(Offset::Position(anchor_offset));
                 if let Err(err) = self
                     .net
                     .play_context(
@@ -985,13 +990,24 @@ where
         let target_dev = self.preferred_playback_device_id();
         self.pending_context_prefs = None;
         self.pending_clean_skip_until = None;
+        // Spotify evaluates `offset.position` against its filtered playable context, which drifts
+        // when hidden, unplayable, or skipped items precede the requested index. Resolve in-bounds
+        // positions to the track's URI so playback lands on the requested item, leaving
+        // out-of-bounds positions untouched.
+        let wire_offset = match (&offset, context_tracks.as_deref()) {
+            (Some(Offset::Position(pos)), Some(tracks)) => tracks
+                .get(*pos)
+                .map(|t| Offset::Uri(t.linked_from_uri.clone().unwrap_or_else(|| t.uri.clone())))
+                .or_else(|| offset.clone()),
+            _ => offset.clone(),
+        };
         let mut effective_target = target_dev.clone();
         if let Err(err) = self
             .net
             .play_context(
                 target_dev.as_ref(),
                 &context_uri,
-                offset.as_ref(),
+                wire_offset.as_ref(),
                 position_ms,
             )
             .await
@@ -1001,7 +1017,12 @@ where
                 if let Some(local_id) = self.fallback_local_device_id(target_dev.as_ref()) {
                     match self
                         .net
-                        .play_context(Some(&local_id), &context_uri, offset.as_ref(), position_ms)
+                        .play_context(
+                            Some(&local_id),
+                            &context_uri,
+                            wire_offset.as_ref(),
+                            position_ms,
+                        )
                         .await
                     {
                         Ok(()) => {

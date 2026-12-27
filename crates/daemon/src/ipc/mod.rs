@@ -1260,7 +1260,9 @@ mod tests {
             calls[0],
             (
                 ctx_uri,
-                Some(smoothie_protocol::Offset::Position(0)),
+                Some(smoothie_protocol::Offset::Uri(TrackUri::from(
+                    "spotify:track:t1"
+                ))),
                 34_000
             )
         );

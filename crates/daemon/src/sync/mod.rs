@@ -3272,4 +3272,69 @@ mod tests {
             vec!["spotify:track:phone_2"]
         );
     }
+
+    #[tokio::test]
+    async fn play_context_resolves_in_bounds_position_to_uri_and_preserves_out_of_bounds() {
+        let backend = MockBackend::new("dev_local");
+        let net = MockNet::new(None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend, net.clone(), SyncConfig::default(), None, tx);
+
+        let ctx = ContextUri::from("spotify:playlist:pl_syn");
+        let mut relinked = mk_track("relinked_target");
+        relinked.linked_from_uri = Some(TrackUri::from("spotify:track:orig_slot"));
+        let tracks = vec![mk_track("first"), relinked, mk_track("third")];
+
+        // In-bounds position resolves to the track's own URI.
+        engine
+            .play_context(
+                ctx.clone(),
+                Some(smoothie_protocol::Offset::Position(2)),
+                0,
+                None,
+                Some(tracks.clone()),
+            )
+            .await
+            .unwrap();
+
+        // Relinked track prefers its original playlist `linked_from_uri`.
+        engine
+            .play_context(
+                ctx.clone(),
+                Some(smoothie_protocol::Offset::Position(1)),
+                0,
+                None,
+                Some(tracks.clone()),
+            )
+            .await
+            .unwrap();
+
+        // Out-of-bounds position is passed through untouched instead of clamping.
+        engine
+            .play_context(
+                ctx.clone(),
+                Some(smoothie_protocol::Offset::Position(99)),
+                0,
+                None,
+                Some(tracks),
+            )
+            .await
+            .unwrap();
+
+        let calls = net.state.lock().unwrap().play_context_calls.clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[0].2,
+            Some(smoothie_protocol::Offset::Uri(TrackUri::from(
+                "spotify:track:third"
+            )))
+        );
+        assert_eq!(
+            calls[1].2,
+            Some(smoothie_protocol::Offset::Uri(TrackUri::from(
+                "spotify:track:orig_slot"
+            )))
+        );
+        assert_eq!(calls[2].2, Some(smoothie_protocol::Offset::Position(99)));
+    }
 }
