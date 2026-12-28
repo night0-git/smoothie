@@ -653,6 +653,17 @@ impl QueueBuilder {
         self.summary()
     }
 
+    /// Clears `loop_manual_only` in response to an external Connect shuffle change without
+    /// pushing an undo entry or marking the local queue dirty for a flush override.
+    pub(crate) fn clear_loop_manual_only(&mut self) -> bool {
+        if !self.loop_manual_only {
+            return false;
+        }
+        self.loop_manual_only = false;
+        self.bump_revision();
+        true
+    }
+
     /// Advances playback to the next track, honoring `loop_manual_only` wrap-around.
     pub fn advance_next(&mut self) -> Option<TrackSummary> {
         self.push_undo();

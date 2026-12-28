@@ -3337,4 +3337,139 @@ mod tests {
         );
         assert_eq!(calls[2].2, Some(smoothie_protocol::Offset::Position(99)));
     }
+
+    #[tokio::test]
+    async fn loop_manual_locks_shuffle_and_restores_after_manual_drain() {
+        let backend = MockBackend::new("dev_local");
+        let net = MockNet::new(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(
+            backend.clone(),
+            net.clone(),
+            SyncConfig::default(),
+            None,
+            tx,
+        );
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_loop")),
+                item: Some(mk_track("cur")),
+                position: None,
+                volume_pct: 50,
+                shuffle: true,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+        engine.queue_mut().load_context(
+            Some(ContextUri::from("spotify:playlist:pl_loop")),
+            Some(mk_track("cur")),
+            vec![mk_track("c1"), mk_track("c2")],
+        );
+        engine
+            .queue_mut()
+            .append(vec![mk_track("m1"), mk_track("m2")]);
+
+        // Enabling loop_manual_only forces shuffle off and locks all SetShuffle calls.
+        let sum = engine.set_loop_manual_only(true).await.unwrap();
+        assert!(sum.loop_manual_only);
+        assert!(!engine.playback_state().shuffle);
+        assert_eq!(backend.state.lock().unwrap().shuffles, vec![false]);
+        assert!(matches!(
+            engine.set_shuffle(true).await,
+            Err(SyncError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            engine.set_shuffle(false).await,
+            Err(SyncError::InvalidArgument(_))
+        ));
+
+        // Flush into m1 while loop_manual_only is active (shuffle remains false).
+        engine.next().await.unwrap();
+        assert_eq!(
+            engine.queue().current().map(|t| t.uri.as_str()),
+            Some("spotify:track:m1")
+        );
+        assert!(!engine.playback_state().shuffle);
+
+        // Exiting loop_manual_only while m2 is still draining keeps shuffle off until manual ends.
+        let sum = engine.set_loop_manual_only(false).await.unwrap();
+        assert!(!sum.loop_manual_only);
+        assert!(!engine.playback_state().shuffle);
+
+        // Skip m1 -> m2 (still inside manual layer -> shuffle stays false).
+        engine.next().await.unwrap();
+        assert_eq!(
+            engine.queue().current().map(|t| t.uri.as_str()),
+            Some("spotify:track:m2")
+        );
+        assert!(!engine.playback_state().shuffle);
+
+        // Backend transitions naturally from m2 -> c1 (manual queue drained -> restore shuffle).
+        engine
+            .on_backend_event(BackendEvent::TrackChanged(Some(mk_track("c1"))))
+            .await;
+        assert!(!engine.queue().has_local_layering());
+        assert!(engine.playback_state().shuffle);
+        assert_eq!(backend.state.lock().unwrap().shuffles, vec![false, true]);
+        while rx.try_recv().is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn loop_manual_immediate_restore_and_external_shuffle_yields() {
+        let backend = MockBackend::new("dev_local");
+        let net = MockNet::new(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut engine = SyncEngine::new(backend.clone(), net, SyncConfig::default(), None, tx);
+
+        engine
+            .on_backend_event(BackendEvent::PlaybackState(BackendPlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                is_active: true,
+                context_uri: Some(ContextUri::from("spotify:playlist:pl_yield")),
+                item: Some(mk_track("cur")),
+                position: None,
+                volume_pct: 50,
+                shuffle: true,
+                repeat: RepeatMode::Off,
+            }))
+            .await;
+
+        // With no manual tracks to drain, exiting loop_manual_only restores shuffle immediately.
+        engine.set_loop_manual_only(true).await.unwrap();
+        assert!(!engine.playback_state().shuffle);
+        engine.set_loop_manual_only(false).await.unwrap();
+        assert!(engine.playback_state().shuffle);
+
+        // Re-enter loop_manual_only -> shuffle turns off again.
+        engine.set_loop_manual_only(true).await.unwrap();
+        assert!(!engine.playback_state().shuffle);
+        assert!(engine.queue().loop_manual_only());
+        while rx.try_recv().is_ok() {}
+        let shuffles_before = backend.state.lock().unwrap().shuffles.len();
+
+        // External Connect controller enabling shuffle yields loop_manual_only instead of fighting.
+        engine
+            .on_backend_event(BackendEvent::OptionsChanged {
+                shuffle: true,
+                repeat: RepeatMode::Off,
+            })
+            .await;
+        assert!(engine.playback_state().shuffle);
+        assert!(!engine.queue().loop_manual_only());
+        assert_eq!(
+            backend.state.lock().unwrap().shuffles.len(),
+            shuffles_before,
+            "external shuffle override must not push a fighting set_shuffle(false) back"
+        );
+        let mut saw_queue_cleared = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, Event::QueueChanged(q) if !q.loop_manual_only) {
+                saw_queue_cleared = true;
+            }
+        }
+        assert!(saw_queue_cleared);
+    }
 }

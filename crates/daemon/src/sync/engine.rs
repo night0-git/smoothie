@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 use smoothie_protocol::{
     ContextPlaybackPrefs, ContextUri, DeviceId, DeviceInfo, Event, MediaType, NoticeCode,
     NoticeLevel, Offset, PlaybackState, PlaybackStatus, PlaylistId, PositionAnchor, QueueLayer,
-    RepeatMode, SyncState, TrackSummary, TrackUri,
+    QueueSummary, RepeatMode, SessionSnapshotSummary, SyncState, TrackSummary, TrackUri,
 };
 use tokio::sync::mpsc;
 
 use crate::builder::{
-    DIRECT_URI_PLAY_LIMIT, QueueBuilder, plan_naive_replace, track_matches_uri_or_relink,
-    tracks_match_isrc, tracks_match_relink,
+    BuilderError, DIRECT_URI_PLAY_LIMIT, QueueBuilder, plan_naive_replace,
+    track_matches_uri_or_relink, tracks_match_isrc, tracks_match_relink,
 };
 use crate::net::{NetClient, NetError, PriorityLane};
 use crate::playback::{BackendEvent, BackendQueueSource, PlaybackBackend, RecoverySignal};
@@ -53,6 +53,9 @@ pub struct SyncEngine<B, N> {
     scratch_playlist_id: Option<PlaylistId>,
     expiry_warning_emitted: bool,
     backend_logged_in: bool,
+    /// True when `loop_manual_only` temporarily turned shuffle off so shuffle is restored once
+    /// manual looping exits and any remaining manual tracks finish draining.
+    restore_shuffle_after_loop_manual: bool,
     /// Saved shuffle/repeat preferences queued by `play_context` for local playback so they are
     /// applied via Soloist WS after the new context finishes loading rather than racing `PUT /play`.
     pending_context_prefs: Option<PendingContextPrefs>,
@@ -97,6 +100,7 @@ where
             scratch_playlist_id,
             expiry_warning_emitted: false,
             backend_logged_in: false,
+            restore_shuffle_after_loop_manual: false,
             pending_context_prefs: None,
             pending_clean_skip_until: None,
             event_tx,
@@ -344,6 +348,19 @@ where
                 if snap.is_active
                     || (!has_remote_device && self.sync_state != SyncState::RemoteActive)
                 {
+                    if snap.is_active
+                        && snap.shuffle
+                        && !prev_shuffle
+                        && self.queue.loop_manual_only()
+                    {
+                        // Yield to an external Connect client enabling shuffle instead of fighting
+                        // it. Leave `manual_queue` intact rather than draining it until we decide
+                        // whether external shuffle should clear queued manual tracks.
+                        self.restore_shuffle_after_loop_manual = false;
+                        if self.queue.clear_loop_manual_only() {
+                            self.emit_queue_changed();
+                        }
+                    }
                     self.playback.shuffle = snap.shuffle;
                     self.playback.repeat = snap.repeat;
                 }
@@ -450,9 +467,12 @@ where
                                 error = %err,
                                 "failed to flush dirty local queue at track boundary"
                             );
+                        } else {
+                            self.maybe_restore_shuffle_after_manual_drain().await;
                         }
                     } else if self.queue.reconcile_backend_track(track) {
                         self.emit_queue_changed();
+                        self.maybe_restore_shuffle_after_manual_drain().await;
                     }
                 }
             }
@@ -473,14 +493,24 @@ where
                 self.emit_always(Event::PositionCorrected(anchor));
             }
             BackendEvent::OptionsChanged { shuffle, repeat } => {
+                let prev_shuffle = self.playback.shuffle;
                 tracing::debug!(
                     target: "daemon::sync",
-                    prev_shuffle = self.playback.shuffle,
+                    prev_shuffle,
                     shuffle,
                     prev_repeat = ?self.playback.repeat,
                     repeat = ?repeat,
                     "options_changed applied"
                 );
+                if shuffle && !prev_shuffle && self.queue.loop_manual_only() {
+                    // Yield to an external Connect client enabling shuffle instead of fighting it.
+                    // Leave `manual_queue` intact rather than draining it until we decide whether
+                    // external shuffle should clear queued manual tracks.
+                    self.restore_shuffle_after_loop_manual = false;
+                    if self.queue.clear_loop_manual_only() {
+                        self.emit_queue_changed();
+                    }
+                }
                 self.playback.shuffle = shuffle;
                 self.playback.repeat = repeat;
                 self.emit_playback_changed();
@@ -676,6 +706,7 @@ where
         let position_ms = self.projected_position_ms();
 
         self.set_sync_state(SyncState::TransferringOut);
+        self.restore_shuffle_after_loop_manual = false;
         self.pending_context_prefs = None;
         self.pending_clean_skip_until = None;
 
@@ -964,6 +995,8 @@ where
             }
         }
 
+        let should_restore_shuffle =
+            std::mem::replace(&mut self.restore_shuffle_after_loop_manual, false);
         let current = tracks[clamped_offset].clone();
         let upcoming = tracks[clamped_offset + 1..].to_vec();
         self.queue
@@ -974,6 +1007,9 @@ where
         self.playback.position = Some(self.anchor_now(position_ms));
         self.emit_playback_changed();
         self.emit_queue_changed();
+        if should_restore_shuffle && !self.playback.shuffle {
+            let _ = self.set_shuffle(true).await;
+        }
         Ok(())
     }
 
@@ -1043,25 +1079,8 @@ where
             }
         }
 
-        if let Some(prefs) = saved_prefs {
-            let targets_local = self.backend.is_connected()
-                && effective_target.is_some()
-                && effective_target == self.backend.device_id();
-            if targets_local {
-                // Defer shuffle/repeat until Soloist confirms the new context and ready playback
-                // status so context initialization never overwrites an early toggle.
-                self.pending_context_prefs = Some(PendingContextPrefs {
-                    context_uri: context_uri.clone(),
-                    prefs,
-                    context_confirmed: false,
-                    status_confirmed: false,
-                });
-            } else {
-                let _ = self.set_shuffle(prefs.shuffle).await;
-                let _ = self.set_repeat(prefs.repeat).await;
-            }
-        }
-
+        let should_restore_shuffle =
+            std::mem::replace(&mut self.restore_shuffle_after_loop_manual, false);
         if let Some(tracks) = context_tracks
             && !tracks.is_empty()
         {
@@ -1086,9 +1105,38 @@ where
             self.playback.item = None;
             self.emit_queue_changed();
         }
-        self.playback.context_uri = Some(context_uri);
+
+        self.playback.context_uri = Some(context_uri.clone());
         self.playback.status = PlaybackStatus::Playing;
         self.playback.position = Some(self.anchor_now(position_ms));
+
+        let effective_prefs = saved_prefs.or_else(|| {
+            (should_restore_shuffle && !self.playback.shuffle).then_some(ContextPlaybackPrefs {
+                shuffle: true,
+                repeat: self.playback.repeat,
+                last_track_uri: None,
+                last_position_ms: 0,
+                has_saved_queue: false,
+            })
+        });
+        if let Some(prefs) = effective_prefs {
+            let targets_local = self.backend.is_connected()
+                && effective_target.is_some()
+                && effective_target == self.backend.device_id();
+            if targets_local {
+                // Defer shuffle/repeat until Soloist confirms the new context and ready playback
+                // status so context initialization never overwrites an early toggle.
+                self.pending_context_prefs = Some(PendingContextPrefs {
+                    context_uri,
+                    prefs,
+                    context_confirmed: false,
+                    status_confirmed: false,
+                });
+            } else {
+                let _ = self.set_shuffle(prefs.shuffle).await;
+                let _ = self.set_repeat(prefs.repeat).await;
+            }
+        }
         self.emit_playback_changed();
         Ok(())
     }
@@ -1168,6 +1216,7 @@ where
                             return Err(err);
                         }
                         self.emit_queue_changed();
+                        self.maybe_restore_shuffle_after_manual_drain().await;
                         return Ok(());
                     }
                 }
@@ -1203,6 +1252,7 @@ where
                             return Err(err);
                         }
                         self.emit_queue_changed();
+                        self.maybe_restore_shuffle_after_manual_drain().await;
                         return Ok(());
                     }
                 }
@@ -1268,7 +1318,22 @@ where
     }
 
     /// Toggles shuffle mode.
+    ///
+    /// Rejected while `loop_manual_only` is active because Spotify shuffles across the repeated
+    /// manual-loop URI list.
     pub async fn set_shuffle(&mut self, enabled: bool) -> Result<(), SyncError> {
+        self.expire_stale_claim();
+        self.ensure_not_transferring()?;
+        if self.queue.loop_manual_only() {
+            return Err(SyncError::InvalidArgument(
+                "shuffle is locked while loop_manual_only is enabled".to_owned(),
+            ));
+        }
+        self.restore_shuffle_after_loop_manual = false;
+        self.apply_shuffle_transport(enabled).await
+    }
+
+    async fn apply_shuffle_transport(&mut self, enabled: bool) -> Result<(), SyncError> {
         self.expire_stale_claim();
         self.ensure_not_transferring()?;
         self.pending_context_prefs = None;
@@ -1297,6 +1362,122 @@ where
         self.playback.shuffle = enabled;
         self.emit_playback_changed();
         Ok(())
+    }
+
+    /// Toggles `loop_manual_only`, temporarily turning shuffle off when entering manual loop and
+    /// restoring it once manual looping exits and any remaining manual tracks finish draining.
+    pub async fn set_loop_manual_only(&mut self, enabled: bool) -> Result<QueueSummary, SyncError> {
+        if self.queue.loop_manual_only() == enabled {
+            return Ok(self.queue.summary());
+        }
+        if enabled {
+            self.disable_shuffle_for_loop_manual().await?;
+        }
+        let summary = self.queue.set_loop_manual_only(enabled);
+        self.emit_queue_changed();
+        if !enabled {
+            self.maybe_restore_shuffle_after_manual_drain().await;
+        }
+        Ok(summary)
+    }
+
+    /// Undoes the last local queue edit and keeps shuffle synchronized if `loop_manual_only` flipped.
+    pub async fn queue_undo(&mut self) -> Result<QueueSummary, BuilderError> {
+        let prev_loop_manual = self.queue.loop_manual_only();
+        let summary = self.queue.undo()?;
+        self.emit_queue_changed();
+        self.reconcile_loop_manual_shuffle(prev_loop_manual).await;
+        Ok(summary)
+    }
+
+    /// Redoes the last undone local queue edit and keeps shuffle synchronized if `loop_manual_only` flipped.
+    pub async fn queue_redo(&mut self) -> Result<QueueSummary, BuilderError> {
+        let prev_loop_manual = self.queue.loop_manual_only();
+        let summary = self.queue.redo()?;
+        self.emit_queue_changed();
+        self.reconcile_loop_manual_shuffle(prev_loop_manual).await;
+        Ok(summary)
+    }
+
+    /// Resumes a hydrated session snapshot, materializing its layered queue and restoring
+    /// shuffle/repeat state without allowing shuffle to scramble a `loop_manual_only` URI list.
+    pub async fn resume_session_snapshot(
+        &mut self,
+        summary: SessionSnapshotSummary,
+        manual_tracks: Vec<TrackSummary>,
+        context_tracks: Vec<TrackSummary>,
+    ) -> Result<(), SyncError> {
+        let mut materialize_builder = QueueBuilder::new();
+        materialize_builder.restore_checkpoint(
+            summary.context_uri.clone(),
+            Some(summary.track.clone()),
+            manual_tracks.clone(),
+            context_tracks.clone(),
+            None,
+            summary.loop_manual_only,
+        );
+        let play_list = materialize_builder.materialized_tracks(DIRECT_URI_PLAY_LIMIT, false);
+
+        if summary.loop_manual_only {
+            let _ = self.disable_shuffle_for_loop_manual().await;
+        }
+        // Clear any prior pending restore before `play_tracks` so it does not re-enable shuffle
+        // on top of a resumed `loop_manual_only` session.
+        self.restore_shuffle_after_loop_manual = false;
+
+        self.play_tracks(play_list, 0, summary.position_ms).await?;
+
+        let _ = self.queue.restore_checkpoint(
+            summary.context_uri,
+            Some(summary.track),
+            manual_tracks,
+            context_tracks,
+            None,
+            summary.loop_manual_only,
+        );
+        self.emit_queue_changed();
+
+        if summary.loop_manual_only {
+            self.restore_shuffle_after_loop_manual = summary.shuffle;
+        } else {
+            let _ = self.set_shuffle(summary.shuffle).await;
+        }
+        let _ = self.set_repeat(summary.repeat).await;
+        Ok(())
+    }
+
+    async fn reconcile_loop_manual_shuffle(&mut self, prev_loop_manual: bool) {
+        let now_loop_manual = self.queue.loop_manual_only();
+        if now_loop_manual == prev_loop_manual {
+            return;
+        }
+        if now_loop_manual {
+            let _ = self.disable_shuffle_for_loop_manual().await;
+        } else {
+            self.maybe_restore_shuffle_after_manual_drain().await;
+        }
+    }
+
+    async fn disable_shuffle_for_loop_manual(&mut self) -> Result<(), SyncError> {
+        if !self.playback.shuffle {
+            return Ok(());
+        }
+        self.apply_shuffle_transport(false).await?;
+        self.restore_shuffle_after_loop_manual = true;
+        Ok(())
+    }
+
+    async fn maybe_restore_shuffle_after_manual_drain(&mut self) {
+        if !self.restore_shuffle_after_loop_manual
+            || self.queue.loop_manual_only()
+            || self.queue.has_local_layering()
+        {
+            return;
+        }
+        self.restore_shuffle_after_loop_manual = false;
+        if !self.playback.shuffle {
+            let _ = self.set_shuffle(true).await;
+        }
     }
 
     /// Sets repeat mode (`Off`, `Context`, `Track`).
@@ -1348,16 +1529,18 @@ where
             repeat = ?prefs.repeat,
             "applying deferred per-context prefs on local backend"
         );
-        if self.playback.shuffle != prefs.shuffle
-            && let Err(err) = self.backend.set_shuffle(prefs.shuffle).await
-        {
-            tracing::warn!(
-                target: "daemon::sync",
-                error = %err,
-                "failed applying deferred shuffle preference"
-            );
-        } else {
-            self.playback.shuffle = prefs.shuffle;
+        if !self.queue.loop_manual_only() {
+            if self.playback.shuffle != prefs.shuffle
+                && let Err(err) = self.backend.set_shuffle(prefs.shuffle).await
+            {
+                tracing::warn!(
+                    target: "daemon::sync",
+                    error = %err,
+                    "failed applying deferred shuffle preference"
+                );
+            } else {
+                self.playback.shuffle = prefs.shuffle;
+            }
         }
         if self.playback.repeat != prefs.repeat
             && let Err(err) = self.backend.set_repeat(prefs.repeat).await
@@ -1622,6 +1805,9 @@ where
             self.queue.mark_clean();
             return Ok(());
         }
+        if self.queue.loop_manual_only() && self.playback.shuffle {
+            self.disable_shuffle_for_loop_manual().await?;
+        }
         if let Err(err) = self
             .net
             .play_uris(Some(&local_id), &uris, 0, position_ms)
@@ -1868,6 +2054,7 @@ where
             "player transport returned 404 device not found; resetting stale device state"
         );
 
+        self.restore_shuffle_after_loop_manual = false;
         self.pending_context_prefs = None;
         self.playback.is_local_active = false;
         if targets_local {
@@ -1898,6 +2085,7 @@ where
     fn detach_local_backend(&mut self) {
         self.backend_logged_in = false;
         self.playback.is_local_active = false;
+        self.restore_shuffle_after_loop_manual = false;
         self.pending_context_prefs = None;
         self.pending_clean_skip_until = None;
         if self

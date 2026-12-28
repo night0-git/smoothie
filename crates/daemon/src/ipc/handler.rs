@@ -10,10 +10,7 @@ use smoothie_protocol::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::builder::{
-    DIRECT_URI_PLAY_LIMIT, QueueBuilder, StageManager, plan_naive_replace,
-    track_matches_uri_or_relink,
-};
+use crate::builder::{StageManager, plan_naive_replace, track_matches_uri_or_relink};
 use crate::ipc::sync_library::{LIKED_TRACKS_DELTA_TTL_MS, LibrarySyncMsg, spawn_library_sync};
 use crate::ipc::{
     DaemonConfig, NetRuntime, map_builder_err, map_net_err, map_store_err, map_sync_err,
@@ -712,31 +709,30 @@ where
                 self.emit_event(Event::QueueChanged(summary.clone()));
                 Ok(ResponseData::QueueSummary(summary))
             }
-            Command::QueueSetLoopManual { enabled } => {
-                let summary = self.sync.queue_mut().set_loop_manual_only(enabled);
-                self.emit_event(Event::QueueChanged(summary.clone()));
-                Ok(ResponseData::QueueSummary(summary))
-            }
+            Command::QueueSetLoopManual { enabled } => self
+                .sync
+                .set_loop_manual_only(enabled)
+                .await
+                .map(ResponseData::QueueSummary)
+                .map_err(map_sync_err),
             Command::QueueClearExternal => self
                 .sync
                 .clear_external_queue()
                 .await
                 .map(|_| ResponseData::QueueSummary(self.sync.queue().summary()))
                 .map_err(map_sync_err),
-            Command::QueueUndo => match self.sync.queue_mut().undo() {
-                Ok(summary) => {
-                    self.emit_event(Event::QueueChanged(summary.clone()));
-                    Ok(ResponseData::QueueSummary(summary))
-                }
-                Err(err) => Err(map_builder_err(err)),
-            },
-            Command::QueueRedo => match self.sync.queue_mut().redo() {
-                Ok(summary) => {
-                    self.emit_event(Event::QueueChanged(summary.clone()));
-                    Ok(ResponseData::QueueSummary(summary))
-                }
-                Err(err) => Err(map_builder_err(err)),
-            },
+            Command::QueueUndo => self
+                .sync
+                .queue_undo()
+                .await
+                .map(ResponseData::QueueSummary)
+                .map_err(map_builder_err),
+            Command::QueueRedo => self
+                .sync
+                .queue_redo()
+                .await
+                .map(ResponseData::QueueSummary)
+                .map_err(map_builder_err),
             Command::QueueSaveAsPlaylist { name, public } => {
                 self.handle_queue_save_as_playlist(&name, public).await
             }
@@ -1273,34 +1269,10 @@ where
         let manual_tracks = self.hydrate_tracks(&manual_uris).await;
         let context_tracks = self.hydrate_tracks(&context_uris).await;
 
-        let mut materialize_builder = QueueBuilder::new();
-        materialize_builder.restore_checkpoint(
-            record.summary.context_uri.clone(),
-            Some(record.summary.track.clone()),
-            manual_tracks.clone(),
-            context_tracks.clone(),
-            None,
-            record.summary.loop_manual_only,
-        );
-        let play_list = materialize_builder.materialized_tracks(DIRECT_URI_PLAY_LIMIT, false);
-
         self.sync
-            .play_tracks(play_list, 0, record.summary.position_ms)
+            .resume_session_snapshot(record.summary, manual_tracks, context_tracks)
             .await
             .map_err(map_sync_err)?;
-
-        let summary = self.sync.queue_mut().restore_checkpoint(
-            record.summary.context_uri.clone(),
-            Some(record.summary.track),
-            manual_tracks,
-            context_tracks,
-            None,
-            record.summary.loop_manual_only,
-        );
-        self.emit_event(Event::QueueChanged(summary));
-
-        let _ = self.sync.set_shuffle(record.summary.shuffle).await;
-        let _ = self.sync.set_repeat(record.summary.repeat).await;
         Ok(ResponseData::Ack)
     }
 

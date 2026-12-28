@@ -2203,7 +2203,7 @@ mod tests {
             client_b.request(Command::QueueInsertNext {
                 uris: vec![TrackUri::from("spotify:track:c3")],
             }),
-            client_a.request(Command::SetShuffle { enabled: true }),
+            client_a.request(Command::SetVolume { pct: 70 }),
             client_b.request(Command::SetRepeat {
                 mode: RepeatMode::Context,
             }),
@@ -2225,7 +2225,7 @@ mod tests {
             ResponseData::Snapshot(s) => {
                 assert_eq!(s.queue.manual_len, 4);
                 assert!(s.queue.loop_manual_only);
-                assert!(s.playback.shuffle);
+                assert_eq!(s.playback.volume_pct, 70);
                 assert_eq!(s.playback.repeat, RepeatMode::Context);
             }
             other => panic!("expected Snapshot, got {other:?}"),
@@ -4371,6 +4371,108 @@ mod tests {
         assert!(backend.state.lock().unwrap().recovery_signals.is_empty());
 
         let _ = send_cmd(&mut client, 99, Command::ShutdownDaemon).await;
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn loop_manual_locks_shuffle_over_ipc_and_undo_restores() {
+        let store = Store::open_in_memory().unwrap();
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let endpoint = temp_endpoint("loop-manual-shuffle-lock");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend.clone(),
+            net,
+            cfg,
+            shutdown_tx,
+        ));
+
+        let (mut client, _) = connect_and_hello(&endpoint, "shuffle-lock-client").await;
+        let _ = backend
+            .event_tx
+            .send(BackendEvent::DeviceChanged { is_active: true });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut id = 1;
+            loop {
+                if let Ok(ResponseData::Snapshot(s)) =
+                    send_cmd(&mut client, id, Command::GetSnapshot).await.1
+                    && s.sync_state == smoothie_protocol::SyncState::LocalActive
+                {
+                    break;
+                }
+                id += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("should reach LocalActive");
+
+        assert_eq!(
+            send_cmd(&mut client, 100, Command::SetShuffle { enabled: true })
+                .await
+                .1,
+            Ok(ResponseData::Ack)
+        );
+        assert!(matches!(
+            send_cmd(
+                &mut client,
+                101,
+                Command::QueueSetLoopManual { enabled: true },
+            )
+            .await
+            .1,
+            Ok(ResponseData::QueueSummary(s)) if s.loop_manual_only
+        ));
+        assert!(matches!(
+            send_cmd(&mut client, 102, Command::SetShuffle { enabled: true })
+                .await
+                .1,
+            Err(IpcError::InvalidArgument { .. })
+        ));
+        match send_cmd(&mut client, 103, Command::GetSnapshot)
+            .await
+            .1
+            .unwrap()
+        {
+            ResponseData::Snapshot(snap) => {
+                assert!(snap.queue.loop_manual_only);
+                assert!(!snap.playback.shuffle);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        // QueueUndo disables loop_manual_only and restores shuffle immediately when no manual
+        // tracks remain to drain.
+        assert!(matches!(
+            send_cmd(&mut client, 104, Command::QueueUndo).await.1,
+            Ok(ResponseData::QueueSummary(s)) if !s.loop_manual_only
+        ));
+        match send_cmd(&mut client, 105, Command::GetSnapshot)
+            .await
+            .1
+            .unwrap()
+        {
+            ResponseData::Snapshot(snap) => {
+                assert!(!snap.queue.loop_manual_only);
+                assert!(snap.playback.shuffle);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        let _ = send_cmd(&mut client, 199, Command::ShutdownDaemon).await;
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
