@@ -476,10 +476,12 @@ pub enum LibrarySubcommand {
     Tracks { playlist_id: String },
     /// List locally synced Liked Songs.
     Liked,
-    /// Trigger background delta library synchronization (`--full` forces full refresh).
+    /// Trigger background delta library synchronization (`--full` forces full refresh; `--liked` forces Liked Songs refresh).
     Sync {
         #[arg(long)]
         full: bool,
+        #[arg(long)]
+        liked: bool,
     },
     /// Lock a playlist locally against commits.
     Lock { playlist_id: String },

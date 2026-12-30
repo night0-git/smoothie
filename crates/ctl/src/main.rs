@@ -534,9 +534,10 @@ fn build_command(cmd: CliCommand) -> Result<Command, String> {
                 playlist_id: PlaylistId::from(playlist_id),
             }),
             LibrarySubcommand::Liked => Ok(Command::GetLikedTracks),
-            LibrarySubcommand::Sync { full } => {
-                Ok(Command::TriggerLibrarySync { force_full: full })
-            }
+            LibrarySubcommand::Sync { full, liked } => Ok(Command::TriggerLibrarySync {
+                force_full: full,
+                force_liked: liked,
+            }),
             LibrarySubcommand::Lock { playlist_id } => Ok(Command::SetPlaylistLocked {
                 playlist_id: PlaylistId::from(playlist_id),
                 locked: true,
@@ -1196,11 +1197,24 @@ mod tests {
             ),
             (
                 &["smoothie-ctl", "library", "sync"],
-                Command::TriggerLibrarySync { force_full: false },
+                Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                },
+            ),
+            (
+                &["smoothie-ctl", "library", "sync", "--liked"],
+                Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: true,
+                },
             ),
             (
                 &["smoothie-ctl", "library", "sync", "--full"],
-                Command::TriggerLibrarySync { force_full: true },
+                Command::TriggerLibrarySync {
+                    force_full: true,
+                    force_liked: false,
+                },
             ),
             (
                 &["smoothie-ctl", "library", "lock", "pl_1"],

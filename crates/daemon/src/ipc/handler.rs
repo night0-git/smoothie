@@ -58,6 +58,7 @@ pub(crate) struct DaemonCore<B, N> {
     liked_mutation_gen: u64,
     sync_liked_mutation_gen: u64,
     pending_force_full: bool,
+    pending_force_liked: bool,
     seq: Arc<AtomicU64>,
     broadcast_tx: broadcast::Sender<(u64, Event)>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
@@ -117,6 +118,7 @@ where
             liked_mutation_gen: 0,
             sync_liked_mutation_gen: 0,
             pending_force_full: false,
+            pending_force_liked: false,
             seq,
             broadcast_tx,
             internal_tx,
@@ -282,7 +284,7 @@ where
     /// Triggers background delta library synchronization when idle and authenticated.
     pub(crate) async fn maybe_start_auto_sync(&mut self) {
         if self.cfg.auto_sync_on_start && self.net.is_authenticated().await {
-            let _ = self.trigger_library_sync(false);
+            let _ = self.trigger_library_sync(false, false);
         }
     }
 
@@ -758,8 +760,11 @@ where
                 .get_liked_tracks()
                 .map(ResponseData::Tracks)
                 .map_err(map_store_err),
-            Command::TriggerLibrarySync { force_full } => self
-                .trigger_library_sync(force_full)
+            Command::TriggerLibrarySync {
+                force_full,
+                force_liked,
+            } => self
+                .trigger_library_sync(force_full, force_liked)
                 .map(|()| ResponseData::Ack),
             Command::SetPlaylistLocked {
                 playlist_id,
@@ -861,7 +866,7 @@ where
                     retry_after_secs: None,
                 });
                 self.extras.on_authenticated();
-                let _ = self.trigger_library_sync(false);
+                let _ = self.trigger_library_sync(false, false);
                 if self.sync.sync_state() == smoothie_protocol::SyncState::Detached {
                     self.spawn_initial_reconcile();
                 }
@@ -1422,10 +1427,17 @@ where
         Ok(ResponseData::Ack)
     }
 
-    fn trigger_library_sync(&mut self, force_full: bool) -> Result<(), IpcError> {
+    fn trigger_library_sync(
+        &mut self,
+        force_full: bool,
+        force_liked: bool,
+    ) -> Result<(), IpcError> {
         if self.library_sync_running {
             if force_full {
                 self.pending_force_full = true;
+            }
+            if force_liked {
+                self.pending_force_liked = true;
             }
             return Ok(());
         }
@@ -1439,6 +1451,7 @@ where
             .map_err(map_store_err)?;
         let now = now_epoch_ms();
         let skip_liked_tracks = !force_full
+            && !force_liked
             && liked_synced_at_ms
                 .is_some_and(|ts| now >= ts && now.saturating_sub(ts) < LIKED_TRACKS_DELTA_TTL_MS);
 
@@ -1537,8 +1550,10 @@ where
                     self.sync_pruned_any = false;
                     self.emit_event(Event::PlaylistsUpdated { changed_ids });
                 }
-                if std::mem::take(&mut self.pending_force_full) {
-                    let _ = self.trigger_library_sync(true);
+                let next_full = std::mem::take(&mut self.pending_force_full);
+                let next_liked = std::mem::take(&mut self.pending_force_liked);
+                if next_full || next_liked {
+                    let _ = self.trigger_library_sync(next_full, next_liked);
                 }
             }
             LibrarySyncMsg::Failed { error } => {
@@ -1557,8 +1572,10 @@ where
                     message: error,
                     retry_after_secs: None,
                 });
-                if std::mem::take(&mut self.pending_force_full) {
-                    let _ = self.trigger_library_sync(true);
+                let next_full = std::mem::take(&mut self.pending_force_full);
+                let next_liked = std::mem::take(&mut self.pending_force_liked);
+                if next_full || next_liked {
+                    let _ = self.trigger_library_sync(next_full, next_liked);
                 }
             }
         }

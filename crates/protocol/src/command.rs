@@ -241,6 +241,8 @@ pub enum Command {
     TriggerLibrarySync {
         #[serde(default)]
         force_full: bool,
+        #[serde(default)]
+        force_liked: bool,
     },
     SetPlaylistLocked {
         playlist_id: PlaylistId,

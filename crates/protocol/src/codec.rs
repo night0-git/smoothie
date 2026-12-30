@@ -757,7 +757,10 @@ mod tests {
                 playlist_id: pl.clone(),
             },
             Command::GetLikedTracks,
-            Command::TriggerLibrarySync { force_full: true },
+            Command::TriggerLibrarySync {
+                force_full: true,
+                force_liked: true,
+            },
             Command::SetPlaylistLocked {
                 playlist_id: pl.clone(),
                 locked: true,

@@ -1057,7 +1057,10 @@ mod tests {
         let (_, ack) = send_cmd(
             &mut client,
             1,
-            Command::TriggerLibrarySync { force_full: false },
+            Command::TriggerLibrarySync {
+                force_full: false,
+                force_liked: false,
+            },
         )
         .await;
         assert_eq!(ack, Ok(ResponseData::Ack));
@@ -1102,7 +1105,10 @@ mod tests {
         send_cmd(
             &mut client,
             3,
-            Command::TriggerLibrarySync { force_full: false },
+            Command::TriggerLibrarySync {
+                force_full: false,
+                force_liked: false,
+            },
         )
         .await
         .1
@@ -1781,7 +1787,10 @@ mod tests {
 
         // 8. Library sync, playlists, tracks, search, context prefs, and full staging lifecycle.
         assert_eq!(
-            call_ok!(Command::TriggerLibrarySync { force_full: false }),
+            call_ok!(Command::TriggerLibrarySync {
+                force_full: false,
+                force_liked: false,
+            }),
             ResponseData::Ack
         );
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -2763,7 +2772,10 @@ mod tests {
         // 1. First sync fetches Liked Songs once.
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: false })
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                })
                 .await
                 .unwrap()
                 .1,
@@ -2775,7 +2787,10 @@ mod tests {
         // 2. Immediate non-forced delta sync makes 0 Liked Songs fetches within the TTL window.
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: false })
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                })
                 .await
                 .unwrap()
                 .1,
@@ -2784,10 +2799,15 @@ mod tests {
         wait_for_sync_idle(&mut events).await;
         assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 1);
 
-        // 3. force_full: true bypasses the TTL and refetches Liked Songs.
+        // 3. force_liked: true bypasses the TTL and refetches Liked Songs without refetching
+        // unchanged playlists.
+        let items_before_force_liked = net.state.lock().unwrap().fetch_items_calls;
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: true })
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: true,
+                })
                 .await
                 .unwrap()
                 .1,
@@ -2795,8 +2815,27 @@ mod tests {
         );
         wait_for_sync_idle(&mut events).await;
         assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 2);
+        assert_eq!(
+            net.state.lock().unwrap().fetch_items_calls,
+            items_before_force_liked
+        );
 
-        // 4. SaveToLibrary and RemoveFromLibrary invalidate the TTL for the next delta sync.
+        // 4. force_full: true bypasses the TTL and refetches Liked Songs.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync {
+                    force_full: true,
+                    force_liked: false,
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        wait_for_sync_idle(&mut events).await;
+        assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 3);
+
+        // 5. SaveToLibrary and RemoveFromLibrary invalidate the TTL for the next delta sync.
         #[cfg(feature = "extras-history")]
         {
             assert_eq!(
@@ -2811,14 +2850,17 @@ mod tests {
             );
             assert_eq!(
                 client
-                    .request(Command::TriggerLibrarySync { force_full: false })
+                    .request(Command::TriggerLibrarySync {
+                        force_full: false,
+                        force_liked: false,
+                    })
                     .await
                     .unwrap()
                     .1,
                 ResponseData::Ack
             );
             wait_for_sync_idle(&mut events).await;
-            assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 3);
+            assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 4);
 
             assert_eq!(
                 client
@@ -2832,14 +2874,17 @@ mod tests {
             );
             assert_eq!(
                 client
-                    .request(Command::TriggerLibrarySync { force_full: false })
+                    .request(Command::TriggerLibrarySync {
+                        force_full: false,
+                        force_liked: false,
+                    })
                     .await
                     .unwrap()
                     .1,
                 ResponseData::Ack
             );
             wait_for_sync_idle(&mut events).await;
-            assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 4);
+            assert_eq!(net.state.lock().unwrap().fetch_liked_calls, 5);
         }
 
         assert_eq!(
@@ -3766,7 +3811,10 @@ mod tests {
 
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: false })
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                })
                 .await
                 .unwrap()
                 .1,
@@ -3898,7 +3946,10 @@ mod tests {
         // pause it inside fetch_liked_tracks.
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: false })
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                })
                 .await
                 .unwrap()
                 .1,
@@ -3912,7 +3963,10 @@ mod tests {
         // Request force_full while the first sync is still active.
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: true })
+                .request(Command::TriggerLibrarySync {
+                    force_full: true,
+                    force_liked: false,
+                })
                 .await
                 .unwrap()
                 .1,
@@ -3946,6 +4000,144 @@ mod tests {
             1,
             "queued force_full sync must refetch unchanged playlists"
         );
+
+        assert_eq!(
+            client.request(Command::ShutdownDaemon).await.unwrap().1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        cleanup_endpoint(&endpoint);
+    }
+
+    #[tokio::test]
+    async fn library_sync_queues_force_liked_when_already_running() {
+        let mut store = Store::open_in_memory().unwrap();
+        let meta = PlaylistWriteMeta {
+            id: PlaylistId::from("p_liked_queue"),
+            name: "Cached Playlist".to_owned(),
+            owner_name: "synthetic_user".to_owned(),
+            snapshot_id: "snap_keep".to_owned(),
+            public: Some(false),
+            collaborative: false,
+            cover_url: None,
+        };
+        let track = mk_track("t_keep", "Cached Track", "art_k", "Artist Keep");
+        store
+            .upsert_playlist_with_items(
+                &meta,
+                &[StoredPlaylistTrack {
+                    track,
+                    added_at: None,
+                }],
+                1_000,
+            )
+            .unwrap();
+
+        let backend = MockBackend::new("local-dev");
+        let net = MockNet::default();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = net.state.lock().unwrap();
+            st.playlists = vec![RemotePlaylistMeta {
+                meta,
+                track_count: 1,
+            }];
+            st.fetch_liked_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+        }
+
+        let endpoint = temp_endpoint("sync-queue-liked");
+        let listener = IpcListener::bind(&endpoint).unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let cfg = DaemonConfig {
+            auto_sync_on_start: false,
+            ..Default::default()
+        };
+        let server = tokio::spawn(run_daemon_server(
+            listener,
+            store,
+            backend,
+            net.clone(),
+            cfg,
+            shutdown_tx,
+        ));
+
+        let opts = smoothie_protocol::ConnectOptions::new(
+            endpoint.clone(),
+            true,
+            false,
+            "sync-queue-liked",
+        );
+        let (client, mut events) = smoothie_protocol::DaemonClient::connect_or_spawn(&opts)
+            .await
+            .unwrap()
+            .split();
+
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("first sync should enter fetch_liked_tracks");
+
+        // Request force_liked while the first sync is still active.
+        assert_eq!(
+            client
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: true,
+                })
+                .await
+                .unwrap()
+                .1,
+            ResponseData::Ack
+        );
+
+        // Release sync 1 and wait for both sync 1 and the queued follow-up force_liked sync.
+        release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut idle_count = 0usize;
+            let mut in_run = false;
+            while idle_count < 2 {
+                let Some((_seq, ev)) = events.next().await else {
+                    panic!("event stream closed before follow-up force_liked sync finished");
+                };
+                if let Event::LibrarySyncProgress(st) = ev {
+                    if st.phase == LibrarySyncPhase::Running {
+                        in_run = true;
+                    } else if in_run && st.phase == LibrarySyncPhase::Idle {
+                        in_run = false;
+                        idle_count += 1;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("follow-up force_liked sync should execute after initial sync finishes");
+
+        {
+            let st = net.state.lock().unwrap();
+            assert_eq!(
+                st.fetch_liked_calls, 2,
+                "queued force_liked sync must refetch Liked Songs"
+            );
+            assert_eq!(
+                st.fetch_items_calls, 0,
+                "queued force_liked sync must still skip unchanged playlists"
+            );
+        }
 
         assert_eq!(
             client.request(Command::ShutdownDaemon).await.unwrap().1,
@@ -4029,7 +4221,10 @@ mod tests {
         // Start sync 1 and pause it after fetch_liked_tracks has captured the stale snapshot.
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: false })
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                })
                 .await
                 .unwrap()
                 .1,
@@ -4070,7 +4265,10 @@ mod tests {
         // Next non-forced delta sync must refetch liked tracks (TTL stayed clear) and store fresh.
         assert_eq!(
             client
-                .request(Command::TriggerLibrarySync { force_full: false })
+                .request(Command::TriggerLibrarySync {
+                    force_full: false,
+                    force_liked: false,
+                })
                 .await
                 .unwrap()
                 .1,

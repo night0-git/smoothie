@@ -2333,8 +2333,11 @@ impl LiveSession {
         timeout: Duration,
     ) -> LibrarySyncState {
         let prev_completed = self.snapshot().await.library_sync.last_completed_ms;
-        self.req_ack(Command::TriggerLibrarySync { force_full })
-            .await;
+        self.req_ack(Command::TriggerLibrarySync {
+            force_full,
+            force_liked: false,
+        })
+        .await;
 
         let started = Instant::now();
         let deadline = started + timeout;

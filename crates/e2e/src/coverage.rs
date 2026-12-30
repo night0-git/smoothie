@@ -539,7 +539,10 @@ mod tests {
                 playlist_id: PlaylistId::from("pl_syn1"),
             },
             Command::GetLikedTracks,
-            Command::TriggerLibrarySync { force_full: false },
+            Command::TriggerLibrarySync {
+                force_full: false,
+                force_liked: false,
+            },
             Command::SetPlaylistLocked {
                 playlist_id: PlaylistId::from("pl_syn1"),
                 locked: true,

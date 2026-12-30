@@ -1124,7 +1124,10 @@ async fn stage_sync(session: &mut DoctorSession, ctx: &mut RunContext) {
     let t1 = Instant::now();
     let cursor1 = session.event_cursor().await;
     match session
-        .request(Command::TriggerLibrarySync { force_full: false })
+        .request(Command::TriggerLibrarySync {
+            force_full: false,
+            force_liked: false,
+        })
         .await
     {
         Ok(_) => {
@@ -1193,7 +1196,10 @@ async fn stage_sync(session: &mut DoctorSession, ctx: &mut RunContext) {
     let t2 = Instant::now();
     let cursor2 = session.event_cursor().await;
     if let Err(err) = session
-        .request(Command::TriggerLibrarySync { force_full: false })
+        .request(Command::TriggerLibrarySync {
+            force_full: false,
+            force_liked: false,
+        })
         .await
     {
         session.record(
